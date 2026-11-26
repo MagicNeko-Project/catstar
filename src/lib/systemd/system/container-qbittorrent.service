@@ -6,7 +6,7 @@ After=network-online.target
 RequiresMountsFor=%t/containers
 
 [Service]
-Environment=CONTAINER_IMAGE=lscr.io/linuxserver/qbittorrent:latest
+Environment=CONTAINER_IMAGE=ghcr.io/miracrypto/docker/qbittorrent:5.1-trixie
 Environment=DATA_DIR=/data/data/Transmission
 Environment=CONFIG_DIR=/data/%j/config
 Environment=PUID=169
@@ -18,7 +18,7 @@ EnvironmentFile=-%E/container-%j.conf
 EnvironmentFile=-/usr/local/etc/container-%j.conf
 Environment=PODMAN_SYSTEMD_UNIT=%n
 Restart=on-failure
-TimeoutStopSec=70
+TimeoutStopSec=1800
 Type=notify
 NotifyAccess=all
 ExecStartPre=/bin/rm -f %t/%n.ctr-id
@@ -30,16 +30,15 @@ ExecStart=/usr/bin/podman run \
     --sdnotify=conmon \
     --cgroups=no-conmon \
     --network=host \
+    --user=${PUID}:${PGID} \
     -v ${CONFIG_DIR}:/config \
-    -v ${DATA_DIR}:/downloads \
-    -e PUID \
-    -e PGID \
+    -v ${DATA_DIR}:/downloads:rslave \
     -e TZ \
-    -e WEBUI_PORT \
-    -e TORRENTING_PORT \
+    -e QBT_WEBUI_PORT=${WEBUI_PORT} \
+    -e QBT_TORRENTING_PORT=${TORRENTING_PORT} \
     -d \
     ${CONTAINER_IMAGE}
-ExecStop=/usr/bin/podman stop --ignore -t 10 --cidfile=%t/%n.ctr-id
+ExecStop=/usr/bin/podman stop --ignore -t 1700 --cidfile=%t/%n.ctr-id
 ExecStopPost=/usr/bin/podman rm -f --ignore -t 10 --cidfile=%t/%n.ctr-id
 
 [Install]
