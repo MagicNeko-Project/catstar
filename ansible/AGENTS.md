@@ -2,7 +2,7 @@
 
 ## Provisioning Architecture
 - **Three-Layer Model:**
-  1. *Generic Units (`../src/lib/systemd/system/`):* System services and Podman containers are authored as generic, reusable systemd units deployed to `/usr/local/lib/systemd/system/` via GNU Stow (`stow.sh`). Units define defaults and load host-specific environment overrides via `EnvironmentFile=-/usr/local/etc/<unit>.conf`.
+  1. *Generic Units (`../src/lib/systemd/system/` or `roles/common/files/systemd/`):* System services and Podman containers are authored as generic, reusable systemd units deployed either via GNU Stow (`stow.sh` to `/usr/local/lib/systemd/system/`) or directly to `/etc/systemd/system/` through `common_systemd_services`. Units define defaults and load host-specific environment overrides via `EnvironmentFile=-%E/<unit>.conf` or `/usr/local/etc/<unit>.conf`.
   2. *Stateless Roles (`play.yml`):* Playbook roles (`local.infra.common`, `nftables`, `ssl`, `nginx`, `v2ray`) provide generic mechanisms. Adding or migrating a host service rarely modifies role code.
   3. *Host Inventories:* Host configuration files define per-host parameters, including `/usr/local/etc/*.conf` environment files via `common_create_configs`, standalone `/etc/systemd/system/` units via `common_systemd_services`, and reverse-proxy routing via `nginx_upstreams` / `nginx_sites_enabled`.
 

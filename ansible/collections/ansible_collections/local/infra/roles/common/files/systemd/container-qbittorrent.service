@@ -15,7 +15,6 @@ Environment=TZ=Etc/UTC
 Environment=WEBUI_PORT=8080
 Environment=TORRENTING_PORT=6881
 EnvironmentFile=-%E/container-%j.conf
-EnvironmentFile=-/usr/local/etc/container-%j.conf
 Environment=PODMAN_SYSTEMD_UNIT=%n
 Restart=on-failure
 TimeoutStopSec=1800
@@ -30,6 +29,7 @@ ExecStart=/usr/bin/podman run \
     --sdnotify=conmon \
     --cgroups=no-conmon \
     --network=host \
+    --label io.containers.autoupdate=registry \
     --user=${PUID}:${PGID} \
     -v ${CONFIG_DIR}:/config \
     -v ${DATA_DIR}:/downloads:rslave \
