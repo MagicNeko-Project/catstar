@@ -24,7 +24,7 @@
 # -----------------------------------------------------------------------------
 
 # Service managers in detection order.
-(( $+_svc_backends )) || typeset -ga _svc_backends=(systemd supervisor)
+(( $+_svc_backends )) || typeset -ga _svc_backends=(systemd runit supervisor)
 
 # --- Shared Plumbing ---
 
@@ -60,13 +60,16 @@ _svc_print_help() {
 
   svc                            list services
   svc status|start|stop|restart NAME...
-  svc logs [-f] [NAME...] [ARG...]  recent log entries, -f to follow; without NAME, the manager's log
-  svc enable [--now] FILE|NAME...   enable services (supervisor: link file into conf.d and apply)
-  svc disable NAME...            disable services (supervisor: remove that link and apply)
+  svc logs [-f] [NAME...] [ARG...]  recent log entries, -f to follow; without NAME, all/manager logs
+  svc enable [--now] TARGET...   enable services (supervisor: link conf; runit: remove down or link dir)
+  svc disable [--now] TARGET...  disable services (supervisor: unlink conf; runit: touch down or unlink)
   svc daemon-reload              apply changed service definitions
-  svc VERB [ARG...]              any other verb goes to the service manager unchanged
+  svc VERB [ARG...]              other supported verbs go to the service manager unchanged
 
 On systemd, --user selects the per-user manager and system state changes run through sudo.
+On runit, root-owned service directories and unreadable logs run through sudo; user-owned ones
+(e.g. Termux) run directly. Symlinked services stop when unlinked; real dirs only create 'down'
+unless --now is given.
 Every call prints the native command before running it.
 "
   if [[ -z $backend ]]; then
@@ -133,8 +136,8 @@ _svc_systemd_run() {
 # Scans systemctl arguments before "--". Returns 0 when not just requesting help/version, and sets
 # REPLY to the 1-based index of the command verb (0 if no verb is present).
 _svc_systemd_find_verb() {
-  local arg ch skip_next=false seen_end_of_options=false
-  local -i index verb_index=0 saw_help=0
+  local arg ch chars skip_next=false seen_end_of_options=false
+  local -i index char_index verb_index=0 saw_help=0
   local short_opts_with_arg='HMtpPsno'
   local -a long_opts_with_arg=(
     --host --machine --type --state --property --job-mode --check-inhibitors
@@ -163,13 +166,12 @@ _svc_systemd_find_verb() {
         continue
       fi
       if [[ $arg == -?* ]]; then
-        local chars=${arg#-}
-        local -i char_index
+        chars=${arg#-}
         for (( char_index = 1; char_index <= ${#chars}; char_index++ )); do
           ch=${chars[char_index]}
           if [[ $ch == h ]]; then
             saw_help=1
-          elif [[ $short_opts_with_arg == *$ch* ]]; then
+          elif [[ $short_opts_with_arg == *"$ch"* ]]; then
             (( char_index == ${#chars} )) && skip_next=true
             break
           fi
@@ -213,7 +215,7 @@ _svc_systemd_logs() {
   # time range, grep, or pager/help control (-e implies -n 1000 in journalctl).
   local want_pager_end=true
   local -a translated_args=()
-  local arg next_arg
+  local arg next_arg chars ch consume_next=false
   local short_opts_with_arg='MDSUcpugtoF'
   local -a long_opts_with_arg=(
     --after-cursor --case-sensitive --cursor --cursor-file --directory --facility --field
@@ -221,7 +223,7 @@ _svc_systemd_logs() {
     --output-fields --priority --root --since --unit --until --user-unit
   )
 
-  local -i index=1
+  local -i index=1 char_index
   while (( index <= $# )); do
     arg=${argv[index]}
     next_arg=""
@@ -255,7 +257,7 @@ _svc_systemd_logs() {
           want_pager_end=false
           ;;
       esac
-      local consume_next=false
+      consume_next=false
       if [[ $arg != *=* ]]; then
         if (( ${long_opts_with_arg[(Ie)$arg]} )); then
           consume_next=true
@@ -276,15 +278,14 @@ _svc_systemd_logs() {
 
     if [[ $arg == -?* ]]; then
       translated_args+=("$arg")
-      local chars=${arg#-}
-      local ch consume_next=false
-      local -i char_index
+      chars=${arg#-}
+      consume_next=false
       for (( char_index = 1; char_index <= ${#chars}; char_index++ )); do
         ch=${chars[char_index]}
         case $ch in
           f|e|r|n|S|U|g|h) want_pager_end=false ;;
         esac
-        if [[ $short_opts_with_arg == *$ch* ]]; then
+        if [[ $short_opts_with_arg == *"$ch"* ]]; then
           (( char_index == ${#chars} )) && consume_next=true
           break
         elif [[ $ch == n ]]; then
@@ -360,6 +361,1189 @@ _svc_systemd_complete() {
   words[1]=systemctl
   _normal && completion_status=0
   return $completion_status
+}
+
+# --- Backend: runit ---
+
+_svc_runit_clean_dir() {
+  local dir=$1
+  while [[ $dir == */ && $dir != / ]]; do
+    dir=${dir%/}
+  done
+  REPLY=$dir
+}
+
+_svc_runit_prefix_dir() {
+  [[ -n $PREFIX ]] || return 1
+  _svc_runit_clean_dir "$PREFIX"
+  REPLY=${REPLY:a}
+  [[ -n $REPLY && $REPLY != / ]]
+}
+
+# Resolves the runit service directory into REPLY (absolutized lexically via :a). When
+# allow_inactive is passed (forced SVC_BACKEND=runit), falls back to an existing but empty dir.
+_svc_runit_service_dir() {
+  setopt localoptions no_globdots
+  local allow_inactive=$1
+
+  if [[ -n $SVDIR ]]; then
+    _svc_runit_clean_dir "$SVDIR"
+    [[ -d $REPLY ]] || return 1
+    REPLY=${REPLY:a}
+    return 0
+  fi
+
+  local prefix_dir="" prefix_service_dir=""
+  if _svc_runit_prefix_dir; then
+    prefix_dir=$REPLY
+    prefix_service_dir="$prefix_dir/var/service"
+  fi
+
+  local -a candidates=()
+  [[ -n $prefix_service_dir ]] && candidates+=("$prefix_service_dir")
+  candidates+=(/run/runit/service /var/service /etc/service /service)
+
+  local dir
+  local -a supervised=()
+  for dir in "${candidates[@]}"; do
+    [[ -d $dir ]] || continue
+    supervised=("$dir"/*/supervise(N-/Y1))
+    if (( ${#supervised} > 0 )); then
+      REPLY=${dir:a}
+      return 0
+    fi
+  done
+
+  if [[ -n $prefix_service_dir && -d $prefix_service_dir ]] && \
+     [[ -x "$prefix_dir/bin/service-daemon" || \
+        $prefix_dir == */com.termux/files/usr || \
+        -n $TERMUX_VERSION || \
+        $OSTYPE == linux-android* || \
+        $allow_inactive == allow_inactive ]]; then
+    REPLY=${prefix_service_dir:a}
+    return 0
+  fi
+
+  if [[ -d /run/runit || $allow_inactive == allow_inactive ]]; then
+    for dir in /run/runit/service /var/service /etc/service /service; do
+      if [[ -d $dir ]]; then
+        REPLY=${dir:a}
+        return 0
+      fi
+    done
+  fi
+  return 1
+}
+
+_svc_runit_is_active() {
+  (( $+commands[sv] )) && _svc_runit_service_dir
+}
+
+# sv targets a single service directory (SVDIR selects an alternate tree), so refusing --user
+# avoids ambiguity.
+_svc_runit_supports_user_scope() {
+  return 1
+}
+
+_svc_runit_path_needs_root() {
+  (( EUID != 0 )) && [[ ! -w $1 ]]
+}
+
+_svc_runit_exec() {
+  local target_dir=$1
+  shift
+  if _svc_runit_path_needs_root "$target_dir"; then
+    _svc_run_as_root "$@"
+    return
+  fi
+  _svc_run "$@"
+}
+
+_svc_runit_sv_needs_root() {
+  local service_dir=$1 verb=$2
+  shift 2
+  (( EUID == 0 )) && return 1
+  if (( $# == 0 )); then
+    [[ ! -w $service_dir ]]
+    return
+  fi
+
+  local arg target_path sup log_sup is_bare
+  for arg in "$@"; do
+    if [[ $arg == [./]* || $arg == */ ]]; then
+      target_path=$arg
+      is_bare=false
+    else
+      target_path="${service_dir%/}/$arg"
+      is_bare=true
+    fi
+
+    if [[ -d $target_path && ! -x $target_path ]]; then
+      return 0
+    fi
+
+    sup="$target_path/supervise"
+    if [[ -d $sup ]]; then
+      if [[ ! -x $sup ]] || [[ -e $sup/ok && ! -w $sup/ok ]] || [[ -e $sup/status && ! -r $sup/status ]]; then
+        return 0
+      fi
+      if [[ $verb != (status|check) ]] && [[ -e $sup/control && ! -w $sup/control ]]; then
+        return 0
+      fi
+    elif [[ $is_bare == true && ! -w $service_dir ]]; then
+      return 0
+    fi
+
+    if [[ $verb == status ]]; then
+      if [[ -d $target_path/log && ! -x $target_path/log ]]; then
+        return 0
+      fi
+      log_sup="$target_path/log/supervise"
+      if [[ -d $log_sup ]]; then
+        if [[ ! -x $log_sup ]] || [[ -e $log_sup/ok && ! -w $log_sup/ok ]] || [[ -e $log_sup/status && ! -r $log_sup/status ]]; then
+          return 0
+        fi
+      fi
+    fi
+  done
+  return 1
+}
+
+# Runs sv against service_dir. User-owned invocations export SVDIR for the child (even in non-login
+# Termux shells) so bare service names stay concise; sudo invocations unconditionally qualify bare
+# names with service_dir because sudo env_reset strips SVDIR and compiled defaults vary by distro.
+_svc_runit_sv() {
+  local service_dir=$1
+  shift
+
+  if [[ ${SVDIR-} != $service_dir || ${(t)SVDIR} != *export* ]]; then
+    local -x SVDIR=$service_dir
+  fi
+
+  local -a prefix_args=() service_args=()
+  local verb="" arg
+  local -i index=1
+  while (( index <= $# )); do
+    arg=${argv[index]}
+    if [[ -z $verb ]]; then
+      case $arg in
+        -v|-w?*)
+          prefix_args+=("$arg")
+          (( index++ ))
+          continue
+          ;;
+        -w)
+          prefix_args+=("$arg")
+          if (( index < $# )); then
+            prefix_args+=("${argv[index + 1]}")
+            (( index += 2 ))
+          else
+            (( index++ ))
+          fi
+          continue
+          ;;
+        *)
+          verb=$arg
+          prefix_args+=("$arg")
+          (( index++ ))
+          continue
+          ;;
+      esac
+    fi
+    service_args+=("$arg")
+    (( index++ ))
+  done
+
+  if _svc_runit_sv_needs_root "$service_dir" "$verb" "${service_args[@]}" && (( $+commands[sudo] )); then
+    local -a qualified_args=()
+    for arg in "${service_args[@]}"; do
+      if [[ -n $arg && $arg != [./]* && $arg != */ ]]; then
+        qualified_args+=("${service_dir%/}/$arg")
+      else
+        qualified_args+=("$arg")
+      fi
+    done
+    _svc_run sudo sv "${prefix_args[@]}" "${qualified_args[@]}"
+    return
+  fi
+
+  _svc_run sv "${prefix_args[@]}" "${service_args[@]}"
+}
+
+_svc_runit_list_services() {
+  setopt localoptions no_globdots
+  local service_dir=$1 include_broken=$2
+  reply=()
+  [[ -n $service_dir && -d $service_dir ]] || return 1
+  if [[ $include_broken == include_broken ]]; then
+    local -aU entries=("$service_dir"/*(N-/:t) "$service_dir"/*(N@:t))
+    reply=("${entries[@]}")
+    return 0
+  fi
+  reply=("$service_dir"/*(N-/:t))
+}
+
+_svc_runit_available_dirs() {
+  reply=()
+  if _svc_runit_prefix_dir && [[ -d "$REPLY/etc/sv" ]]; then
+    reply+=("$REPLY/etc/sv")
+  fi
+  [[ -d /etc/runit/sv ]] && reply+=(/etc/runit/sv)
+  [[ -d /etc/sv ]] && reply+=(/etc/sv)
+}
+
+# sv(8) matches unknown commands by their first character (e.g. is-active -> i = SIGINT, edit ->
+# e = exit, daemon-reload -> d = down), so restrict passthrough strictly to documented sv commands.
+_svc_runit_is_valid_verb() {
+  local -a sv_verbs=(
+    status start stop reload restart shutdown
+    force-stop force-reload force-restart force-shutdown try-restart check
+    up down once pause cont hup alarm interrupt quit 1 2 term kill exit
+    u d o p c h a i q t k x
+  )
+  (( ${sv_verbs[(Ie)$1]} ))
+}
+
+_svc_runit_read_link() {
+  local service_dir=$1 link_path=$2 has_zstat=$3
+  local raw_link=""
+  local -a link_info=()
+  if [[ $has_zstat == true ]] && zstat -A link_info -L +link -- "$link_path" 2>/dev/null; then
+    raw_link=${link_info[1]}
+  elif (( $+commands[readlink] )); then
+    raw_link=$(readlink -- "$link_path" 2>/dev/null) || return 1
+  else
+    return 1
+  fi
+  if [[ $raw_link == /* ]]; then
+    REPLY=${raw_link:a}
+  else
+    local real_service_dir=${service_dir:A}
+    local joined="${real_service_dir%/}/$raw_link"
+    REPLY=${joined:a}
+  fi
+}
+
+_svc_runit_run() {
+  shift  # runit has no user scope
+  _svc_runit_service_dir allow_inactive || {
+    print -u2 -r -- "svc: cannot find runit service directory (set SVDIR)"
+    return 1
+  }
+  local service_dir=$REPLY
+
+  if [[ $1 == --now ]]; then
+    if [[ $2 != (enable|disable) ]]; then
+      print -u2 -r -- "svc: --now is only valid with enable or disable"
+      return 1
+    fi
+    local verb=$2
+    shift 2
+    set -- "$verb" --now "$@"
+  fi
+
+  local -a sv_opts=()
+  while (( $# > 0 )); do
+    case $1 in
+      --)
+        shift
+        break
+        ;;
+      -v)
+        sv_opts+=(-v)
+        shift
+        ;;
+      -w)
+        if (( $# < 2 )) || [[ ! $2 =~ '^[0-9]+$' ]]; then
+          print -u2 -r -- "svc: -w requires a numeric timeout in seconds"
+          return 1
+        fi
+        sv_opts+=(-w "$2")
+        shift 2
+        ;;
+      -w?*)
+        if [[ ! ${1#-w} =~ '^[0-9]+$' ]]; then
+          print -u2 -r -- "svc: -w requires a numeric timeout in seconds"
+          return 1
+        fi
+        sv_opts+=("$1")
+        shift
+        ;;
+      -*)
+        print -u2 -r -- "svc: unsupported runit option '$1'"
+        return 1
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+
+  if (( $# == 0 )) || [[ $1 == status && $# -eq 1 ]]; then
+    if [[ ! -r $service_dir || ! -x $service_dir ]]; then
+      print -u2 -r -- "svc: cannot list services in $service_dir: permission denied"
+      return 1
+    fi
+    _svc_runit_list_services "$service_dir"
+    if (( ${#reply} == 0 )); then
+      print -u2 -r -- "svc: no services in $service_dir"
+      return 0
+    fi
+    _svc_runit_sv "$service_dir" "${sv_opts[@]}" status "${reply[@]}"
+    return
+  fi
+
+  case $1 in
+    daemon-reload)
+      if (( ${#sv_opts} > 0 || $# > 1 )); then
+        print -u2 -r -- "usage: svc daemon-reload"
+        return 1
+      fi
+      print -u2 -r -- "svc: runit watches $service_dir automatically; use 'svc restart NAME' to apply service changes"
+      return 0
+      ;;
+    enable)
+      if (( ${#sv_opts} > 0 )); then
+        print -u2 -r -- "svc: sv options (${sv_opts[*]}) cannot be combined with enable"
+        return 1
+      fi
+      shift
+      _svc_runit_enable "$service_dir" "$@"
+      ;;
+    disable)
+      if (( ${#sv_opts} > 0 )); then
+        print -u2 -r -- "svc: sv options (${sv_opts[*]}) cannot be combined with disable"
+        return 1
+      fi
+      shift
+      _svc_runit_disable "$service_dir" "$@"
+      ;;
+    status)
+      shift
+      _svc_runit_sv "$service_dir" "${sv_opts[@]}" status "$@"
+      ;;
+    *)
+      if ! _svc_runit_is_valid_verb "$1"; then
+        print -u2 -r -- "svc: unsupported runit verb '$1' (sv matches unknown verbs by first letter; see 'svc help')"
+        return 1
+      fi
+      if (( $# < 2 )); then
+        print -u2 -r -- "usage: svc $1 SERVICE..."
+        return 1
+      fi
+      _svc_runit_sv "$service_dir" "${sv_opts[@]}" "$@"
+      ;;
+  esac
+}
+
+# Pre-validates all targets atomically, removes 'down' markers for in-place services (Termux) or
+# links available service directories into service_dir (Void/Artix/Debian), and starts existing
+# supervised services when --now was requested. Newly linked services start on runsvdir's scan.
+_svc_runit_enable() {
+  local service_dir=$1
+  shift
+
+  local start_now=false seen_end_of_options=false arg
+  local -a targets=()
+  for arg in "$@"; do
+    if [[ $seen_end_of_options == false ]]; then
+      if [[ $arg == -- ]]; then
+        seen_end_of_options=true
+        continue
+      elif [[ $arg == --now ]]; then
+        start_now=true
+        continue
+      elif [[ $arg == -* ]]; then
+        print -u2 -r -- "svc: unsupported option for enable: $arg"
+        return 1
+      fi
+    fi
+    targets+=("$arg")
+  done
+
+  if (( ${#targets} == 0 )); then
+    print -u2 -r -- "usage: svc enable [--now] SERVICE..."
+    return 1
+  fi
+
+  local has_zstat=false
+  zmodload -F zsh/stat b:zstat 2>/dev/null && has_zstat=true
+
+  _svc_runit_available_dirs
+  local -a available_dirs=("${reply[@]}")
+
+  local target link_target service_name service_path repo existing_identity same_link=false
+  local -A planned_services=()
+  local -a targets_to_link=() links_to_create=()
+  local -aU downs_to_remove=() start_targets=()
+
+  for target in "${targets[@]}"; do
+    link_target=""
+    if [[ $target == */* ]]; then
+      link_target=${target:a}
+      service_name=${link_target:t}
+      if [[ -z $service_name || $service_name == .* ]]; then
+        print -u2 -r -- "svc: invalid service name: $target"
+        return 1
+      fi
+      if [[ ! -d $link_target ]]; then
+        print -u2 -r -- "svc: no such service directory: $target"
+        return 1
+      fi
+      if [[ ! -f $link_target/run ]]; then
+        print -u2 -r -- "svc: not a runit service directory (missing run): $target"
+        return 1
+      fi
+      service_path="${service_dir%/}/$service_name"
+    else
+      service_name=$target
+      if [[ -z $service_name || $service_name == .* ]]; then
+        print -u2 -r -- "svc: invalid service name: $target"
+        return 1
+      fi
+      service_path="${service_dir%/}/$service_name"
+      if [[ -d $service_path ]]; then
+        if [[ ! -L $service_path && ! -f $service_path/run && ! -d $service_path/supervise ]]; then
+          print -u2 -r -- "svc: $service_path does not look like a runit service directory"
+          return 1
+        fi
+        link_target=$service_path
+      elif [[ -L $service_path ]]; then
+        print -u2 -r -- "svc: $service_path is a broken symlink"
+        return 1
+      else
+        for repo in "${available_dirs[@]}"; do
+          if [[ -d "$repo/$service_name" && -f "$repo/$service_name/run" ]]; then
+            link_target="${repo:a}/$service_name"
+            break
+          fi
+        done
+        if [[ -z $link_target ]]; then
+          print -u2 -r -- "svc: no such service: $target"
+          return 1
+        fi
+      fi
+    fi
+
+    if (( ${+planned_services[$service_path]} )); then
+      existing_identity=${planned_services[$service_path]}
+      if [[ $existing_identity != $link_target && ${existing_identity:A} != ${link_target:A} ]]; then
+        print -u2 -r -- "svc: multiple targets map to $service_path"
+        return 1
+      fi
+      continue
+    fi
+    planned_services+=("$service_path" "$link_target")
+
+    if [[ -L $service_path ]]; then
+      same_link=false
+      if [[ $link_target == $service_path ]]; then
+        same_link=true
+      elif _svc_runit_read_link "$service_dir" "$service_path" "$has_zstat" && [[ $REPLY == $link_target ]]; then
+        same_link=true
+      elif [[ -e $service_path && -e $link_target && ${service_path:A} == ${link_target:A} ]]; then
+        same_link=true
+      fi
+      if [[ $same_link == false ]]; then
+        print -u2 -r -- "svc: $service_path already points to another service"
+        return 1
+      fi
+      [[ -e $service_path/down || -L $service_path/down ]] && downs_to_remove+=("$service_path/down")
+      start_targets+=("$service_name")
+      continue
+    fi
+
+    if [[ -e $service_path ]]; then
+      if [[ -d $service_path && ( $link_target == $service_path || ${service_path:A} == ${link_target:A} ) ]]; then
+        [[ -e $service_path/down || -L $service_path/down ]] && downs_to_remove+=("$service_path/down")
+        start_targets+=("$service_name")
+        continue
+      fi
+      print -u2 -r -- "svc: $service_path already exists and is not a symlink"
+      return 1
+    fi
+
+    [[ -e $link_target/down || -L $link_target/down ]] && downs_to_remove+=("$link_target/down")
+    targets_to_link+=("$link_target")
+    links_to_create+=("$service_path")
+  done
+
+  local down_file
+  for down_file in "${downs_to_remove[@]}"; do
+    _svc_runit_exec "${down_file:h}" rm -- "$down_file" || return
+  done
+
+  local -i i
+  for (( i = 1; i <= ${#targets_to_link}; i++ )); do
+    _svc_runit_exec "$service_dir" ln -s -- "${targets_to_link[i]}" "${links_to_create[i]}" || return
+  done
+
+  if [[ $start_now == true && ${#start_targets} -gt 0 ]]; then
+    _svc_runit_sv "$service_dir" start "${start_targets[@]}"
+  fi
+}
+
+# Pre-validates all targets atomically: unlinks symlinks in service_dir (stopping first when --now
+# is passed), or creates a 'down' marker in real service directories (Termux) and stops on --now.
+_svc_runit_disable() {
+  local service_dir=$1
+  shift
+
+  local stop_now=false seen_end_of_options=false arg
+  local -a targets=()
+  for arg in "$@"; do
+    if [[ $seen_end_of_options == false ]]; then
+      if [[ $arg == -- ]]; then
+        seen_end_of_options=true
+        continue
+      elif [[ $arg == --now ]]; then
+        stop_now=true
+        continue
+      elif [[ $arg == -* ]]; then
+        print -u2 -r -- "svc: unsupported option for disable: $arg"
+        return 1
+      fi
+    fi
+    targets+=("$arg")
+  done
+
+  if (( ${#targets} == 0 )); then
+    print -u2 -r -- "usage: svc disable [--now] SERVICE..."
+    return 1
+  fi
+
+  local has_zstat=false
+  zmodload -F zsh/stat b:zstat 2>/dev/null && has_zstat=true
+
+  local target abs_target service_name service_path matched=false
+  local -aU links_to_remove=() downs_to_touch=() stop_targets=()
+
+  for target in "${targets[@]}"; do
+    if [[ $target == */* ]]; then
+      abs_target=${target:a}
+      service_name=${abs_target:t}
+      if [[ -z $service_name || $service_name == (.|..) ]]; then
+        print -u2 -r -- "svc: invalid service name: $target"
+        return 1
+      fi
+      service_path="${service_dir%/}/$service_name"
+      if [[ ! -L $service_path && ! -d $service_path ]]; then
+        print -u2 -r -- "svc: no matching enabled service for: $target"
+        return 1
+      fi
+      matched=false
+      if [[ $service_path == $abs_target ]]; then
+        matched=true
+      elif [[ -L $service_path ]] && _svc_runit_read_link "$service_dir" "$service_path" "$has_zstat" && [[ $REPLY == $abs_target ]]; then
+        matched=true
+      elif [[ -e $service_path && -e $abs_target && ${service_path:A} == ${abs_target:A} ]]; then
+        matched=true
+      fi
+      if [[ $matched == false ]]; then
+        print -u2 -r -- "svc: no matching enabled service for: $target"
+        return 1
+      fi
+    else
+      service_name=$target
+      if [[ -z $service_name || $service_name == (.|..) ]]; then
+        print -u2 -r -- "svc: invalid service name: $target"
+        return 1
+      fi
+      service_path="${service_dir%/}/$service_name"
+      if [[ ! -L $service_path && ! -d $service_path ]]; then
+        print -u2 -r -- "svc: no such service: $target"
+        return 1
+      fi
+    fi
+
+    if [[ -L $service_path ]]; then
+      links_to_remove+=("$service_path")
+      if [[ $stop_now == true && -d $service_path ]]; then
+        stop_targets+=("$service_name")
+      fi
+    else
+      if [[ ! -f $service_path/run && ! -d $service_path/supervise ]]; then
+        print -u2 -r -- "svc: $service_path does not look like a runit service directory"
+        return 1
+      fi
+      if [[ -L $service_path/down && ! -e $service_path/down ]]; then
+        print -u2 -r -- "svc: $service_path/down is a broken symlink"
+        return 1
+      fi
+      if [[ ! -e $service_path/down ]]; then
+        downs_to_touch+=("$service_path/down")
+      fi
+      if [[ $stop_now == true ]]; then
+        stop_targets+=("$service_name")
+      fi
+    fi
+  done
+
+  local down_file
+  for down_file in "${downs_to_touch[@]}"; do
+    _svc_runit_exec "${down_file:h}" touch -- "$down_file" || return
+  done
+
+  if [[ $stop_now == true && ${#stop_targets} -gt 0 ]]; then
+    _svc_runit_sv "$service_dir" stop "${stop_targets[@]}" || return
+  fi
+
+  local link_path
+  for link_path in "${links_to_remove[@]}"; do
+    _svc_runit_exec "$service_dir" rm -- "$link_path" || return
+  done
+}
+
+# Resolves a service's svlogd 'current' file into REPLY, prioritizing service-local logs before
+# LOGDIR, PREFIX, and system directories so custom SVDIRs are never shadowed by Termux defaults.
+_svc_runit_log_file() {
+  local service_dir=$1 raw_target=$2 explicit_mode=$3
+  _svc_runit_clean_dir "$raw_target"
+  local target=$REPLY
+  [[ -n $target ]] || return 1
+
+  if [[ $target == */log && $target != /log ]]; then
+    _svc_runit_clean_dir "${target%/log}"
+    target=$REPLY
+  fi
+
+  local service_path="" service_name=""
+  if [[ $target == */* ]]; then
+    service_path=${target:a}
+    service_name=${service_path:t}
+    if [[ -z $service_name || $service_name == .* || ! -d $service_path ]]; then
+      return 1
+    fi
+    if [[ ${service_path:h} != $service_dir && ! -f $service_path/run && ! -d $service_path/supervise && ! -d $service_path/log ]]; then
+      return 1
+    fi
+  else
+    service_name=$target
+    if [[ -z $service_name || $service_name == (.|..) ]]; then
+      return 1
+    fi
+    service_path="${service_dir%/}/$service_name"
+  fi
+
+  # Prefix each candidate with "r:" (runit-specific directory, eligible for root-only ! -x
+  # parent fallback) or "g:" (generic directory, regular-file -f match only) in strict priority order.
+  local -a candidates=(
+    "r:${service_path%/}/log/main/current"
+    "g:${service_path%/}/log/current"
+  )
+  local -a grandparent_candidates=()
+  if [[ -n $LOGDIR ]]; then
+    _svc_runit_clean_dir "$LOGDIR"
+    local log_root=$REPLY
+    candidates+=("r:${log_root%/}/sv/$service_name/current" "g:${log_root%/}/$service_name/current")
+    grandparent_candidates+=("${log_root%/}/sv/$service_name/current")
+  fi
+  if _svc_runit_prefix_dir; then
+    local prefix_dir=$REPLY
+    candidates+=("r:$prefix_dir/var/log/sv/$service_name/current" "g:$prefix_dir/var/log/$service_name/current")
+    grandparent_candidates+=("$prefix_dir/var/log/sv/$service_name/current")
+  fi
+  candidates+=(
+    "r:/var/log/sv/$service_name/current"
+    "r:/var/log/runit/$service_name/current"
+    "g:/var/log/$service_name/current"
+    "r:/var/log/socklog/$service_name/current"
+  )
+  grandparent_candidates+=(
+    "/var/log/sv/$service_name/current"
+    "/var/log/runit/$service_name/current"
+    "/var/log/socklog/$service_name/current"
+  )
+
+  local entry kind candidate
+  for entry in "${candidates[@]}"; do
+    kind=${entry%%:*}
+    candidate=${entry#*:}
+    if [[ -f $candidate ]]; then
+      REPLY=$candidate
+      return 0
+    fi
+    if [[ $kind == r ]] && (( EUID != 0 )) && [[ -d ${candidate:h} && ! -x ${candidate:h} ]]; then
+      REPLY=$candidate
+      return 0
+    fi
+  done
+
+  if [[ $explicit_mode == explicit ]] && (( EUID != 0 )); then
+    for candidate in "${grandparent_candidates[@]}"; do
+      if [[ -d ${candidate:h:h} && ! -x ${candidate:h:h} ]]; then
+        REPLY=$candidate
+        return 0
+      fi
+    done
+  fi
+  return 1
+}
+
+_svc_runit_validate_tail_value() {
+  local opt=$1 label=$2 val=$3
+  case $opt in
+    n)
+      if [[ ! $val =~ '^[+-]?[0-9]+$' ]]; then
+        print -u2 -r -- "svc: $label requires a line count"
+        return 1
+      fi
+      ;;
+    c)
+      if [[ ! $val =~ '^[+-]?[0-9]+(b|[kKmMgGtTpPeEzZyYrRqQ](i?[bB])?)?$' ]]; then
+        print -u2 -r -- "svc: $label requires a byte count"
+        return 1
+      fi
+      ;;
+    s)
+      if [[ ! $val =~ '^[0-9]+(\.[0-9]+)?$' ]]; then
+        print -u2 -r -- "svc: $label requires a numeric interval"
+        return 1
+      fi
+      ;;
+  esac
+}
+
+_svc_runit_logs() {
+  shift  # runit has no user scope
+  _svc_runit_service_dir allow_inactive || {
+    print -u2 -r -- "svc: cannot find runit service directory (set SVDIR)"
+    return 1
+  }
+  local service_dir=$REPLY
+
+  local is_following=false has_count=false seen_end_of_options=false
+  local -a tail_args=() services=()
+  local arg opt_flag val chars ch
+  local -i index=1 char_index consumed_next=0
+
+  while (( index <= $# )); do
+    arg=${argv[index]}
+    if [[ $seen_end_of_options == false ]]; then
+      case $arg in
+        --)
+          seen_end_of_options=true
+          (( index++ ))
+          continue
+          ;;
+        --follow|--follow=name)
+          tail_args+=(-F)
+          is_following=true
+          (( index++ ))
+          continue
+          ;;
+        --follow=descriptor)
+          tail_args+=(-f)
+          is_following=true
+          (( index++ ))
+          continue
+          ;;
+        --quiet|--silent)
+          tail_args+=(-q)
+          (( index++ ))
+          continue
+          ;;
+        --verbose)
+          tail_args+=(-v)
+          (( index++ ))
+          continue
+          ;;
+        --lines|--bytes|--sleep-interval)
+          case $arg in
+            --lines) opt_flag=n ;;
+            --bytes) opt_flag=c ;;
+            --sleep-interval) opt_flag=s ;;
+          esac
+          if (( index >= $# )); then
+            _svc_runit_validate_tail_value "$opt_flag" "$arg" ""
+            return 1
+          fi
+          val=${argv[index + 1]}
+          _svc_runit_validate_tail_value "$opt_flag" "$arg" "$val" || return 1
+          tail_args+=(-"$opt_flag" "$val")
+          [[ $opt_flag == (n|c) ]] && has_count=true
+          (( index += 2 ))
+          continue
+          ;;
+        --lines=*|--bytes=*|--sleep-interval=*)
+          case ${arg%%=*} in
+            --lines) opt_flag=n ;;
+            --bytes) opt_flag=c ;;
+            --sleep-interval) opt_flag=s ;;
+          esac
+          val=${arg#*=}
+          _svc_runit_validate_tail_value "$opt_flag" "${arg%%=*}" "$val" || return 1
+          tail_args+=(-"$opt_flag" "$val")
+          [[ $opt_flag == (n|c) ]] && has_count=true
+          (( index++ ))
+          continue
+          ;;
+        --*)
+          print -u2 -r -- "svc: unsupported runit logs option '$arg'"
+          return 1
+          ;;
+        -?*)
+          if [[ $arg =~ '^-[0-9]+$' ]]; then
+            tail_args+=(-n "${arg#-}")
+            has_count=true
+            (( index++ ))
+            continue
+          fi
+          chars=${arg#-}
+          consumed_next=0
+          for (( char_index = 1; char_index <= ${#chars}; char_index++ )); do
+            ch=${chars[char_index]}
+            case $ch in
+              f|F)
+                tail_args+=(-F)
+                is_following=true
+                ;;
+              q|v)
+                tail_args+=(-"$ch")
+                ;;
+              n|c|s)
+                if (( char_index < ${#chars} )); then
+                  val=${chars[char_index + 1, -1]}
+                elif (( index < $# )); then
+                  val=${argv[index + 1]}
+                  consumed_next=1
+                else
+                  _svc_runit_validate_tail_value "$ch" "-$ch" ""
+                  return 1
+                fi
+                _svc_runit_validate_tail_value "$ch" "-$ch" "$val" || return 1
+                tail_args+=(-"$ch" "$val")
+                [[ $ch == (n|c) ]] && has_count=true
+                break
+                ;;
+              *)
+                print -u2 -r -- "svc: unsupported runit logs option '$arg'"
+                return 1
+                ;;
+            esac
+          done
+          (( index += 1 + consumed_next ))
+          continue
+          ;;
+      esac
+    fi
+    services+=("$arg")
+    (( index++ ))
+  done
+
+  local -aU log_files=()
+  local service
+  if (( ${#services} > 0 )); then
+    for service in "${services[@]}"; do
+      if ! _svc_runit_log_file "$service_dir" "$service" explicit; then
+        print -u2 -r -- "svc: no log file found for '$service'"
+        return 1
+      fi
+      log_files+=("$REPLY")
+    done
+  else
+    if [[ ! -r $service_dir || ! -x $service_dir ]]; then
+      print -u2 -r -- "svc: cannot list services in $service_dir: permission denied"
+      return 1
+    fi
+    _svc_runit_list_services "$service_dir"
+    for service in "${reply[@]}"; do
+      if _svc_runit_log_file "$service_dir" "$service"; then
+        log_files+=("$REPLY")
+      fi
+    done
+    if (( ${#log_files} == 0 )) && [[ -z $SVDIR && -z $LOGDIR ]]; then
+      if [[ -f /var/log/socklog/everything/current ]] || \
+         ( (( EUID != 0 )) && [[ ( -d /var/log/socklog/everything && ! -x /var/log/socklog/everything ) || \
+                                 ( -d /var/log/socklog && ! -x /var/log/socklog ) ]] ); then
+        log_files+=(/var/log/socklog/everything/current)
+      fi
+    fi
+    if (( ${#log_files} == 0 )); then
+      print -u2 -r -- "svc: no log files found for services in $service_dir"
+      return 1
+    fi
+  fi
+
+  if [[ $is_following == false && $has_count == false ]]; then
+    tail_args=(-n 50 "${tail_args[@]}")
+  fi
+
+  local needs_root=false log_file
+  if (( EUID != 0 )); then
+    for log_file in "${log_files[@]}"; do
+      if [[ ! -r $log_file ]]; then
+        needs_root=true
+        break
+      fi
+    done
+  fi
+
+  if [[ $needs_root == true ]]; then
+    _svc_run_as_root tail "${tail_args[@]}" -- "${log_files[@]}"
+    return
+  fi
+  _svc_run tail "${tail_args[@]}" -- "${log_files[@]}"
+}
+
+_svc_runit_complete_services() {
+  local service_dir=$1 include_broken=$2
+  _svc_runit_list_services "$service_dir" "$include_broken" || return 1
+  (( ${#reply} > 0 )) || return 1
+  local -a service_names=("${reply[@]}")
+  local expl
+  _wanted services expl 'service' compadd -a service_names
+}
+
+_svc_runit_complete() {
+  local word
+  for word in "${(@)words[2,CURRENT-1]}"; do
+    [[ $word == -- ]] && break
+    [[ $word == --user ]] && return 1
+  done
+
+  _svc_runit_service_dir allow_inactive 2>/dev/null || return 1
+  local service_dir=$REPLY
+
+  local saw_sv_opt=false saw_v=false saw_now=false saw_end_of_opts=false expect_w_arg=false
+  local verb=""
+  local -i verb_index=0 index
+  for (( index = 2; index < CURRENT; index++ )); do
+    word=$words[index]
+    if [[ $expect_w_arg == true ]]; then
+      [[ $word == <-> ]] || return 1
+      expect_w_arg=false
+      continue
+    fi
+    if [[ -z $verb ]]; then
+      if [[ $saw_end_of_opts == false ]]; then
+        case $word in
+          --)
+            [[ $saw_now == true ]] && return 1
+            saw_end_of_opts=true
+            continue
+            ;;
+          --now)
+            [[ $saw_sv_opt == true || $saw_now == true ]] && return 1
+            saw_now=true
+            continue
+            ;;
+          -v)
+            [[ $saw_now == true ]] && return 1
+            saw_sv_opt=true
+            saw_v=true
+            continue
+            ;;
+          -w)
+            [[ $saw_now == true ]] && return 1
+            saw_sv_opt=true
+            expect_w_arg=true
+            continue
+            ;;
+          -w?*)
+            [[ $saw_now == true ]] && return 1
+            [[ ${word#-w} == <-> ]] || return 1
+            saw_sv_opt=true
+            continue
+            ;;
+          -*)
+            return 1
+            ;;
+        esac
+      fi
+      verb=$word
+      verb_index=$index
+      break
+    fi
+  done
+
+  [[ $expect_w_arg == true ]] && return 1
+
+  if [[ -z $verb ]]; then
+    if [[ $saw_end_of_opts == false && $words[CURRENT] == -* ]]; then
+      [[ $saw_now == true ]] && return 1
+      local -a lead_opts=()
+      [[ $saw_v == false ]] && lead_opts+=(-v)
+      lead_opts+=(-w)
+      [[ $saw_sv_opt == false ]] && lead_opts+=(--now)
+      compadd -- "${lead_opts[@]}"
+      return
+    fi
+    if [[ $saw_now == true ]]; then
+      local -a now_verbs=(
+        'enable:enable service autostart and start'
+        'disable:disable service autostart and stop'
+      )
+      _describe -t commands 'svc command' now_verbs
+      return
+    fi
+
+    local -a sv_verbs=(
+      'status:show service status'
+      'start:start services and wait'
+      'stop:stop services and wait'
+      'restart:restart services and wait'
+      'reload:send HUP to services'
+      'up:start services without waiting'
+      'down:stop services without waiting'
+      'once:start services once without auto-restart'
+      'check:check requested service state'
+      'try-restart:restart services only if running'
+      'force-stop:stop services, killing on timeout'
+      'force-restart:restart services, killing on timeout'
+      'force-reload:reload services, killing on timeout'
+      'pause:send STOP signal to services'
+      'cont:send CONT signal to services'
+      'hup:send HUP signal to services'
+      'alarm:send ALRM signal to services'
+      'interrupt:send INT signal to services'
+      'quit:send QUIT signal to services'
+      '1:send USR1 signal to services'
+      '2:send USR2 signal to services'
+      'term:send TERM signal to services'
+      'kill:send KILL signal to services'
+      'shutdown:stop services and exit runsv'
+      'force-shutdown:stop services and exit runsv, killing on timeout'
+      'exit:stop services and exit runsv without waiting'
+    )
+    if [[ $saw_sv_opt == false && $saw_end_of_opts == false ]]; then
+      sv_verbs=(
+        "${(@)sv_verbs[1,5]}"
+        'logs:show recent service logs (-f follows)'
+        'enable:enable service autostart'
+        'disable:disable service autostart'
+        'daemon-reload:note that runit watches services automatically'
+        "${(@)sv_verbs[6,-1]}"
+        'help:show usage and the service manager in use'
+      )
+    elif [[ $saw_sv_opt == false ]]; then
+      sv_verbs=(
+        "${(@)sv_verbs[1,5]}"
+        'enable:enable service autostart'
+        'disable:disable service autostart'
+        'daemon-reload:note that runit watches services automatically'
+        "${(@)sv_verbs[6,-1]}"
+      )
+    fi
+    _describe -t commands 'svc command' sv_verbs
+    return
+  fi
+
+  local saw_arg_end=false has_now=$saw_now
+  case $verb in
+    enable|disable)
+      [[ $saw_sv_opt == true ]] && return 1
+      for word in "${(@)words[verb_index+1,CURRENT-1]}"; do
+        if [[ $saw_arg_end == false ]]; then
+          case $word in
+            --)
+              saw_arg_end=true
+              continue
+              ;;
+            --now)
+              has_now=true
+              continue
+              ;;
+            -*)
+              return 1
+              ;;
+          esac
+        fi
+      done
+      if [[ $saw_arg_end == false && $words[CURRENT] == -* ]]; then
+        [[ $has_now == false ]] || return 1
+        compadd -- --now
+        return
+      fi
+      if [[ $words[CURRENT] == (*/*|.*) ]]; then
+        if [[ $verb == enable ]]; then
+          _files -/
+        else
+          _files
+        fi
+        return
+      fi
+      if [[ $verb == disable ]]; then
+        _svc_runit_complete_services "$service_dir" include_broken
+        return
+      fi
+      setopt localoptions no_globdots
+      local -aU enable_candidates=()
+      _svc_runit_list_services "$service_dir"
+      enable_candidates+=("${reply[@]}")
+      _svc_runit_available_dirs
+      local repo
+      for repo in "${reply[@]}"; do
+        enable_candidates+=("$repo"/*/run(N-.:h:t))
+      done
+      (( ${#enable_candidates} > 0 )) || return 1
+      local expl
+      _wanted services expl 'service' compadd -a enable_candidates
+      ;;
+    logs)
+      [[ $saw_sv_opt == true || $saw_now == true || $saw_end_of_opts == true ]] && return 1
+      local expect_val=false chars ch
+      local -i ci
+      for word in "${(@)words[verb_index+1,CURRENT-1]}"; do
+        if [[ $expect_val == true ]]; then
+          expect_val=false
+          continue
+        fi
+        if [[ $saw_arg_end == false ]]; then
+          case $word in
+            --)
+              saw_arg_end=true
+              continue
+              ;;
+            --follow|--follow=name|--follow=descriptor|--quiet|--silent|--verbose|--lines=*|--bytes=*|--sleep-interval=*)
+              continue
+              ;;
+            --lines|--bytes|--sleep-interval)
+              expect_val=true
+              continue
+              ;;
+            --*)
+              return 1
+              ;;
+            -<->)
+              continue
+              ;;
+            -?*)
+              chars=${word#-}
+              for (( ci = 1; ci <= ${#chars}; ci++ )); do
+                ch=${chars[ci]}
+                case $ch in
+                  f|F|q|v) ;;
+                  n|c|s)
+                    (( ci == ${#chars} )) && expect_val=true
+                    break
+                    ;;
+                  *)
+                    return 1
+                    ;;
+                esac
+              done
+              continue
+              ;;
+          esac
+        fi
+      done
+      [[ $expect_val == true ]] && return 1
+      if [[ $saw_arg_end == false && $words[CURRENT] == -* ]]; then
+        compadd -- -f --follow -F -n --lines -c --bytes -q --quiet -v --verbose -s --sleep-interval
+        return
+      fi
+      _svc_runit_complete_services "$service_dir"
+      ;;
+    daemon-reload|help)
+      return 1
+      ;;
+    *)
+      [[ $saw_now == true ]] && return 1
+      _svc_runit_is_valid_verb "$verb" || return 1
+      _svc_runit_complete_services "$service_dir"
+      ;;
+  esac
 }
 
 # --- Backend: supervisor ---
@@ -585,7 +1769,7 @@ _svc_supervisor_enable() {
     planned_links[$link_path]=1
 
     if [[ -L $link_path ]]; then
-      if [[ $has_zstat == true ]] && zstat -A link_target_info -L +link "$link_path" 2>/dev/null; then
+      if [[ $has_zstat == true ]] && zstat -A link_target_info -L +link -- "$link_path" 2>/dev/null; then
         [[ ${link_target_info[1]} == $link_target ]] && continue
       fi
       if [[ -e $link_path && ${link_path:A} == ${program_file:A} ]]; then
@@ -696,6 +1880,7 @@ _svc_supervisor_complete_programs() {
 }
 
 _svc_supervisor_complete() {
+  setopt localoptions no_globdots
   # Refuse completions once --user appears before "--", matching runtime behavior.
   local word
   for word in "${(@)words[2,CURRENT-1]}"; do
@@ -732,6 +1917,7 @@ _svc_supervisor_complete() {
 
   local verb=$words[2]
   local -i verb_index=2
+  local saw_lead_now=false
   if [[ $verb == --now ]]; then
     if (( CURRENT == 3 )); then
       local -a now_verbs=(
@@ -741,15 +1927,21 @@ _svc_supervisor_complete() {
       _describe -t commands 'svc command' now_verbs
       return
     fi
+    saw_lead_now=true
     verb=$words[3]
     verb_index=3
+    [[ $verb == (enable|disable) ]] || return 1
   fi
 
   local -i arg_offset=$(( CURRENT - verb_index ))
-  local expl
+  local expl saw_arg_end=false has_now=$saw_lead_now
   case $verb in
     enable)
-      if [[ $words[CURRENT] == -* ]] && (( ! ${words[verb_index+1,CURRENT-1][(Ie)--now]} )); then
+      for word in "${(@)words[verb_index+1,CURRENT-1]}"; do
+        [[ $word == -- ]] && { saw_arg_end=true; break; }
+        [[ $word == --now ]] && has_now=true
+      done
+      if [[ $saw_arg_end == false && $words[CURRENT] == -* && $has_now == false ]]; then
         compadd -- --now
         return
       fi
@@ -772,15 +1964,28 @@ _svc_supervisor_complete() {
       fi
       ;;
     logs)
-      if [[ $words[CURRENT] == -* ]]; then
+      local -i positional_count=0
+      for word in "${(@)words[verb_index+1,CURRENT-1]}"; do
+        if [[ $saw_arg_end == false ]]; then
+          if [[ $word == -- ]]; then
+            saw_arg_end=true
+            continue
+          fi
+          case $word in
+            -f|--follow|-<->)
+              continue
+              ;;
+            -*)
+              return 1
+              ;;
+          esac
+        fi
+        (( positional_count++ ))
+      done
+      if [[ $saw_arg_end == false && $words[CURRENT] == -* ]]; then
         compadd -- -f --follow
         return
       fi
-      local -i positional_count=0
-      for word in "${(@)words[verb_index+1,CURRENT-1]}"; do
-        [[ $word == (-f|--follow) || $word =~ '^-[0-9]+$' ]] && continue
-        (( positional_count++ ))
-      done
       if (( positional_count == 0 )); then
         _svc_supervisor_complete_programs
       elif (( positional_count == 1 )); then
@@ -799,8 +2004,8 @@ _svc_supervisor_complete() {
 
 svc() {
   emulate -L zsh
-  local REPLY
-  local -a reply
+  local REPLY MATCH MBEGIN MEND
+  local -a reply match mbegin mend
 
   if [[ -z $USER || ${(t)USER} != *export* ]]; then
     local resolved_user=${USER:-${LOGNAME:-$USERNAME}}

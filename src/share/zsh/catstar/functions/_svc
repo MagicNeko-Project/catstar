@@ -1,8 +1,8 @@
 #compdef svc
 
 _svc() {
-  local REPLY
-  local -a reply
+  local REPLY MATCH MBEGIN MEND
+  local -a reply match mbegin mend
 
   if [[ -z $USER || ${(t)USER} != *export* ]]; then
     local resolved_user=${USER:-${LOGNAME:-$USERNAME}}
@@ -10,6 +10,7 @@ _svc() {
   fi
 
   (( $+functions[_svc_resolve_backend] )) || svc --help >/dev/null 2>&1
+  (( $+functions[_svc_resolve_backend] )) || return 1
   _svc_resolve_backend || return 1
   _svc_${REPLY}_complete
 }
