@@ -7,8 +7,9 @@ typeset -g TEST_WORKSPACE_DIR=""
 typeset -g CATSTAR_LOADER_SCRIPT=""
 
 SetUp() {
-  TEST_WORKSPACE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/completion_fpath_test_XXXXXX")"
+  TEST_WORKSPACE_DIR="$(mktemp -d "${${TMPDIR:-/tmp}%/}/completion_fpath_test_XXXXXX")"
   CATSTAR_LOADER_SCRIPT="$CATSTAR_ROOT/src/share/zsh/catstar.zsh"
+  unset CATSTAR_LOADERS PREFIX HOMEBREW_PREFIX
 }
 
 TearDown() {
@@ -102,4 +103,75 @@ test_functions_directory_autoloads_files_and_symlinks_only() {
   expect_eq "$(<"$TEST_WORKSPACE_DIR/stdout")" "" "Function autoloading must not emit stdout"
   expect_eq "$(<"$result_file")" "plain=1 linked=1 broken=0 comp=0 dir=0" \
     "Autoloading must include regular files and valid symlinks while skipping _*, directories, and broken symlinks"
+}
+
+test_prefix_completion_directories_follow_homebrew_and_ignore_root_prefix() {
+  local xdg_data_dir="$TEST_WORKSPACE_DIR/xdg-data"
+  local user_completions_dir="$xdg_data_dir/zsh/site-functions"
+  local brew_prefix_dir="$TEST_WORKSPACE_DIR/homebrew"
+  local brew_completions_dir="$brew_prefix_dir/share/zsh/site-functions"
+  local custom_prefix_dir="$TEST_WORKSPACE_DIR/termux-prefix"
+  local prefix_site_dir="$custom_prefix_dir/share/zsh/site-functions"
+  local prefix_vendor_dir="$custom_prefix_dir/share/zsh/vendor-completions"
+  local recorded_fpath_file="$TEST_WORKSPACE_DIR/prefix_fpath"
+
+  mkdir -p "$user_completions_dir" "$brew_completions_dir" "$prefix_site_dir" "$prefix_vendor_dir"
+
+  (
+    XDG_DATA_HOME="$xdg_data_dir"
+    HOMEBREW_PREFIX="$brew_prefix_dir///"
+    PREFIX="$custom_prefix_dir///"
+    source "$CATSTAR_LOADER_SCRIPT"
+    print -l -- "${fpath[@]}" > "$recorded_fpath_file"
+  )
+  assert_status 0 "catstar.zsh must initialize cleanly with custom PREFIX completion dirs"
+
+  local -a recorded_fpath=("${(@f)$(<"$recorded_fpath_file")}")
+  local idx_brew="${recorded_fpath[(Ie)$brew_completions_dir]}"
+  local idx_prefix_site="${recorded_fpath[(Ie)$prefix_site_dir]}"
+  local idx_prefix_vendor="${recorded_fpath[(Ie)$prefix_vendor_dir]}"
+
+  assert_ne "$idx_brew" "0" "Homebrew site-functions must be registered without trailing slash issues"
+  assert_ne "$idx_prefix_site" "0" "PREFIX site-functions must be registered in fpath"
+  assert_ne "$idx_prefix_vendor" "0" "PREFIX vendor-completions must be registered in fpath"
+  assert_eq "$(( idx_brew < idx_prefix_site && idx_prefix_site < idx_prefix_vendor ))" "1" \
+    "Precedence must be Homebrew > PREFIX site-functions > PREFIX vendor-completions"
+
+  # Root, relative, and /usr PREFIX values must not inject bogus dirs or reorder /usr ahead of /usr/local.
+  local root_fpath_file="$TEST_WORKSPACE_DIR/root_prefix_fpath"
+  (
+    XDG_DATA_HOME="$xdg_data_dir"
+    PREFIX="///"
+    source "$CATSTAR_LOADER_SCRIPT"
+    print -l -- "${fpath[@]}" > "$root_fpath_file"
+  )
+  assert_status 0
+  local -a root_fpath=("${(@f)$(<"$root_fpath_file")}")
+  expect_eq "${root_fpath[(Ie)/share/zsh/site-functions]}" "0" "root PREFIX must not add /share/zsh/site-functions"
+
+  if [[ -d /usr/local/share/zsh/site-functions && -d /usr/share/zsh/site-functions ]]; then
+    local usr_fpath_file="$TEST_WORKSPACE_DIR/usr_prefix_fpath"
+    (
+      XDG_DATA_HOME="$xdg_data_dir"
+      PREFIX="/usr"
+      source "$CATSTAR_LOADER_SCRIPT"
+      print -l -- "${fpath[@]}" > "$usr_fpath_file"
+    )
+    local -a usr_fpath=("${(@f)$(<"$usr_fpath_file")}")
+    local idx_usr_local="${usr_fpath[(Ie)/usr/local/share/zsh/site-functions]}"
+    local idx_usr="${usr_fpath[(Ie)/usr/share/zsh/site-functions]}"
+    assert_eq "$(( idx_usr_local < idx_usr ))" "1" "PREFIX=/usr must not move /usr ahead of /usr/local"
+  fi
+}
+
+test_empty_core_functions_directory_emits_no_stdout() {
+  local staged_root="$TEST_WORKSPACE_DIR/empty-core"
+  mkdir -p "$staged_root/catstar/core/functions"
+  ln -s "$CATSTAR_LOADER_SCRIPT" "$staged_root/catstar.zsh"
+
+  local output_file="$TEST_WORKSPACE_DIR/empty_core_stdout"
+  (
+    source "$staged_root/catstar.zsh" >"$output_file" 2>&1
+  )
+  expect_eq "$(<"$output_file")" "" "empty core/functions must not dump autoloaded functions to stdout"
 }

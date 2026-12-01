@@ -148,9 +148,11 @@
   # Register core framework functions in $fpath
   local core_functions_directory="$catstar_directory/core/functions"
   if [[ -d "$core_functions_directory" ]]; then
-    typeset -g -U fpath
     fpath=("$core_functions_directory" $fpath)
-    autoload -Uz "$core_functions_directory"/*(N:t)
+    local -a core_autoload_functions=("$core_functions_directory"/[!_.]*(N-.:t))
+    if (( ${#core_autoload_functions} > 0 )); then
+      autoload -Uz -- "${core_autoload_functions[@]}"
+    fi
   fi
 
   # ---------------------------------------------------------------------------
@@ -165,16 +167,27 @@
   # ---------------------------------------------------------------------------
   # 5. Function Autoloading & Completion Registration
   # ---------------------------------------------------------------------------
-  # Register standard user, Homebrew, and distro completion directories ahead
-  # of Zsh's built-in functions and before Oh My Zsh invokes compinit, so
-  # custom-built Zsh and Homebrew installs discover package completions.
+  # Register standard user, Homebrew, prefix (e.g. Termux), and distro completion
+  # directories ahead of Zsh's built-in functions and before Oh My Zsh invokes
+  # compinit, so custom-built Zsh, Termux, and Homebrew installs discover package
+  # completions.
+  local normalized_homebrew_prefix=""
+  [[ $HOMEBREW_PREFIX == /* ]] && normalized_homebrew_prefix=${HOMEBREW_PREFIX:a}
+  [[ $normalized_homebrew_prefix != / ]] || normalized_homebrew_prefix=""
+
+  local normalized_prefix=""
+  [[ $PREFIX == /* ]] && normalized_prefix=${PREFIX:a}
+  [[ $normalized_prefix != (/|/usr|/usr/local) ]] || normalized_prefix=""
+
   local -a completion_directories=()
   local completion_directory
   for completion_directory in \
     "${XDG_DATA_HOME:-$HOME/.local/share}/zsh/site-functions" \
-    "${HOMEBREW_PREFIX:+$HOMEBREW_PREFIX/share/zsh/site-functions}" \
+    "${normalized_homebrew_prefix:+$normalized_homebrew_prefix/share/zsh/site-functions}" \
     "/opt/homebrew/share/zsh/site-functions" \
     "/home/linuxbrew/.linuxbrew/share/zsh/site-functions" \
+    "${normalized_prefix:+$normalized_prefix/share/zsh/site-functions}" \
+    "${normalized_prefix:+$normalized_prefix/share/zsh/vendor-completions}" \
     "/usr/local/share/zsh/site-functions" \
     "/usr/share/zsh/vendor-completions" \
     "/usr/share/zsh/site-functions"; do
@@ -190,7 +203,7 @@
   if [[ -d "$functions_directory" ]]; then
     fpath=("$functions_directory" $fpath)
 
-    local -a autoload_functions=("$functions_directory"/[!_]*(N-.:t))
+    local -a autoload_functions=("$functions_directory"/[!_.]*(N-.:t))
     if (( ${#autoload_functions} > 0 )); then
       autoload -Uz -- "${autoload_functions[@]}"
     fi
