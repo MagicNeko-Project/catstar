@@ -53,17 +53,17 @@ ztest_report_test_fail() {
   printf "${C_RED}[  FAILED  ]${C_RESET} %s (%.2f ms)\n" "$1" "$2"
 
   if (( ${#TEST_FAILURES} > 0 )); then
-    local fail_line=""
+    local fail_line="" f_body="" f_loc="" f_msg=""
     for fail_line in "${(@)TEST_FAILURES}"; do
-      local f_body="${fail_line#FAIL|}"
-      local f_loc="${f_body%%|*}"
-      local f_msg="${f_body#*|}"
-      print -u2 "${C_RED}${f_loc}: Failure${C_RESET}"
-      print -u2 "${f_msg}"
+      f_body="${fail_line#FAIL|}"
+      f_loc="${f_body%%|*}"
+      f_msg="${f_body#*|}"
+      print -u2 -r -- "${C_RED}${f_loc}: Failure${C_RESET}"
+      print -u2 -r -- "${f_msg}"
     done
   elif (( TEST_SUBSHELL_STATUS != 0 )); then
     local status_msg="$(_ztest_format_exit_status "$TEST_SUBSHELL_STATUS")"
-    print -u2 "${C_RED}${1}: Failure - ${status_msg}${C_RESET}"
+    print -u2 -r -- "${C_RED}${1}: Failure - ${status_msg}${C_RESET}"
   fi
 
   if [[ -s "$_ZTEST_OUTPUT_FILE" ]]; then
