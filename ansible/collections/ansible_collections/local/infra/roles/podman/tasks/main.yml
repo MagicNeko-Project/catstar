@@ -36,3 +36,36 @@
   loop: "{{ podman_subid_check.results | selectattr('rc', 'ne', 0) }}"
   loop_control:
     label: "{{ item.item }}"
+
+# Debian's podman package enables user podman-* units globally in
+# /etc/systemd/user/default.target.wants. If root opens a pam_systemd session
+# (e.g. `sudo -i`), user@0.service starts user podman-restart.service against
+# the system container database and runs `podman stop --service --all` on exit,
+# stopping system Podman containers.
+- name: Create drop-in directories to disable user Podman units for root
+  ansible.builtin.file:
+    path: "/etc/systemd/user/{{ item }}.d"
+    state: directory
+    mode: "0755"
+  loop:
+    - podman.socket
+    - podman.service
+    - podman-restart.service
+    - podman-clean-transient.service
+    - podman-auto-update.service
+    - podman-auto-update.timer
+
+- name: Guard user Podman units against running under UID 0
+  ansible.builtin.copy:
+    dest: "/etc/systemd/user/{{ item }}.d/no-root.conf"
+    content: |
+      [Unit]
+      ConditionUser=!root
+    mode: "0644"
+  loop:
+    - podman.socket
+    - podman.service
+    - podman-restart.service
+    - podman-clean-transient.service
+    - podman-auto-update.service
+    - podman-auto-update.timer
