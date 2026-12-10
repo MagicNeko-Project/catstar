@@ -95,7 +95,11 @@ backup_root_tar() {
 
   printf -v TAR_SAVE_FILE "$TAR_FILE_NAME"
   local -a stage_statuses=(0 0 0 0)
-  tar -I zstd -cp --one-file-system / | openssl "$TAR_OPENSSL_TYPE" -salt -k "$TAR_OPENSSL_PASSWORD" | dd bs=64K | ssh "$TAR_SSH_SERVER" "cat > '$TAR_SAVE_FILE'" \
+  # 通过环境变量传递密码，避免其出现在进程参数（ps）中
+  tar -I zstd -cp --one-file-system / \
+    | TAR_OPENSSL_PASSWORD="$TAR_OPENSSL_PASSWORD" openssl "$TAR_OPENSSL_TYPE" -salt -pass env:TAR_OPENSSL_PASSWORD \
+    | dd bs=64K \
+    | ssh "$TAR_SSH_SERVER" "cat > '$TAR_SAVE_FILE'" \
     || stage_statuses=("${PIPESTATUS[@]}")
 
   # GNU tar 退出码 1：在线文件系统上有文件在读取时被修改，归档仍完整可还原，仅作警告
