@@ -2,6 +2,7 @@ package strategies
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -16,6 +17,22 @@ import (
 )
 
 const defaultStreamingBlockSize = "bs=64K"
+
+// GNU tar exits 1 when files change while being read from a live filesystem.
+// The archive is still complete and restorable, so this is a warning, not a failure.
+const tarExitCodeFilesChanged = 1
+
+func isTarFilesChangedWarning(err error) bool {
+	var exitStatus interface{ ExitCode() int }
+	return errors.As(err, &exitStatus) && exitStatus.ExitCode() == tarExitCodeFilesChanged
+}
+
+func startAndWaitPipelineProcess(pipelineProcess Process) error {
+	if err := pipelineProcess.Start(); err != nil {
+		return fmt.Errorf("failed to start pipeline process: %w", err)
+	}
+	return pipelineProcess.Wait()
+}
 
 // TarSSHEngine runs a streaming backup pipeline: tar | openssl | dd | ssh.
 type TarSSHEngine struct {
@@ -106,13 +123,19 @@ func (engine *TarSSHEngine) Execute(ctx context.Context) error {
 	ddCommand.SetStderr(newSlogWriter(engine.logger, slog.LevelError, "dd"))
 	sshCommand.SetStderr(newSlogWriter(engine.logger, slog.LevelError, "ssh"))
 
-	processes := []Process{tarCommand, sslCommand, ddCommand, sshCommand}
-	for _, pipelineProcess := range processes {
+	pipelineGroup.Go(func() error {
+		err := startAndWaitPipelineProcess(tarCommand)
+		if isTarFilesChangedWarning(err) {
+			engine.logger.Warn("tar reported files changed while reading; archive is complete", "error", err)
+			return nil
+		}
+		return err
+	})
+
+	streamProcesses := []Process{sslCommand, ddCommand, sshCommand}
+	for _, pipelineProcess := range streamProcesses {
 		pipelineGroup.Go(func() error {
-			if err := pipelineProcess.Start(); err != nil {
-				return fmt.Errorf("failed to start pipeline process: %w", err)
-			}
-			return pipelineProcess.Wait()
+			return startAndWaitPipelineProcess(pipelineProcess)
 		})
 	}
 

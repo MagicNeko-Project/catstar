@@ -157,6 +157,56 @@ func TestTarSSHPipeline_DataFlow(t *testing.T) {
 	}
 }
 
+type processExitError struct {
+	code int
+}
+
+func (exitError processExitError) Error() string {
+	return fmt.Sprintf("exit status %d", exitError.code)
+}
+
+func (exitError processExitError) ExitCode() int {
+	return exitError.code
+}
+
+func TestTarSSHPipeline_ExitStatusPolicy(t *testing.T) {
+	testCases := []struct {
+		name           string
+		failingCommand string
+		exitCode       int
+		expectFailure  bool
+	}{
+		{name: "tar files changed while reading is a warning", failingCommand: "tar", exitCode: 1, expectFailure: false},
+		{name: "tar fatal error fails the pipeline", failingCommand: "tar", exitCode: 2, expectFailure: true},
+		{name: "openssl exit 1 fails the pipeline", failingCommand: "openssl", exitCode: 1, expectFailure: true},
+		{name: "ssh exit 1 fails the pipeline", failingCommand: "ssh", exitCode: 1, expectFailure: true},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			testConfig, logger, notifier := createPipelineTestDependencies()
+			mockFactory := NewMockCommandFactory()
+			mockFactory.CustomHandlers[testCase.failingCommand] = func(process *MockProcess) error {
+				if process.Stdin != nil {
+					_, _ = io.Copy(io.Discard, process.Stdin)
+				}
+				return processExitError{code: testCase.exitCode}
+			}
+
+			mockClock := clock.NewMockClock(time.Date(2026, 5, 21, 12, 0, 0, 0, time.UTC))
+			engine := NewTarSSHEngine("tar_job", testConfig.App.MachineName, testConfig.Notifications.SendVerbose, getTarSSHJobConfig(), logger, notifier, mockFactory, mockClock)
+
+			err := engine.Execute(context.Background())
+			if testCase.expectFailure && err == nil {
+				t.Fatalf("expected %s exit %d to fail the pipeline", testCase.failingCommand, testCase.exitCode)
+			}
+			if !testCase.expectFailure && err != nil {
+				t.Fatalf("expected %s exit %d to succeed, got: %v", testCase.failingCommand, testCase.exitCode, err)
+			}
+		})
+	}
+}
+
 func TestTarSSHPipeline_ContextCancellation(t *testing.T) {
 	testConfig, logger, notifier := createPipelineTestDependencies()
 	mockFactory := NewMockCommandFactory()
