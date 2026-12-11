@@ -31,9 +31,10 @@ type Config struct {
 
 // AppConfig defines global application settings.
 type AppConfig struct {
-	MachineName string `yaml:"machine_name" validate:"required"`
-	TimeZone    string `yaml:"timezone" validate:"required,timezone"`
-	LogLevel    string `yaml:"log_level" validate:"omitempty,oneof=debug info warn error"`
+	MachineName string         `yaml:"machine_name" validate:"required"`
+	TimeZone    string         `yaml:"timezone" validate:"required,timezone"`
+	LogLevel    string         `yaml:"log_level" validate:"omitempty,oneof=debug info warn error"`
+	Location    *time.Location `yaml:"-"`
 }
 
 // NotificationsConfig defines notification sinks and settings.
@@ -166,7 +167,7 @@ func Load(configPath string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid timezone %q: %w", parsedConfig.App.TimeZone, err)
 	}
-	time.Local = location
+	parsedConfig.App.Location = location
 
 	return &parsedConfig, nil
 }
@@ -214,7 +215,10 @@ func expandNodeEnv(node *yaml.Node) error {
 		return nil
 	}
 	if node.Kind == yaml.ScalarNode && node.Tag == "!!str" {
-		expanded := expandBracedEnv(node.Value)
+		expanded, err := expandBracedEnv(node.Value)
+		if err != nil {
+			return err
+		}
 		if strings.IndexByte(expanded, 0) >= 0 {
 			return fmt.Errorf("configuration value contains NUL byte")
 		}
@@ -229,12 +233,13 @@ func expandNodeEnv(node *yaml.Node) error {
 	return nil
 }
 
-// expandBracedEnv expands strictly braced ${VAR_NAME} references using os.Getenv.
+// expandBracedEnv expands strictly braced ${VAR_NAME} references using os.LookupEnv,
+// failing closed if a referenced environment variable is unset.
 // Bare $VAR tokens are preserved literally so passwords containing '$' are not corrupted.
 // Use $${VAR_NAME} to emit a literal "${VAR_NAME}".
-func expandBracedEnv(input string) string {
+func expandBracedEnv(input string) (string, error) {
 	if !strings.Contains(input, "${") {
-		return input
+		return input, nil
 	}
 	var out strings.Builder
 	out.Grow(len(input))
@@ -250,7 +255,11 @@ func expandBracedEnv(input string) string {
 			if closeIdx > 0 {
 				varName := input[i+2 : i+2+closeIdx]
 				if isValidEnvVarName(varName) {
-					out.WriteString(os.Getenv(varName))
+					val, exists := os.LookupEnv(varName)
+					if !exists {
+						return "", fmt.Errorf("environment variable %q referenced in configuration is not set", varName)
+					}
+					out.WriteString(val)
 					i += 2 + closeIdx + 1
 					continue
 				}
@@ -259,7 +268,7 @@ func expandBracedEnv(input string) string {
 		out.WriteByte(input[i])
 		i++
 	}
-	return out.String()
+	return out.String(), nil
 }
 
 func isValidEnvVarName(name string) bool {

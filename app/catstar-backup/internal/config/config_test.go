@@ -437,4 +437,32 @@ jobs:
 			t.Error("expected one_file_system: false to be honored")
 		}
 	})
+
+	t.Run("FailsClosedOnUnsetEnvVarAndNonHTTPURL", func(t *testing.T) {
+		unsetYAML := `
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+telemetry:
+  ping_start_url: "${DEFINITELY_UNSET_CATSTAR_VAR}"
+`
+		p := filepath.Join(t.TempDir(), "unset.yaml")
+		_ = os.WriteFile(p, []byte(unsetYAML), 0644)
+		if _, err := Load(p); err == nil {
+			t.Fatal("expected error for unset environment variable reference")
+		}
+
+		fileURLYAML := `
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+telemetry:
+  ping_start_url: "file:///etc/passwd"
+`
+		p2 := filepath.Join(t.TempDir(), "fileurl.yaml")
+		_ = os.WriteFile(p2, []byte(fileURLYAML), 0644)
+		if _, err := Load(p2); err == nil {
+			t.Fatal("expected error for non-HTTP scheme in ping_start_url")
+		}
+	})
 }
