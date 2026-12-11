@@ -39,18 +39,22 @@ type App struct {
 // NewApp wires together dependencies and initializes the backup execution plan.
 func NewApp(configuration *config.Config, outputStream io.Writer, clockProvider clock.Provider) (*App, error) {
 	secretRedactor := observability.NewSecretRedactorFromConfig(configuration)
-	logBuffer := observability.NewRedactingLogBuffer(secretRedactor)
+	logBuffer := observability.NewLogBuffer()
 	var logWriter io.Writer = logBuffer
 	if outputStream != nil && outputStream != logBuffer {
 		logWriter = io.MultiWriter(outputStream, logBuffer)
 	}
+	logWriter = observability.NewRedactingWriter(logWriter, secretRedactor)
 
 	var logLevel slog.Level
 	if err := logLevel.UnmarshalText([]byte(configuration.App.LogLevel)); err != nil {
 		logLevel = slog.LevelInfo
 	}
 
-	logger := slog.New(slog.NewTextHandler(logWriter, &slog.HandlerOptions{Level: logLevel}))
+	logger := slog.New(slog.NewTextHandler(logWriter, &slog.HandlerOptions{
+		Level:       logLevel,
+		ReplaceAttr: secretRedactor.ReplaceAttr,
+	}))
 
 	telemetryHTTPClient := observability.NewHardenedHTTPClient(defaultTelemetryTimeout)
 	notificationHTTPClient := observability.NewHardenedHTTPClient(defaultNotificationTimeout)

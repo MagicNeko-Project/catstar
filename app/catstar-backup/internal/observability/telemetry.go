@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -21,6 +24,16 @@ const (
 	maxHTTPRedirects       = 10
 	redactedPlaceholder    = "[REDACTED]"
 )
+
+// SanitizeRequestError strips the request URL from *url.Error so secret-bearing
+// URLs (Healthchecks.io UUIDs, tokens, webhooks) never leak into error strings.
+func SanitizeRequestError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return fmt.Errorf("%s request failed: %w", urlErr.Op, urlErr.Err)
+	}
+	return err
+}
 
 // SecretRedactor replaces sensitive strings with a fixed placeholder.
 type SecretRedactor struct {
@@ -59,7 +72,17 @@ func NewSecretRedactor(secrets []string) *SecretRedactor {
 	return &SecretRedactor{replacer: strings.NewReplacer(pairs...)}
 }
 
-// NewSecretRedactorFromConfig extracts all configured credentials into a SecretRedactor.
+func extractRepoPassword(repo string) string {
+	candidate := strings.TrimPrefix(repo, "rest:")
+	parsed, err := url.Parse(candidate)
+	if err != nil || parsed.User == nil {
+		return ""
+	}
+	pw, _ := parsed.User.Password()
+	return pw
+}
+
+// NewSecretRedactorFromConfig extracts all configured credentials and secret-bearing URLs.
 func NewSecretRedactorFromConfig(cfg *config.Config) *SecretRedactor {
 	if cfg == nil {
 		return &SecretRedactor{}
@@ -71,12 +94,13 @@ func NewSecretRedactorFromConfig(cfg *config.Config) *SecretRedactor {
 	if cfg.Notifications.Discord != nil {
 		secrets = append(secrets, cfg.Notifications.Discord.WebhookURL)
 	}
+	secrets = append(secrets, cfg.Telemetry.PingStartURL, cfg.Telemetry.PingEndURL, cfg.Telemetry.JournalUploadURL)
 	for _, job := range cfg.Jobs {
 		if job.Restic != nil {
-			secrets = append(secrets, job.Restic.Password)
+			secrets = append(secrets, job.Restic.Password, extractRepoPassword(job.Restic.Repository))
 		}
 		if job.BtrfsRestic != nil {
-			secrets = append(secrets, job.BtrfsRestic.Password)
+			secrets = append(secrets, job.BtrfsRestic.Password, extractRepoPassword(job.BtrfsRestic.Repository))
 		}
 		if job.TarSSH != nil {
 			secrets = append(secrets, job.TarSSH.OpenSSLPassword)
@@ -91,6 +115,44 @@ func (r *SecretRedactor) Redact(input string) string {
 		return input
 	}
 	return r.replacer.Replace(input)
+}
+
+// ReplaceAttr is a slog.HandlerOptions.ReplaceAttr hook that redacts secrets
+// before TextHandler escapes quotes, backslashes, or newlines.
+func (r *SecretRedactor) ReplaceAttr(_ []string, attr slog.Attr) slog.Attr {
+	if r == nil || r.replacer == nil {
+		return attr
+	}
+	switch attr.Value.Kind() {
+	case slog.KindString:
+		return slog.String(attr.Key, r.Redact(attr.Value.String()))
+	case slog.KindAny:
+		if err, ok := attr.Value.Any().(error); ok && err != nil {
+			return slog.String(attr.Key, r.Redact(err.Error()))
+		}
+	}
+	return attr
+}
+
+type redactingWriter struct {
+	dst      io.Writer
+	redactor *SecretRedactor
+}
+
+// NewRedactingWriter wraps dst so all written bytes are scrubbed before reaching dst.
+func NewRedactingWriter(dst io.Writer, redactor *SecretRedactor) io.Writer {
+	if redactor == nil || redactor.replacer == nil {
+		return dst
+	}
+	return &redactingWriter{dst: dst, redactor: redactor}
+}
+
+func (w *redactingWriter) Write(p []byte) (int, error) {
+	scrubbed := w.redactor.Redact(string(p))
+	if _, err := io.WriteString(w.dst, scrubbed); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }
 
 // NewHardenedHTTPClient returns an http.Client that refuses cross-host and
@@ -176,13 +238,13 @@ func (telemetry *TelemetryClient) PingStart(ctx context.Context, message string)
 
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, telemetry.config.Telemetry.PingStartURL, strings.NewReader(telemetry.redactor.Redact(message)))
 	if err != nil {
-		return fmt.Errorf("failed to create start ping request: %w", err)
+		return fmt.Errorf("failed to create start ping request: %w", SanitizeRequestError(err))
 	}
 	request.Header.Set("Content-Type", "text/plain")
 
 	response, err := telemetry.httpClient.Do(request)
 	if err != nil {
-		return fmt.Errorf("failed to execute start ping: %w", err)
+		return fmt.Errorf("failed to execute start ping: %w", SanitizeRequestError(err))
 	}
 	defer response.Body.Close()
 	_, _ = io.Copy(io.Discard, response.Body)
@@ -206,13 +268,13 @@ func (telemetry *TelemetryClient) PingEnd(ctx context.Context, statusCode int, l
 
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, strings.NewReader(telemetry.redactor.Redact(logText)))
 	if err != nil {
-		return fmt.Errorf("failed to create end ping request: %w", err)
+		return fmt.Errorf("failed to create end ping request: %w", SanitizeRequestError(err))
 	}
 	request.Header.Set("Content-Type", "text/plain")
 
 	response, err := telemetry.httpClient.Do(request)
 	if err != nil {
-		return fmt.Errorf("failed to execute end ping: %w", err)
+		return fmt.Errorf("failed to execute end ping: %w", SanitizeRequestError(err))
 	}
 	defer response.Body.Close()
 	_, _ = io.Copy(io.Discard, response.Body)

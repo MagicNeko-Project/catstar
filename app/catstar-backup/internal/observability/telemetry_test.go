@@ -1,9 +1,11 @@
 package observability
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -190,5 +192,54 @@ func TestSecretRedactor_AndUploadLogsBounds(t *testing.T) {
 	cfg.Telemetry.JournalUploadURL = mockServer.URL + "/upload-huge"
 	if got := client.UploadLogs(context.Background(), rawLog); strings.HasPrefix(got, "日志：") || len(got) > len(rawLog)+64 {
 		t.Errorf("oversized 200 upload response should fall back to redacted log, got len=%d", len(got))
+	}
+}
+
+func TestTelemetry_SanitizesPingErrorsAndRedactsEscapedSlog(t *testing.T) {
+	closedServer := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedURL := closedServer.URL
+	closedServer.Close()
+
+	pingUUID := "hc-secret-uuid-98765"
+	quotedSecret := "pa\"ss\nword\\secret"
+	repoSecret := "REPO_URL_SECRET_PW"
+
+	cfg := &config.Config{
+		Telemetry: config.TelemetryConfig{
+			PingStartURL: closedURL + "/" + pingUUID + "/start",
+			PingEndURL:   closedURL + "/" + pingUUID,
+		},
+		Jobs: []config.JobConfig{
+			{
+				Name: "r",
+				Type: "restic",
+				Restic: &config.ResticConfig{
+					Repository: "rest:https://backup:" + repoSecret + "@example.com/repo",
+					Password:   quotedSecret,
+				},
+			},
+		},
+	}
+
+	client := NewTelemetryClient(cfg, &http.Client{Timeout: time.Second})
+	if err := client.PingStart(context.Background(), "start"); err == nil || strings.Contains(err.Error(), pingUUID) {
+		t.Errorf("PingStart error should be non-nil and not leak UUID, got: %v", err)
+	}
+	if err := client.PingEnd(context.Background(), 1, "logs"); err == nil || strings.Contains(err.Error(), pingUUID) {
+		t.Errorf("PingEnd error should be non-nil and not leak UUID, got: %v", err)
+	}
+
+	redactor := NewSecretRedactorFromConfig(cfg)
+	var stdoutBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(NewRedactingWriter(&stdoutBuf, redactor), &slog.HandlerOptions{
+		ReplaceAttr: redactor.ReplaceAttr,
+	}))
+	logger.Error("auth failed", "secret", quotedSecret, "repo", cfg.Jobs[0].Restic.Repository, "url", cfg.Telemetry.PingEndURL)
+
+	out := stdoutBuf.String()
+	for _, leak := range []string{pingUUID, repoSecret, "pa\\\"ss", "word\\\\secret"} {
+		if strings.Contains(out, leak) {
+			t.Errorf("stdout log leaked secret fragment %q in:\n%s", leak, out)
+		}
 	}
 }

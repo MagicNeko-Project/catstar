@@ -71,8 +71,7 @@ func NewCompositeNotifier(configuration *config.Config, logger *slog.Logger, htt
 	}
 }
 
-// Send dispatches a message concurrently to all registered notifiers.
-func (composite *CompositeNotifier) Send(ctx context.Context, message string) {
+func (composite *CompositeNotifier) dispatch(ctx context.Context, label string, send func(context.Context, Notifier) error) {
 	if len(composite.notifiers) == 0 {
 		return
 	}
@@ -86,8 +85,8 @@ func (composite *CompositeNotifier) Send(ctx context.Context, message string) {
 			timeoutContext, cancelTimeout := context.WithTimeout(ctx, defaultNotificationTimeout)
 			defer cancelTimeout()
 
-			if err := notifier.Send(timeoutContext, message); err != nil {
-				composite.logger.Error("Failed to dispatch notification",
+			if err := send(timeoutContext, notifier); err != nil {
+				composite.logger.Error(label,
 					"notifier", notifier.Name(),
 					"error", err,
 				)
@@ -97,30 +96,18 @@ func (composite *CompositeNotifier) Send(ctx context.Context, message string) {
 	waitGroup.Wait()
 }
 
+// Send dispatches a message concurrently to all registered notifiers.
+func (composite *CompositeNotifier) Send(ctx context.Context, message string) {
+	composite.dispatch(ctx, "Failed to dispatch notification", func(ctx context.Context, n Notifier) error {
+		return n.Send(ctx, message)
+	})
+}
+
 // SendSummary dispatches a summary message, respecting individual skip flags.
 func (composite *CompositeNotifier) SendSummary(ctx context.Context, message string) {
-	if len(composite.notifiers) == 0 {
-		return
-	}
-
-	var waitGroup sync.WaitGroup
-	for _, registeredNotifier := range composite.notifiers {
-		waitGroup.Add(1)
-		go func(notifier Notifier) {
-			defer waitGroup.Done()
-
-			timeoutContext, cancelTimeout := context.WithTimeout(ctx, defaultNotificationTimeout)
-			defer cancelTimeout()
-
-			if err := notifier.SendSummary(timeoutContext, message); err != nil {
-				composite.logger.Error("Failed to dispatch summary notification",
-					"notifier", notifier.Name(),
-					"error", err,
-				)
-			}
-		}(registeredNotifier)
-	}
-	waitGroup.Wait()
+	composite.dispatch(ctx, "Failed to dispatch summary notification", func(ctx context.Context, n Notifier) error {
+		return n.SendSummary(ctx, message)
+	})
 }
 
 // sanitizeRequestError strips the request URL from *url.Error so tokens or

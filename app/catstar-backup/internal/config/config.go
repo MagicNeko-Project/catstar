@@ -53,7 +53,7 @@ type TelegramConfig struct {
 }
 
 type DiscordConfig struct {
-	WebhookURL  string `yaml:"webhook_url" validate:"required,url"`
+	WebhookURL  string `yaml:"webhook_url" validate:"required,http_url"`
 	Username    string `yaml:"username" validate:"required"`
 	SkipSummary bool   `yaml:"skip_summary"`
 }
@@ -65,10 +65,10 @@ type DebugConfig struct {
 
 // TelemetryConfig defines HTTP endpoints for status tracking and logging.
 type TelemetryConfig struct {
-	PingStartURL     string `yaml:"ping_start_url" validate:"omitempty,url"`
-	PingEndURL       string `yaml:"ping_end_url" validate:"omitempty,url"`
+	PingStartURL     string `yaml:"ping_start_url" validate:"omitempty,http_url"`
+	PingEndURL       string `yaml:"ping_end_url" validate:"omitempty,http_url"`
 	PingAppendStatus bool   `yaml:"ping_append_status"`
-	JournalUploadURL string `yaml:"journal_upload_url" validate:"omitempty,url"`
+	JournalUploadURL string `yaml:"journal_upload_url" validate:"omitempty,http_url"`
 }
 
 // JobConfig represents a single backup strategy task.
