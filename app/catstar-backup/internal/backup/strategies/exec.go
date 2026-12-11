@@ -2,10 +2,16 @@ package strategies
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
+	"os"
 	"os/exec"
+	"syscall"
+	"time"
 )
+
+const defaultProcessWaitDelay = 5 * time.Second
 
 // Process abstracts command execution capabilities.
 type Process interface {
@@ -25,16 +31,38 @@ type CommandFactory interface {
 }
 
 type DefaultCommandFactory struct {
-	logger *slog.Logger
+	logger    *slog.Logger
+	waitDelay time.Duration
 }
 
 func NewDefaultCommandFactory(logger *slog.Logger) *DefaultCommandFactory {
-	return &DefaultCommandFactory{logger: logger}
+	return &DefaultCommandFactory{
+		logger:    logger,
+		waitDelay: defaultProcessWaitDelay,
+	}
 }
 
 func (factory *DefaultCommandFactory) Create(ctx context.Context, commandName string, arguments ...string) Process {
+	command := exec.CommandContext(ctx, commandName, arguments...)
+	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	command.Cancel = func() error {
+		if command.Process == nil {
+			return os.ErrProcessDone
+		}
+		err := syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	waitDelay := factory.waitDelay
+	if waitDelay <= 0 {
+		waitDelay = defaultProcessWaitDelay
+	}
+	command.WaitDelay = waitDelay
+
 	return &DefaultProcess{
-		command: exec.CommandContext(ctx, commandName, arguments...),
+		command: command,
 		logger:  factory.logger,
 	}
 }

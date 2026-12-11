@@ -20,6 +20,7 @@ import (
 const (
 	defaultTelemetryTimeout    = 15 * time.Second
 	defaultNotificationTimeout = 10 * time.Second
+	defaultReportingTimeout    = 30 * time.Second
 )
 
 // App manages the lifecycle, orchestration, and execution of backup operations.
@@ -124,14 +125,17 @@ func (app *App) Run(ctx context.Context) int {
 
 	finalLogContent := fmt.Sprintf("Catstar - 喵星备份日志\n%s\n=================================\n", app.logBuffer.String())
 
+	reportCtx, cancelReport := context.WithTimeout(context.WithoutCancel(ctx), defaultReportingTimeout)
+	defer cancelReport()
+
 	if app.config.Telemetry.PingEndURL != "" {
-		if err := app.telemetry.PingEnd(ctx, statusCode, finalLogContent); err != nil {
+		if err := app.telemetry.PingEnd(reportCtx, statusCode, finalLogContent); err != nil {
 			app.logger.Error("Failed to send end ping", "error", err)
 		}
 	}
 
 	if executionError != nil {
-		journalLink := app.telemetry.UploadLogs(ctx, finalLogContent)
+		journalLink := app.telemetry.UploadLogs(reportCtx, finalLogContent)
 		failureMessage := fmt.Sprintf("%s 备份失败❌！\n错误码：%d\n开始：%s\n结束：%s\n%s",
 			app.config.App.MachineName,
 			statusCode,
@@ -139,7 +143,7 @@ func (app *App) Run(ctx context.Context) int {
 			backupEndTime.Format("2006-01-02 15:04:05"),
 			journalLink,
 		)
-		app.notifier.Send(ctx, failureMessage)
+		app.notifier.Send(reportCtx, failureMessage)
 		app.logger.Error("Backup completed with errors", "duration", backupEndTime.Sub(backupStartTime), "error", executionError)
 		return statusCode
 	}
@@ -148,14 +152,14 @@ func (app *App) Run(ctx context.Context) int {
 		shouldSendSummary := len(app.config.Notifications.SummaryHours) == 0 || slices.Contains(app.config.Notifications.SummaryHours, backupEndTime.Hour())
 
 		if shouldSendSummary {
-			journalLink := app.telemetry.UploadLogs(ctx, finalLogContent)
+			journalLink := app.telemetry.UploadLogs(reportCtx, finalLogContent)
 			successMessage := fmt.Sprintf("%s 备份完成✅\n开始：%s\n结束：%s\n%s",
 				app.config.App.MachineName,
 				backupStartTime.Format("2006-01-02 15:04:05"),
 				backupEndTime.Format("2006-01-02 15:04:05"),
 				journalLink,
 			)
-			app.notifier.SendSummary(ctx, successMessage)
+			app.notifier.SendSummary(reportCtx, successMessage)
 		}
 		app.logger.Info("Backup completed successfully", "duration", backupEndTime.Sub(backupStartTime))
 	}

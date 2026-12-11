@@ -70,7 +70,7 @@ func (orchestrator *Orchestrator) Run(ctx context.Context) error {
 	if orchestrator.config.Notifications.SendVerbose {
 		endTimestamp := orchestrator.clockProvider.Now().Format("2006-01-02 15:04:05")
 		endMessage := fmt.Sprintf("%s 结束备份时间: %s", orchestrator.config.App.MachineName, endTimestamp)
-		orchestrator.notifier.Send(ctx, endMessage)
+		orchestrator.notifier.Send(context.WithoutCancel(ctx), endMessage)
 	}
 
 	if len(accumulatedErrors) > 0 {
