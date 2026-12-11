@@ -28,6 +28,8 @@ telemetry:
 jobs:
   - name: "Test Execution Job"
     type: "test"
+    test:
+      exit_code: 0
 
   - name: "System Root Restic"
     type: "restic"
@@ -36,6 +38,7 @@ jobs:
       repository: "sftp:user@host:/backups/root"
       password: "${RESTIC_PASSWORD}"
       pack_size: "64"
+      one_file_system: true
 
   - name: "Docker Volumes BTRFS"
     type: "btrfs_restic"

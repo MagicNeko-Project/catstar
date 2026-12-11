@@ -2,6 +2,7 @@ package strategies
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -15,6 +16,49 @@ import (
 	"github.com/MagicNeko-Project/catstar-backup/internal/notify"
 )
 
+// Restic exits 3 when some source files could not be read, but the snapshot
+// was still created and is valid.
+const resticExitCodeIncomplete = 3
+
+// ExitCodeError represents a failure carrying an explicit process exit code.
+type ExitCodeError struct {
+	Code    int
+	Message string
+}
+
+func (e *ExitCodeError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	return fmt.Sprintf("exit status %d", e.Code)
+}
+
+func (e *ExitCodeError) ExitCode() int { return e.Code }
+
+// PartialSuccessError indicates a backup completed with warnings (such as
+// restic exit 3 where some files were unreadable but a valid snapshot was saved).
+type PartialSuccessError struct {
+	Code    int
+	Message string
+	Err     error
+}
+
+func (e *PartialSuccessError) Error() string {
+	if e.Err != nil {
+		return fmt.Sprintf("%s: %v", e.Message, e.Err)
+	}
+	return e.Message
+}
+
+func (e *PartialSuccessError) Unwrap() error          { return e.Err }
+func (e *PartialSuccessError) ExitCode() int          { return e.Code }
+func (e *PartialSuccessError) IsPartialSuccess() bool { return true }
+
+func isResticIncompleteSnapshot(err error) bool {
+	var exitStatus interface{ ExitCode() int }
+	return errors.As(err, &exitStatus) && exitStatus.ExitCode() == resticExitCodeIncomplete
+}
+
 // ----------------------------------------------------------------------------
 // Test Engine
 // ----------------------------------------------------------------------------
@@ -23,6 +67,7 @@ type TestEngine struct {
 	jobName     string
 	machineName string
 	verbose     bool
+	exitCode    int
 	logger      *slog.Logger
 	notifier    *notify.CompositeNotifier
 }
@@ -31,6 +76,7 @@ func NewTestEngine(
 	jobName string,
 	machineName string,
 	verbose bool,
+	exitCode int,
 	logger *slog.Logger,
 	notifier *notify.CompositeNotifier,
 ) *TestEngine {
@@ -38,6 +84,7 @@ func NewTestEngine(
 		jobName:     jobName,
 		machineName: machineName,
 		verbose:     verbose,
+		exitCode:    exitCode,
 		logger:      logger.With("job", jobName),
 		notifier:    notifier,
 	}
@@ -53,6 +100,13 @@ func (engine *TestEngine) Execute(ctx context.Context) error {
 
 	for stepIndex := 1; stepIndex <= 2; stepIndex++ {
 		engine.logger.Info(fmt.Sprintf("测试备份消息：123*%d", stepIndex))
+	}
+
+	if engine.exitCode != 0 {
+		return &ExitCodeError{
+			Code:    engine.exitCode,
+			Message: fmt.Sprintf("test engine simulated failure with exit code %d", engine.exitCode),
+		}
 	}
 
 	return nil
@@ -138,6 +192,14 @@ func (engine *ResticEngine) Execute(ctx context.Context) error {
 	backupArgs = append(backupArgs, engine.config.Root)
 
 	if err := runSimpleCommand(ctx, engine.commandFactory, engine.logger, resticEnvironment, "restic", backupArgs...); err != nil {
+		if isResticIncompleteSnapshot(err) {
+			engine.logger.Warn("Restic completed with unreadable files (exit 3); snapshot was saved and is valid", "error", err)
+			return &PartialSuccessError{
+				Code:    resticExitCodeIncomplete,
+				Message: "restic completed with unreadable files; snapshot saved",
+				Err:     err,
+			}
+		}
 		return fmt.Errorf("restic backup failed: %w", err)
 	}
 
@@ -255,6 +317,14 @@ func (engine *BtrfsResticEngine) Execute(ctx context.Context) error {
 	}
 
 	if err := runSimpleCommand(ctx, engine.commandFactory, engine.logger, resticEnvironment, "restic", "backup", "--exclude-caches", engine.config.SnapshotsRoot); err != nil {
+		if isResticIncompleteSnapshot(err) {
+			engine.logger.Warn("Restic backup of btrfs snapshots completed with unreadable files (exit 3); snapshot was saved and is valid", "error", err)
+			return &PartialSuccessError{
+				Code:    resticExitCodeIncomplete,
+				Message: "restic backup of btrfs snapshots completed with unreadable files; snapshot saved",
+				Err:     err,
+			}
+		}
 		engine.logger.Error("Restic backup of btrfs snapshots failed", "error", err)
 		return fmt.Errorf("restic backup of btrfs snapshots failed: %w", err)
 	}

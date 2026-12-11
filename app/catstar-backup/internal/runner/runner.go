@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"slices"
 	"time"
 
@@ -24,13 +25,15 @@ const (
 
 // App manages the lifecycle, orchestration, and execution of backup operations.
 type App struct {
-	config        *config.Config
-	logger        *slog.Logger
-	telemetry     *observability.TelemetryClient
-	notifier      *notify.CompositeNotifier
-	logBuffer     *observability.LogBuffer
-	engines       []backup.Engine
-	clockProvider clock.Provider
+	config         *config.Config
+	logger         *slog.Logger
+	telemetry      *observability.TelemetryClient
+	notifier       *notify.CompositeNotifier
+	logBuffer      *observability.LogBuffer
+	redactor       *observability.SecretRedactor
+	journalFetcher observability.JournalFetcher
+	engines        []backup.Engine
+	clockProvider  clock.Provider
 }
 
 // NewApp wires together dependencies and initializes the backup execution plan.
@@ -64,7 +67,11 @@ func NewApp(configuration *config.Config, outputStream io.Writer, clockProvider 
 
 		switch config.StrategyType(job.Type) {
 		case config.StrategyTypeTest:
-			engines = append(engines, strategies.NewTestEngine(job.Name, machineName, sendVerbose, logger, compositeNotifier))
+			exitCode := 0
+			if job.Test != nil {
+				exitCode = job.Test.ExitCode
+			}
+			engines = append(engines, strategies.NewTestEngine(job.Name, machineName, sendVerbose, exitCode, logger, compositeNotifier))
 		case config.StrategyTypeTarSSH:
 			if job.TarSSH == nil {
 				return nil, fmt.Errorf("job %q is missing tar_ssh configuration block", job.Name)
@@ -86,14 +93,28 @@ func NewApp(configuration *config.Config, outputStream io.Writer, clockProvider 
 	}
 
 	return &App{
-		config:        configuration,
-		logger:        logger,
-		telemetry:     telemetryClient,
-		notifier:      compositeNotifier,
-		logBuffer:     logBuffer,
-		engines:       engines,
-		clockProvider: clockProvider,
+		config:         configuration,
+		logger:         logger,
+		telemetry:      telemetryClient,
+		notifier:       compositeNotifier,
+		logBuffer:      logBuffer,
+		redactor:       secretRedactor,
+		journalFetcher: observability.CollectSystemdJournal,
+		engines:        engines,
+		clockProvider:  clockProvider,
 	}, nil
+}
+
+func (app *App) buildFinalLogContent(ctx context.Context) string {
+	baseLog := fmt.Sprintf("Catstar - 喵星备份日志\n%s\n=================================\n", app.logBuffer.String())
+	if app.journalFetcher != nil {
+		if invocationID := os.Getenv("INVOCATION_ID"); invocationID != "" {
+			if systemdJournal := app.journalFetcher(ctx, invocationID); systemdJournal != "" {
+				baseLog += systemdJournal + "\n"
+			}
+		}
+	}
+	return app.redactor.Redact(baseLog)
 }
 
 // Run executes configured backup operations and returns an application exit status code.
@@ -118,15 +139,12 @@ func (app *App) Run(ctx context.Context) int {
 
 	backupEndTime := app.clockProvider.Now()
 
-	statusCode := 0
-	if executionError != nil {
-		statusCode = 1
-	}
-
-	finalLogContent := fmt.Sprintf("Catstar - 喵星备份日志\n%s\n=================================\n", app.logBuffer.String())
+	statusCode, partialOnly := backup.ClassifyError(executionError)
 
 	reportCtx, cancelReport := context.WithTimeout(context.WithoutCancel(ctx), defaultReportingTimeout)
 	defer cancelReport()
+
+	finalLogContent := app.buildFinalLogContent(reportCtx)
 
 	if app.config.Telemetry.PingEndURL != "" {
 		if err := app.telemetry.PingEnd(reportCtx, statusCode, finalLogContent); err != nil {
@@ -136,6 +154,19 @@ func (app *App) Run(ctx context.Context) int {
 
 	if executionError != nil {
 		journalLink := app.telemetry.UploadLogs(reportCtx, finalLogContent)
+		if partialOnly {
+			partialMessage := fmt.Sprintf("%s 备份部分完成⚠️（部分文件不可读，快照已保存）\n状态码：%d\n开始：%s\n结束：%s\n%s",
+				app.config.App.MachineName,
+				statusCode,
+				backupStartTime.Format("2006-01-02 15:04:05"),
+				backupEndTime.Format("2006-01-02 15:04:05"),
+				journalLink,
+			)
+			app.notifier.Send(reportCtx, partialMessage)
+			app.logger.Warn("Backup completed with partial success", "status_code", statusCode, "duration", backupEndTime.Sub(backupStartTime), "error", executionError)
+			return statusCode
+		}
+
 		failureMessage := fmt.Sprintf("%s 备份失败❌！\n错误码：%d\n开始：%s\n结束：%s\n%s",
 			app.config.App.MachineName,
 			statusCode,
@@ -144,7 +175,7 @@ func (app *App) Run(ctx context.Context) int {
 			journalLink,
 		)
 		app.notifier.Send(reportCtx, failureMessage)
-		app.logger.Error("Backup completed with errors", "duration", backupEndTime.Sub(backupStartTime), "error", executionError)
+		app.logger.Error("Backup completed with errors", "status_code", statusCode, "duration", backupEndTime.Sub(backupStartTime), "error", executionError)
 		return statusCode
 	}
 

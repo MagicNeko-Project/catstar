@@ -2,6 +2,7 @@ package strategies
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -32,7 +33,7 @@ func createTestDependencies() (*config.Config, *slog.Logger, *notify.CompositeNo
 
 func TestTestEngine_Success(t *testing.T) {
 	testConfig, logger, notifier := createTestDependencies()
-	testEngine := NewTestEngine("test_job", testConfig.App.MachineName, testConfig.Notifications.SendVerbose, logger, notifier)
+	testEngine := NewTestEngine("test_job", testConfig.App.MachineName, testConfig.Notifications.SendVerbose, 0, logger, notifier)
 
 	if testEngine.Name() != "test_job" {
 		t.Fatalf("expected job name 'test_job', got %q", testEngine.Name())
@@ -40,6 +41,46 @@ func TestTestEngine_Success(t *testing.T) {
 
 	if err := testEngine.Execute(context.Background()); err != nil {
 		t.Fatalf("expected test engine execution to succeed, got %v", err)
+	}
+}
+
+func TestTestEngine_FailureInjection(t *testing.T) {
+	testConfig, logger, notifier := createTestDependencies()
+	testEngine := NewTestEngine("test_fail_job", testConfig.App.MachineName, false, 42, logger, notifier)
+
+	err := testEngine.Execute(context.Background())
+	if err == nil {
+		t.Fatal("expected error for non-zero test exit_code")
+	}
+	var exitStatus interface{ ExitCode() int }
+	if !errors.As(err, &exitStatus) || exitStatus.ExitCode() != 42 {
+		t.Fatalf("expected exit code 42, got %v", err)
+	}
+}
+
+func TestResticEngine_PartialSuccessExit3(t *testing.T) {
+	testConfig, logger, notifier := createTestDependencies()
+	mockFactory := NewMockCommandFactory()
+	callCount := 0
+	mockFactory.CustomHandlers["restic"] = func(process *MockProcess) error {
+		callCount++
+		if callCount == 1 {
+			return nil // restic version
+		}
+		return processExitError{code: 3}
+	}
+
+	engine := NewResticEngine("restic_partial", testConfig.App.MachineName, false, &config.ResticConfig{Root: "/data"}, logger, notifier, mockFactory)
+	err := engine.Execute(context.Background())
+	if err == nil {
+		t.Fatal("expected PartialSuccessError for restic exit 3")
+	}
+	var partial interface {
+		ExitCode() int
+		IsPartialSuccess() bool
+	}
+	if !errors.As(err, &partial) || !partial.IsPartialSuccess() || partial.ExitCode() != 3 {
+		t.Fatalf("expected PartialSuccessError with exit code 3, got %v", err)
 	}
 }
 

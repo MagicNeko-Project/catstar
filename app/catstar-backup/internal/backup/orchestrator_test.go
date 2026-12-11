@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -73,4 +74,35 @@ func TestOrchestrator_Run(t *testing.T) {
 			subtest.Fatalf("expected all engines to execute even if one fails")
 		}
 	})
+}
+
+type fakeExitError struct{ code int }
+
+func (e fakeExitError) Error() string { return fmt.Sprintf("exit %d", e.code) }
+func (e fakeExitError) ExitCode() int { return e.code }
+
+type fakePartialError struct{ code int }
+
+func (e fakePartialError) Error() string          { return fmt.Sprintf("partial %d", e.code) }
+func (e fakePartialError) ExitCode() int          { return e.code }
+func (e fakePartialError) IsPartialSuccess() bool { return true }
+
+func TestClassifyError(t *testing.T) {
+	if code, partial := ClassifyError(nil); code != 0 || partial {
+		t.Fatalf("nil error: got (%d, %v), want (0, false)", code, partial)
+	}
+
+	if code, partial := ClassifyError(fmt.Errorf("wrapped: %w", fakeExitError{code: 10})); code != 10 || partial {
+		t.Fatalf("restic exit 10: got (%d, %v), want (10, false)", code, partial)
+	}
+
+	if code, partial := ClassifyError(fmt.Errorf("wrapped: %w", fakePartialError{code: 3})); code != 3 || !partial {
+		t.Fatalf("partial exit 3: got (%d, %v), want (3, true)", code, partial)
+	}
+
+	// Fatal error must take precedence over partial success.
+	combined := errors.Join(fakePartialError{code: 3}, fmt.Errorf("ssh: %w", fakeExitError{code: 255}))
+	if code, partial := ClassifyError(combined); code != 255 || partial {
+		t.Fatalf("partial + fatal 255: got (%d, %v), want (255, false)", code, partial)
+	}
 }
