@@ -140,15 +140,9 @@ func (telegram *TelegramNotifier) Send(ctx context.Context, message string) erro
 
 	var payloadBuffer bytes.Buffer
 	multipartWriter := multipart.NewWriter(&payloadBuffer)
-	if err := multipartWriter.WriteField("chat_id", telegram.ChatID); err != nil {
-		return fmt.Errorf("failed to write telegram chat_id field: %w", err)
-	}
-	if err := multipartWriter.WriteField("text", message); err != nil {
-		return fmt.Errorf("failed to write telegram text field: %w", err)
-	}
-	if err := multipartWriter.Close(); err != nil {
-		return fmt.Errorf("failed to finalize telegram payload: %w", err)
-	}
+	_ = multipartWriter.WriteField("chat_id", telegram.ChatID)
+	_ = multipartWriter.WriteField("text", message)
+	_ = multipartWriter.Close()
 
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, &payloadBuffer)
 	if err != nil {
@@ -190,15 +184,9 @@ func (discord *DiscordNotifier) Name() string { return "discord" }
 func (discord *DiscordNotifier) Send(ctx context.Context, message string) error {
 	var payloadBuffer bytes.Buffer
 	multipartWriter := multipart.NewWriter(&payloadBuffer)
-	if err := multipartWriter.WriteField("username", discord.Username); err != nil {
-		return fmt.Errorf("failed to write discord username field: %w", err)
-	}
-	if err := multipartWriter.WriteField("content", message); err != nil {
-		return fmt.Errorf("failed to write discord content field: %w", err)
-	}
-	if err := multipartWriter.Close(); err != nil {
-		return fmt.Errorf("failed to finalize discord payload: %w", err)
-	}
+	_ = multipartWriter.WriteField("username", discord.Username)
+	_ = multipartWriter.WriteField("content", message)
+	_ = multipartWriter.Close()
 
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, discord.WebhookURL, &payloadBuffer)
 	if err != nil {
