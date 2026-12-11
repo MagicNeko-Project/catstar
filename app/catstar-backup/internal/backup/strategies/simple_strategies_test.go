@@ -159,7 +159,7 @@ func TestBtrfsResticEngine_Success(t *testing.T) {
 	if len(mockFactory.Processes) != 5 {
 		t.Fatalf("expected 5 commands, got %d", len(mockFactory.Processes))
 	}
-	if mockFactory.Processes[0].Name != "btrfs" || !slices.Equal(mockFactory.Processes[0].Args, []string{"subvolume", "delete", staleSnapshot}) {
+	if mockFactory.Processes[0].Name != "btrfs" || !slices.Equal(mockFactory.Processes[0].Args, []string{"subvolume", "delete", "--", staleSnapshot}) {
 		t.Errorf("expected direct btrfs delete argv, got %s %v", mockFactory.Processes[0].Name, mockFactory.Processes[0].Args)
 	}
 }
@@ -170,7 +170,7 @@ func TestBtrfsResticEngine_FailureCleanup(t *testing.T) {
 	mockFactory.FailOnCreate = "restic"
 
 	snapshotsRoot := t.TempDir()
-	if err := os.Mkdir(filepath.Join(snapshotsRoot, "root"), 0755); err != nil {
+	if err := os.Mkdir(filepath.Join(snapshotsRoot, "stale"), 0755); err != nil {
 		t.Fatalf("failed creating snapshot dir: %v", err)
 	}
 
@@ -190,6 +190,48 @@ func TestBtrfsResticEngine_FailureCleanup(t *testing.T) {
 	lastProcess := mockFactory.Processes[len(mockFactory.Processes)-1]
 	if lastProcess.Name != "btrfs" || !strings.Contains(lastProcess.FullCommand, "btrfs subvolume delete") {
 		t.Errorf("expected final command to be direct btrfs cleanup, got %s", lastProcess.FullCommand)
+	}
+}
+
+func TestBtrfsResticEngine_SkipsSymlinksAndFailsOnSurvivingDestination(t *testing.T) {
+	testConfig, logger, notifier := createTestDependencies()
+	mockFactory := NewMockCommandFactory()
+
+	externalDir := t.TempDir()
+	snapshotsRoot := t.TempDir()
+	symlinkPath := filepath.Join(snapshotsRoot, "evil-link")
+	if err := os.Symlink(externalDir, symlinkPath); err != nil {
+		t.Fatalf("failed creating symlink: %v", err)
+	}
+	regularFile := filepath.Join(snapshotsRoot, "notes.txt")
+	if err := os.WriteFile(regularFile, []byte("hi"), 0644); err != nil {
+		t.Fatalf("failed creating file: %v", err)
+	}
+
+	btrfsCfg := &config.BtrfsResticConfig{
+		SnapshotsRoot: snapshotsRoot,
+		Subvolumes:    map[string]string{"root": "/"},
+	}
+	engine := NewBtrfsResticEngine("btrfs_symlink", testConfig.App.MachineName, false, btrfsCfg, logger, notifier, mockFactory)
+
+	if err := engine.Execute(context.Background()); err != nil {
+		t.Fatalf("expected success skipping symlink/file, got %v", err)
+	}
+	for _, proc := range mockFactory.Processes {
+		if proc.Name == "btrfs" && slices.Contains(proc.Args, "delete") {
+			t.Fatalf("btrfs subvolume delete must not be called on symlink or regular file, got: %s", proc.FullCommand)
+		}
+	}
+
+	// If a target snapshot destination still exists after pre-run cleanup, Execute must fail fast.
+	if err := os.Mkdir(filepath.Join(snapshotsRoot, "root"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	mockFactory2 := NewMockCommandFactory()
+	engine2 := NewBtrfsResticEngine("btrfs_stale", testConfig.App.MachineName, false, btrfsCfg, logger, notifier, mockFactory2)
+	err := engine2.Execute(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "still exists after cleanup") {
+		t.Fatalf("expected fail-fast error for surviving snapshot destination, got: %v", err)
 	}
 }
 

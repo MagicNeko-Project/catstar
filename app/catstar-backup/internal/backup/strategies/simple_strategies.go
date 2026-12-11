@@ -189,7 +189,7 @@ func (engine *ResticEngine) Execute(ctx context.Context) error {
 	if engine.config.UseOneFileSystem() {
 		backupArgs = append(backupArgs, "--one-file-system")
 	}
-	backupArgs = append(backupArgs, engine.config.Root)
+	backupArgs = append(backupArgs, "--", engine.config.Root)
 
 	if err := runSimpleCommand(ctx, engine.commandFactory, engine.logger, resticEnvironment, "restic", backupArgs...); err != nil {
 		if isResticIncompleteSnapshot(err) {
@@ -264,8 +264,13 @@ func (engine *BtrfsResticEngine) cleanSnapshotsDirectory(ctx context.Context) {
 		return
 	}
 	for _, entry := range entries {
+		// Never follow symlinks (which could delete an external subvolume) and skip regular files.
+		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
+			engine.logger.Warn("Skipping non-directory or symlink entry in snapshots root", "entry", entry.Name())
+			continue
+		}
 		snapshotPath := filepath.Join(engine.config.SnapshotsRoot, entry.Name())
-		if err := runSimpleCommand(ctx, engine.commandFactory, engine.logger, nil, "btrfs", "subvolume", "delete", snapshotPath); err != nil {
+		if err := runSimpleCommand(ctx, engine.commandFactory, engine.logger, nil, "btrfs", "subvolume", "delete", "--", snapshotPath); err != nil {
 			engine.logger.Warn("Failed to delete btrfs snapshot during cleanup", "path", snapshotPath, "error", err)
 		}
 	}
@@ -289,6 +294,15 @@ func (engine *BtrfsResticEngine) Execute(ctx context.Context) error {
 
 	engine.cleanSnapshotsDirectory(ctx)
 
+	for _, key := range sortedSubvolumeKeys {
+		dest := snapshotDestinations[key]
+		if _, err := os.Lstat(dest); err == nil {
+			return fmt.Errorf("snapshot destination %q still exists after cleanup; refusing to create nested snapshot", dest)
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("failed to stat snapshot destination %q: %w", dest, err)
+		}
+	}
+
 	defer func() {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCleanupTimeout)
 		defer cancel()
@@ -299,7 +313,7 @@ func (engine *BtrfsResticEngine) Execute(ctx context.Context) error {
 		sourceSubvolumePath := engine.config.Subvolumes[destinationSubvolumeKey]
 		destinationSnapshotPath := snapshotDestinations[destinationSubvolumeKey]
 
-		if err := runSimpleCommand(ctx, engine.commandFactory, engine.logger, nil, "btrfs", "subvolume", "snapshot", "-r", sourceSubvolumePath, destinationSnapshotPath); err != nil {
+		if err := runSimpleCommand(ctx, engine.commandFactory, engine.logger, nil, "btrfs", "subvolume", "snapshot", "-r", "--", sourceSubvolumePath, destinationSnapshotPath); err != nil {
 			engine.logger.Error("Failed to create btrfs snapshot", "source", sourceSubvolumePath, "destination", destinationSnapshotPath, "error", err)
 			return fmt.Errorf("btrfs snapshot creation failed for %s: %w", destinationSnapshotPath, err)
 		}
@@ -316,7 +330,7 @@ func (engine *BtrfsResticEngine) Execute(ctx context.Context) error {
 		return fmt.Errorf("restic version check failed: %w", err)
 	}
 
-	if err := runSimpleCommand(ctx, engine.commandFactory, engine.logger, resticEnvironment, "restic", "backup", "--exclude-caches", engine.config.SnapshotsRoot); err != nil {
+	if err := runSimpleCommand(ctx, engine.commandFactory, engine.logger, resticEnvironment, "restic", "backup", "--exclude-caches", "--", engine.config.SnapshotsRoot); err != nil {
 		if isResticIncompleteSnapshot(err) {
 			engine.logger.Warn("Restic backup of btrfs snapshots completed with unreadable files (exit 3); snapshot was saved and is valid", "error", err)
 			return &PartialSuccessError{
