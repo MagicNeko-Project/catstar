@@ -148,7 +148,7 @@ func NewResticEngine(
 
 func (engine *ResticEngine) Name() string { return engine.jobName }
 
-func buildResticEnvironment(repository, password, packSize, cacheDirectory string) []string {
+func buildResticEnvironment(repository, password string, packSize int, cacheDirectory string) []string {
 	var overrides []string
 	if repository != "" {
 		overrides = append(overrides, "RESTIC_REPOSITORY="+repository)
@@ -156,8 +156,8 @@ func buildResticEnvironment(repository, password, packSize, cacheDirectory strin
 	if password != "" {
 		overrides = append(overrides, "RESTIC_PASSWORD="+password)
 	}
-	if packSize != "" {
-		overrides = append(overrides, "RESTIC_PACK_SIZE="+packSize)
+	if packSize > 0 {
+		overrides = append(overrides, fmt.Sprintf("RESTIC_PACK_SIZE=%d", packSize))
 	}
 	if cacheDirectory != "" {
 		overrides = append(overrides, "RESTIC_CACHE_DIR="+cacheDirectory)
@@ -322,7 +322,7 @@ func (engine *BtrfsResticEngine) Execute(ctx context.Context) error {
 	resticEnvironment := buildResticEnvironment(
 		engine.config.Repository,
 		engine.config.Password,
-		"",
+		engine.config.PackSize,
 		engine.config.CacheDir,
 	)
 

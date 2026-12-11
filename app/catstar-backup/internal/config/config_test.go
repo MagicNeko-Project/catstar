@@ -465,4 +465,51 @@ telemetry:
 			t.Fatal("expected error for non-HTTP scheme in ping_start_url")
 		}
 	})
+
+	t.Run("RejectsUnknownFieldsEmptyJobsAndMismatchedBlocks", func(t *testing.T) {
+		unknownKeyYAML := `
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+  log_levl: "debug"
+jobs:
+  - name: "t"
+    type: "test"
+`
+		p1 := filepath.Join(t.TempDir(), "unknown.yaml")
+		_ = os.WriteFile(p1, []byte(unknownKeyYAML), 0644)
+		if _, err := Load(p1); err == nil {
+			t.Fatal("expected error for unknown YAML field log_levl")
+		}
+
+		emptyJobsYAML := `
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs: []
+`
+		p2 := filepath.Join(t.TempDir(), "empty_jobs.yaml")
+		_ = os.WriteFile(p2, []byte(emptyJobsYAML), 0644)
+		if _, err := Load(p2); err == nil {
+			t.Fatal("expected error for empty jobs list")
+		}
+
+		mismatchedYAML := fmt.Sprintf(`
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "t"
+    type: "test"
+    restic:
+      root: %q
+      repository: "local:/repo"
+      password: "pw"
+`, validDir)
+		p3 := filepath.Join(t.TempDir(), "mismatch.yaml")
+		_ = os.WriteFile(p3, []byte(mismatchedYAML), 0644)
+		if _, err := Load(p3); err == nil {
+			t.Fatal("expected error for extraneous restic block on test job")
+		}
+	})
 }

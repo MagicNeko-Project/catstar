@@ -44,8 +44,10 @@ func NewApp(configuration *config.Config, outputStream io.Writer, clockProvider 
 	logWriter = observability.NewRedactingWriter(logWriter, secretRedactor)
 
 	var logLevel slog.Level
-	if err := logLevel.UnmarshalText([]byte(configuration.App.LogLevel)); err != nil {
+	if configuration.App.LogLevel == "" {
 		logLevel = slog.LevelInfo
+	} else if err := logLevel.UnmarshalText([]byte(configuration.App.LogLevel)); err != nil {
+		return nil, fmt.Errorf("invalid log_level %q: %w", configuration.App.LogLevel, err)
 	}
 
 	logger := slog.New(slog.NewTextHandler(logWriter, &slog.HandlerOptions{
@@ -66,7 +68,7 @@ func NewApp(configuration *config.Config, outputStream io.Writer, clockProvider 
 		machineName := configuration.App.MachineName
 		sendVerbose := configuration.Notifications.SendVerbose
 
-		switch config.StrategyType(job.Type) {
+		switch job.Type {
 		case config.StrategyTypeTest:
 			exitCode := 0
 			if job.Test != nil {

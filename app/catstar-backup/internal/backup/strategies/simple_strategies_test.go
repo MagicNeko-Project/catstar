@@ -296,7 +296,7 @@ func TestResticEngine_EnvironmentPropagation(t *testing.T) {
 		Root:       "/data",
 		Repository: "rest:https://backup.example.com/repo",
 		Password:   "test-secret-password",
-		PackSize:   "64",
+		PackSize:   64,
 		CacheDir:   cacheDirectory,
 	}
 	engine := NewResticEngine("restic_env_job", testConfig.App.MachineName, false, resticConfig, logger, notifier, mockFactory)

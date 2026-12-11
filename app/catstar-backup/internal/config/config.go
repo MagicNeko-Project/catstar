@@ -26,7 +26,7 @@ type Config struct {
 	App           AppConfig           `yaml:"app" validate:"required"`
 	Notifications NotificationsConfig `yaml:"notifications"`
 	Telemetry     TelemetryConfig     `yaml:"telemetry"`
-	Jobs          []JobConfig         `yaml:"jobs" validate:"dive"`
+	Jobs          []JobConfig         `yaml:"jobs" validate:"required,min=1,dive"`
 }
 
 // AppConfig defines global application settings.
@@ -75,7 +75,7 @@ type TelemetryConfig struct {
 // JobConfig represents a single backup strategy task.
 type JobConfig struct {
 	Name        string             `yaml:"name" validate:"required"`
-	Type        string             `yaml:"type" validate:"required,oneof=restic btrfs_restic tar_ssh test"`
+	Type        StrategyType       `yaml:"type" validate:"required,oneof=restic btrfs_restic tar_ssh test"`
 	Test        *TestConfig        `yaml:"test,omitempty"`
 	Restic      *ResticConfig      `yaml:"restic,omitempty"`
 	BtrfsRestic *BtrfsResticConfig `yaml:"btrfs_restic,omitempty"`
@@ -91,7 +91,7 @@ type ResticConfig struct {
 	Root          string `yaml:"root" validate:"required,dir"`
 	Repository    string `yaml:"repository" validate:"required"`
 	Password      string `yaml:"password" validate:"required"`
-	PackSize      string `yaml:"pack_size" validate:"omitempty,numeric"`
+	PackSize      int    `yaml:"pack_size" validate:"omitempty,min=4,max=128"`
 	CacheDir      string `yaml:"cache_dir" validate:"omitempty,dir"`
 	OneFileSystem *bool  `yaml:"one_file_system,omitempty"`
 }
@@ -105,6 +105,7 @@ type BtrfsResticConfig struct {
 	SnapshotsRoot string            `yaml:"snapshots_root" validate:"required,dir"`
 	Repository    string            `yaml:"repository" validate:"required"`
 	Password      string            `yaml:"password" validate:"required"`
+	PackSize      int               `yaml:"pack_size" validate:"omitempty,min=4,max=128"`
 	Subvolumes    map[string]string `yaml:"subvolumes" validate:"required,min=1,dive,keys,required,endkeys,required,dir"`
 	CacheDir      string            `yaml:"cache_dir" validate:"omitempty,dir"`
 }
@@ -119,7 +120,8 @@ type TarSSHConfig struct {
 }
 
 // Load reads and parses YAML configuration from the specified path,
-// expands braced ${VAR} environment references on string scalars, and validates constraints.
+// expands braced ${VAR} environment references on string scalars, rejects unknown fields,
+// and validates structure constraints.
 func Load(configPath string) (*Config, error) {
 	fileBytes, err := os.ReadFile(configPath)
 	if err != nil {
@@ -140,7 +142,13 @@ func Load(configPath string) (*Config, error) {
 
 	var parsedConfig Config
 	if rootNode.Kind != 0 {
-		if err := rootNode.Decode(&parsedConfig); err != nil {
+		var encoded bytes.Buffer
+		if err := yaml.NewEncoder(&encoded).Encode(&rootNode); err != nil {
+			return nil, fmt.Errorf("failed to re-encode expanded YAML: %w", err)
+		}
+		decoder := yaml.NewDecoder(&encoded)
+		decoder.KnownFields(true)
+		if err := decoder.Decode(&parsedConfig); err != nil {
 			return nil, fmt.Errorf("failed to decode YAML configuration: %w", err)
 		}
 	}
@@ -174,14 +182,20 @@ func Load(configPath string) (*Config, error) {
 
 func validateJobs(cfg *Config) error {
 	for _, job := range cfg.Jobs {
-		switch StrategyType(job.Type) {
+		switch job.Type {
 		case StrategyTypeRestic:
 			if job.Restic == nil {
 				return fmt.Errorf("job %q is missing restic configuration block", job.Name)
 			}
+			if job.Test != nil || job.BtrfsRestic != nil || job.TarSSH != nil {
+				return fmt.Errorf("job %q of type %q must not define other strategy blocks", job.Name, job.Type)
+			}
 		case StrategyTypeBtrfsRestic:
 			if job.BtrfsRestic == nil {
 				return fmt.Errorf("job %q is missing btrfs_restic configuration block", job.Name)
+			}
+			if job.Test != nil || job.Restic != nil || job.TarSSH != nil {
+				return fmt.Errorf("job %q of type %q must not define other strategy blocks", job.Name, job.Type)
 			}
 			for key := range job.BtrfsRestic.Subvolumes {
 				if err := ValidateSubvolumeKey(key); err != nil {
@@ -192,11 +206,16 @@ func validateJobs(cfg *Config) error {
 			if job.TarSSH == nil {
 				return fmt.Errorf("job %q is missing tar_ssh configuration block", job.Name)
 			}
+			if job.Test != nil || job.Restic != nil || job.BtrfsRestic != nil {
+				return fmt.Errorf("job %q of type %q must not define other strategy blocks", job.Name, job.Type)
+			}
 			if strings.ContainsAny(job.TarSSH.FileName, "\r\n\x00") {
 				return fmt.Errorf("job %q: tar_ssh.file_name must not contain newline or NUL characters", job.Name)
 			}
 		case StrategyTypeTest:
-			// TestConfig is optional; defaults to exit_code 0.
+			if job.Restic != nil || job.BtrfsRestic != nil || job.TarSSH != nil {
+				return fmt.Errorf("job %q of type %q must not define other strategy blocks", job.Name, job.Type)
+			}
 		}
 	}
 	return nil
