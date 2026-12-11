@@ -164,9 +164,9 @@ func TestSecretRedactor_AndUploadLogsBounds(t *testing.T) {
 	}
 
 	redactor := NewSecretRedactorFromConfig(cfg)
-	buf := NewRedactingLogBuffer(redactor)
+	buf := NewLogBuffer()
 	rawLog := "err token=111:TG_SECRET webhook=https://discord.example/webhooks/SECRET pw=RESTIC_SECRET_PW"
-	_, _ = buf.Write([]byte(rawLog))
+	_, _ = NewRedactingWriter(buf, redactor).Write([]byte(rawLog))
 
 	scrubbed := buf.String()
 	for _, secret := range []string{"111:TG_SECRET", "https://discord.example/webhooks/SECRET", "RESTIC_SECRET_PW"} {

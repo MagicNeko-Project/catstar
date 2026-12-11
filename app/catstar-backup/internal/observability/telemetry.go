@@ -181,17 +181,12 @@ func NewHardenedHTTPClient(timeout time.Duration) *http.Client {
 
 // LogBuffer is a thread-safe in-memory buffer that captures log output.
 type LogBuffer struct {
-	mutex    sync.Mutex
-	buffer   bytes.Buffer
-	redactor *SecretRedactor
+	mutex  sync.Mutex
+	buffer bytes.Buffer
 }
 
 func NewLogBuffer() *LogBuffer {
 	return &LogBuffer{}
-}
-
-func NewRedactingLogBuffer(redactor *SecretRedactor) *LogBuffer {
-	return &LogBuffer{redactor: redactor}
 }
 
 func (logBuffer *LogBuffer) Write(payload []byte) (int, error) {
@@ -203,11 +198,7 @@ func (logBuffer *LogBuffer) Write(payload []byte) (int, error) {
 func (logBuffer *LogBuffer) String() string {
 	logBuffer.mutex.Lock()
 	defer logBuffer.mutex.Unlock()
-	content := logBuffer.buffer.String()
-	if logBuffer.redactor != nil {
-		return logBuffer.redactor.Redact(content)
-	}
-	return content
+	return logBuffer.buffer.String()
 }
 
 // HTTPDoer abstracts HTTP client transport for testing.

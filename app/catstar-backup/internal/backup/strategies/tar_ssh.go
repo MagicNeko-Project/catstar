@@ -146,7 +146,7 @@ func (engine *TarSSHEngine) Execute(ctx context.Context) error {
 	}
 	pipesToClose = nil
 
-	pipelineGroup, groupCtx := errgroup.WithContext(pipelineCtx)
+	var pipelineGroup errgroup.Group
 	for _, s := range stages {
 		stageItem := s
 		pipelineGroup.Go(func() error {
@@ -162,7 +162,6 @@ func (engine *TarSSHEngine) Execute(ctx context.Context) error {
 			return nil
 		})
 	}
-	_ = groupCtx
 
 	if err := pipelineGroup.Wait(); err != nil {
 		engine.logger.Error("Tar SSH Pipeline failed", "error", err)
