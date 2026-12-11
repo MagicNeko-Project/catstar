@@ -5,6 +5,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -65,8 +67,15 @@ func TestResticEngine_Success(t *testing.T) {
 func TestBtrfsResticEngine_Success(t *testing.T) {
 	testConfig, logger, notifier := createTestDependencies()
 	mockFactory := NewMockCommandFactory()
+
+	snapshotsRoot := t.TempDir()
+	staleSnapshot := filepath.Join(snapshotsRoot, "stale")
+	if err := os.Mkdir(staleSnapshot, 0755); err != nil {
+		t.Fatalf("failed creating stale snapshot dir: %v", err)
+	}
+
 	btrfsResticConfig := &config.BtrfsResticConfig{
-		SnapshotsRoot: "/snapshots",
+		SnapshotsRoot: snapshotsRoot,
 		Subvolumes: map[string]string{
 			"root": "/",
 		},
@@ -78,8 +87,18 @@ func TestBtrfsResticEngine_Success(t *testing.T) {
 		t.Fatalf("expected success, got %v", err)
 	}
 
+	for _, proc := range mockFactory.Processes {
+		if proc.Name == "bash" || proc.Name == "sh" {
+			t.Fatalf("btrfs engine must never invoke a shell, got: %s", proc.FullCommand)
+		}
+	}
+
+	// Pre-run delete of stale, snapshot creation, restic version, restic backup, post-run delete of stale
 	if len(mockFactory.Processes) != 5 {
 		t.Fatalf("expected 5 commands, got %d", len(mockFactory.Processes))
+	}
+	if mockFactory.Processes[0].Name != "btrfs" || !slices.Equal(mockFactory.Processes[0].Args, []string{"subvolume", "delete", staleSnapshot}) {
+		t.Errorf("expected direct btrfs delete argv, got %s %v", mockFactory.Processes[0].Name, mockFactory.Processes[0].Args)
 	}
 }
 
@@ -88,8 +107,13 @@ func TestBtrfsResticEngine_FailureCleanup(t *testing.T) {
 	mockFactory := NewMockCommandFactory()
 	mockFactory.FailOnCreate = "restic"
 
+	snapshotsRoot := t.TempDir()
+	if err := os.Mkdir(filepath.Join(snapshotsRoot, "root"), 0755); err != nil {
+		t.Fatalf("failed creating snapshot dir: %v", err)
+	}
+
 	btrfsResticConfig := &config.BtrfsResticConfig{
-		SnapshotsRoot: "/snapshots",
+		SnapshotsRoot: snapshotsRoot,
 		Subvolumes: map[string]string{
 			"root": "/",
 		},
@@ -101,9 +125,62 @@ func TestBtrfsResticEngine_FailureCleanup(t *testing.T) {
 		t.Fatalf("expected failure, got nil")
 	}
 
-	lastCommand := mockFactory.Processes[len(mockFactory.Processes)-1].FullCommand
-	if !strings.Contains(lastCommand, "btrfs subvolume delete") {
-		t.Errorf("expected final command to be cleanup, got %s", lastCommand)
+	lastProcess := mockFactory.Processes[len(mockFactory.Processes)-1]
+	if lastProcess.Name != "btrfs" || !strings.Contains(lastProcess.FullCommand, "btrfs subvolume delete") {
+		t.Errorf("expected final command to be direct btrfs cleanup, got %s", lastProcess.FullCommand)
+	}
+}
+
+func TestBtrfsResticEngine_NoShellInjectionInSnapshotsRoot(t *testing.T) {
+	testConfig, logger, notifier := createTestDependencies()
+	mockFactory := NewMockCommandFactory()
+
+	// Directory name containing shell injection metacharacters.
+	parentDir := t.TempDir()
+	maliciousRoot := filepath.Join(parentDir, "snaps; touch $(id) `uname`")
+	if err := os.MkdirAll(filepath.Join(maliciousRoot, "existing"), 0755); err != nil {
+		t.Fatalf("failed creating malicious root dir: %v", err)
+	}
+
+	btrfsResticConfig := &config.BtrfsResticConfig{
+		SnapshotsRoot: maliciousRoot,
+		Subvolumes: map[string]string{
+			"root": "/",
+		},
+	}
+	engine := NewBtrfsResticEngine("btrfs_inject_job", testConfig.App.MachineName, false, btrfsResticConfig, logger, notifier, mockFactory)
+
+	if err := engine.Execute(context.Background()); err != nil {
+		t.Fatalf("expected success, got %v", err)
+	}
+
+	for _, proc := range mockFactory.Processes {
+		if proc.Name == "bash" || proc.Name == "sh" {
+			t.Fatalf("unexpected shell invocation: %s", proc.FullCommand)
+		}
+	}
+}
+
+func TestBtrfsResticEngine_RejectsSubvolumeKeyTraversal(t *testing.T) {
+	badKeys := []string{"", ".", "..", "../evil", "a/b", "a\\b", "foo\x00bar"}
+	for _, key := range badKeys {
+		t.Run("key="+key, func(t *testing.T) {
+			testConfig, logger, notifier := createTestDependencies()
+			mockFactory := NewMockCommandFactory()
+			btrfsResticConfig := &config.BtrfsResticConfig{
+				SnapshotsRoot: t.TempDir(),
+				Subvolumes: map[string]string{
+					key: "/",
+				},
+			}
+			engine := NewBtrfsResticEngine("btrfs_traversal", testConfig.App.MachineName, false, btrfsResticConfig, logger, notifier, mockFactory)
+			if err := engine.Execute(context.Background()); err == nil {
+				t.Fatalf("expected error for traversal key %q, got nil", key)
+			}
+			if len(mockFactory.Processes) != 0 {
+				t.Fatalf("expected zero commands executed on invalid key %q, got %d", key, len(mockFactory.Processes))
+			}
+		})
 	}
 }
 

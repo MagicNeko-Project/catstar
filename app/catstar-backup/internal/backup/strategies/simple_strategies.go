@@ -6,7 +6,10 @@ import (
 	"log/slog"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
+	"strings"
+	"time"
 
 	"github.com/MagicNeko-Project/catstar-backup/internal/config"
 	"github.com/MagicNeko-Project/catstar-backup/internal/notify"
@@ -171,24 +174,62 @@ func NewBtrfsResticEngine(
 
 func (engine *BtrfsResticEngine) Name() string { return engine.jobName }
 
+const defaultCleanupTimeout = 2 * time.Minute
+
+func resolveSnapshotDestination(snapshotsRoot, key string) (string, error) {
+	if key == "" || key == "." || key == ".." || strings.ContainsAny(key, "/\\\x00") || filepath.Clean(key) != key {
+		return "", fmt.Errorf("invalid btrfs subvolume key %q: must be a single path segment", key)
+	}
+	cleanRoot := filepath.Clean(snapshotsRoot)
+	destination := filepath.Join(cleanRoot, key)
+	relative, err := filepath.Rel(cleanRoot, destination)
+	if err != nil || relative == "." || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) || strings.ContainsRune(relative, filepath.Separator) {
+		return "", fmt.Errorf("btrfs subvolume key %q escapes snapshots root %q", key, snapshotsRoot)
+	}
+	return destination, nil
+}
+
+func (engine *BtrfsResticEngine) cleanSnapshotsDirectory(ctx context.Context) {
+	entries, err := os.ReadDir(engine.config.SnapshotsRoot)
+	if err != nil {
+		engine.logger.Warn("Failed to read snapshots directory for cleanup", "root", engine.config.SnapshotsRoot, "error", err)
+		return
+	}
+	for _, entry := range entries {
+		snapshotPath := filepath.Join(engine.config.SnapshotsRoot, entry.Name())
+		if err := runSimpleCommand(ctx, engine.commandFactory, engine.logger, nil, "btrfs", "subvolume", "delete", snapshotPath); err != nil {
+			engine.logger.Warn("Failed to delete btrfs snapshot during cleanup", "path", snapshotPath, "error", err)
+		}
+	}
+}
+
 func (engine *BtrfsResticEngine) Execute(ctx context.Context) error {
 	engine.logger.Info("Executing BTRFS Restic Backup Engine")
 	if engine.verbose {
 		engine.notifier.Send(ctx, fmt.Sprintf("%s 开始备份 (%s)：btrfs 子卷快照 + restic", engine.machineName, engine.jobName))
 	}
 
-	deleteCommand := fmt.Sprintf("btrfs subvolume delete %s/* || true", engine.config.SnapshotsRoot)
+	sortedSubvolumeKeys := slices.Sorted(maps.Keys(engine.config.Subvolumes))
+	snapshotDestinations := make(map[string]string, len(sortedSubvolumeKeys))
+	for _, key := range sortedSubvolumeKeys {
+		dest, err := resolveSnapshotDestination(engine.config.SnapshotsRoot, key)
+		if err != nil {
+			return err
+		}
+		snapshotDestinations[key] = dest
+	}
 
-	_ = runSimpleCommand(ctx, engine.commandFactory, engine.logger, nil, "bash", "-c", deleteCommand)
+	engine.cleanSnapshotsDirectory(ctx)
 
 	defer func() {
-		_ = runSimpleCommand(context.Background(), engine.commandFactory, engine.logger, nil, "bash", "-c", deleteCommand)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCleanupTimeout)
+		defer cancel()
+		engine.cleanSnapshotsDirectory(cleanupCtx)
 	}()
 
-	sortedSubvolumeKeys := slices.Sorted(maps.Keys(engine.config.Subvolumes))
 	for _, destinationSubvolumeKey := range sortedSubvolumeKeys {
 		sourceSubvolumePath := engine.config.Subvolumes[destinationSubvolumeKey]
-		destinationSnapshotPath := fmt.Sprintf("%s/%s", engine.config.SnapshotsRoot, destinationSubvolumeKey)
+		destinationSnapshotPath := snapshotDestinations[destinationSubvolumeKey]
 
 		if err := runSimpleCommand(ctx, engine.commandFactory, engine.logger, nil, "btrfs", "subvolume", "snapshot", "-r", sourceSubvolumePath, destinationSnapshotPath); err != nil {
 			engine.logger.Error("Failed to create btrfs snapshot", "source", sourceSubvolumePath, "destination", destinationSnapshotPath, "error", err)
