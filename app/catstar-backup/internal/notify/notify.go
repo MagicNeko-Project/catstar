@@ -3,11 +3,13 @@ package notify
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 
@@ -121,6 +123,16 @@ func (composite *CompositeNotifier) SendSummary(ctx context.Context, message str
 	waitGroup.Wait()
 }
 
+// sanitizeRequestError strips the request URL from *url.Error so tokens or
+// webhook secrets embedded in endpoint URLs never leak into logs or uploads.
+func sanitizeRequestError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return fmt.Errorf("%s request failed: %w", urlErr.Op, urlErr.Err)
+	}
+	return err
+}
+
 // --- Telegram Notifier ---
 
 type TelegramNotifier struct {
@@ -147,13 +159,13 @@ func (telegram *TelegramNotifier) Send(ctx context.Context, message string) erro
 
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, &payloadBuffer)
 	if err != nil {
-		return fmt.Errorf("failed to create telegram request: %w", err)
+		return fmt.Errorf("failed to create telegram request: %w", sanitizeRequestError(err))
 	}
 	request.Header.Set("Content-Type", multipartWriter.FormDataContentType())
 
 	response, err := telegram.client.Do(request)
 	if err != nil {
-		return fmt.Errorf("failed to dispatch telegram notification: %w", err)
+		return fmt.Errorf("failed to dispatch telegram notification: %w", sanitizeRequestError(err))
 	}
 	defer response.Body.Close()
 	_, _ = io.Copy(io.Discard, response.Body)
@@ -191,13 +203,13 @@ func (discord *DiscordNotifier) Send(ctx context.Context, message string) error 
 
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, discord.WebhookURL, &payloadBuffer)
 	if err != nil {
-		return fmt.Errorf("failed to create discord request: %w", err)
+		return fmt.Errorf("failed to create discord request: %w", sanitizeRequestError(err))
 	}
 	request.Header.Set("Content-Type", multipartWriter.FormDataContentType())
 
 	response, err := discord.client.Do(request)
 	if err != nil {
-		return fmt.Errorf("failed to dispatch discord notification: %w", err)
+		return fmt.Errorf("failed to dispatch discord notification: %w", sanitizeRequestError(err))
 	}
 	defer response.Body.Close()
 	_, _ = io.Copy(io.Discard, response.Body)

@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -180,5 +181,41 @@ func TestNewCompositeNotifier_Builder(t *testing.T) {
 
 	if len(composite.notifiers) != 3 {
 		t.Fatalf("expected 3 notifiers based on config, got %d", len(composite.notifiers))
+	}
+}
+
+func TestNotifiers_DoNotLeakSecretsInErrors(t *testing.T) {
+	// Closed server produces a connection-refused *url.Error embedding the full request URL.
+	closedServer := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedURL := closedServer.URL
+	closedServer.Close()
+
+	secretToken := "999999:SUPER_SECRET_BOT_TOKEN"
+	telegram := &TelegramNotifier{
+		Token:   secretToken,
+		ChatID:  "123",
+		BaseURL: closedURL + "/bot" + secretToken + "/sendMessage",
+		client:  &http.Client{Timeout: time.Second},
+	}
+	err := telegram.Send(context.Background(), "hello")
+	if err == nil {
+		t.Fatal("expected telegram send error against closed server")
+	}
+	if strings.Contains(err.Error(), secretToken) {
+		t.Errorf("telegram error leaked bot token: %v", err)
+	}
+
+	discordSecret := "DISCORD_WEBHOOK_SECRET_XYZ"
+	discord := &DiscordNotifier{
+		WebhookURL: closedURL + "/api/webhooks/12345/" + discordSecret,
+		Username:   "backup-bot",
+		client:     &http.Client{Timeout: time.Second},
+	}
+	err = discord.Send(context.Background(), "hello")
+	if err == nil {
+		t.Fatal("expected discord send error against closed server")
+	}
+	if strings.Contains(err.Error(), discordSecret) {
+		t.Errorf("discord error leaked webhook secret: %v", err)
 	}
 }

@@ -3,10 +3,13 @@ package observability
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/MagicNeko-Project/catstar-backup/internal/config"
 )
@@ -94,4 +97,98 @@ func TestTelemetryClient_Ping(t *testing.T) {
 			subtest.Fatalf("expected URL %q, got %q", expectedURL, uploadedURL)
 		}
 	})
+}
+
+func TestHardenedHTTPClient_RefusesCrossHostRedirect(t *testing.T) {
+	evilReached := false
+	evilServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		evilReached = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer evilServer.Close()
+
+	// Redirect from 127.0.0.1 to localhost (different hostname).
+	targetURL := strings.Replace(evilServer.URL, "127.0.0.1", "localhost", 1)
+	redirectServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetURL+"/steal", http.StatusFound)
+	}))
+	defer redirectServer.Close()
+
+	client := NewHardenedHTTPClient(2 * time.Second)
+	resp, err := client.Get(redirectServer.URL + "/botSECRET/sendMessage")
+	if err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("expected cross-host redirect to be refused")
+	}
+	if evilReached {
+		t.Fatal("cross-host redirect target should never be contacted")
+	}
+}
+
+func TestSecretRedactor_AndUploadLogsBounds(t *testing.T) {
+	var uploadedBody string
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/upload-capture":
+			raw, _ := io.ReadAll(r.Body)
+			uploadedBody = string(raw)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("https://paste.example.com/ok"))
+		case "/upload-empty":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("   \n\t  "))
+		case "/upload-huge":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(strings.Repeat("A", maxUploadResponseBytes+100)))
+		}
+	}))
+	defer mockServer.Close()
+
+	cfg := &config.Config{
+		Notifications: config.NotificationsConfig{
+			Telegram: &config.TelegramConfig{BotToken: "111:TG_SECRET"},
+			Discord:  &config.DiscordConfig{WebhookURL: "https://discord.example/webhooks/SECRET"},
+		},
+		Jobs: []config.JobConfig{
+			{
+				Name:   "r",
+				Type:   "restic",
+				Restic: &config.ResticConfig{Password: "RESTIC_SECRET_PW"},
+			},
+		},
+		Telemetry: config.TelemetryConfig{
+			JournalUploadURL: mockServer.URL + "/upload-capture",
+		},
+	}
+
+	redactor := NewSecretRedactorFromConfig(cfg)
+	buf := NewRedactingLogBuffer(redactor)
+	rawLog := "err token=111:TG_SECRET webhook=https://discord.example/webhooks/SECRET pw=RESTIC_SECRET_PW"
+	_, _ = buf.Write([]byte(rawLog))
+
+	scrubbed := buf.String()
+	for _, secret := range []string{"111:TG_SECRET", "https://discord.example/webhooks/SECRET", "RESTIC_SECRET_PW"} {
+		if strings.Contains(scrubbed, secret) {
+			t.Errorf("LogBuffer.String() leaked secret %q: %s", secret, scrubbed)
+		}
+	}
+
+	client := NewTelemetryClient(cfg, mockServer.Client())
+	res := client.UploadLogs(context.Background(), rawLog)
+	if res != "日志：https://paste.example.com/ok" {
+		t.Fatalf("unexpected upload result: %q", res)
+	}
+	if strings.Contains(uploadedBody, "111:TG_SECRET") || strings.Contains(uploadedBody, "RESTIC_SECRET_PW") {
+		t.Errorf("UploadLogs leaked secret in uploaded body: %s", uploadedBody)
+	}
+
+	cfg.Telemetry.JournalUploadURL = mockServer.URL + "/upload-empty"
+	if got := client.UploadLogs(context.Background(), rawLog); strings.HasPrefix(got, "日志：") || strings.Contains(got, "111:TG_SECRET") {
+		t.Errorf("empty 200 upload response should fall back to redacted log, got %q", got)
+	}
+
+	cfg.Telemetry.JournalUploadURL = mockServer.URL + "/upload-huge"
+	if got := client.UploadLogs(context.Background(), rawLog); strings.HasPrefix(got, "日志：") || len(got) > len(rawLog)+64 {
+		t.Errorf("oversized 200 upload response should fall back to redacted log, got len=%d", len(got))
+	}
 }

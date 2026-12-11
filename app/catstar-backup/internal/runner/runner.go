@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/http"
 	"slices"
 	"time"
 
@@ -36,7 +35,8 @@ type App struct {
 
 // NewApp wires together dependencies and initializes the backup execution plan.
 func NewApp(configuration *config.Config, outputStream io.Writer, clockProvider clock.Provider) (*App, error) {
-	logBuffer := observability.NewLogBuffer()
+	secretRedactor := observability.NewSecretRedactorFromConfig(configuration)
+	logBuffer := observability.NewRedactingLogBuffer(secretRedactor)
 	var logWriter io.Writer = logBuffer
 	if outputStream != nil && outputStream != logBuffer {
 		logWriter = io.MultiWriter(outputStream, logBuffer)
@@ -49,8 +49,8 @@ func NewApp(configuration *config.Config, outputStream io.Writer, clockProvider 
 
 	logger := slog.New(slog.NewTextHandler(logWriter, &slog.HandlerOptions{Level: logLevel}))
 
-	telemetryHTTPClient := &http.Client{Timeout: defaultTelemetryTimeout}
-	notificationHTTPClient := &http.Client{Timeout: defaultNotificationTimeout}
+	telemetryHTTPClient := observability.NewHardenedHTTPClient(defaultTelemetryTimeout)
+	notificationHTTPClient := observability.NewHardenedHTTPClient(defaultNotificationTimeout)
 
 	telemetryClient := observability.NewTelemetryClient(configuration, telemetryHTTPClient)
 	compositeNotifier := notify.NewCompositeNotifier(configuration, logger, notificationHTTPClient)

@@ -2,25 +2,134 @@ package observability
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/MagicNeko-Project/catstar-backup/internal/config"
 )
 
+const (
+	maxUploadResponseBytes = 4096
+	maxHTTPRedirects       = 10
+	redactedPlaceholder    = "[REDACTED]"
+)
+
+// SecretRedactor replaces sensitive strings with a fixed placeholder.
+type SecretRedactor struct {
+	replacer *strings.Replacer
+}
+
+// NewSecretRedactor constructs a redactor from the provided secret values.
+func NewSecretRedactor(secrets []string) *SecretRedactor {
+	unique := make([]string, 0, len(secrets))
+	seen := make(map[string]struct{}, len(secrets))
+	for _, secret := range secrets {
+		if secret == "" {
+			continue
+		}
+		if _, exists := seen[secret]; exists {
+			continue
+		}
+		seen[secret] = struct{}{}
+		unique = append(unique, secret)
+	}
+	if len(unique) == 0 {
+		return &SecretRedactor{}
+	}
+	// Replace longer secrets first so substrings do not leave partial tokens behind.
+	slices.SortFunc(unique, func(a, b string) int {
+		if c := cmp.Compare(len(b), len(a)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+
+	pairs := make([]string, 0, len(unique)*2)
+	for _, secret := range unique {
+		pairs = append(pairs, secret, redactedPlaceholder)
+	}
+	return &SecretRedactor{replacer: strings.NewReplacer(pairs...)}
+}
+
+// NewSecretRedactorFromConfig extracts all configured credentials into a SecretRedactor.
+func NewSecretRedactorFromConfig(cfg *config.Config) *SecretRedactor {
+	if cfg == nil {
+		return &SecretRedactor{}
+	}
+	var secrets []string
+	if cfg.Notifications.Telegram != nil {
+		secrets = append(secrets, cfg.Notifications.Telegram.BotToken)
+	}
+	if cfg.Notifications.Discord != nil {
+		secrets = append(secrets, cfg.Notifications.Discord.WebhookURL)
+	}
+	for _, job := range cfg.Jobs {
+		if job.Restic != nil {
+			secrets = append(secrets, job.Restic.Password)
+		}
+		if job.BtrfsRestic != nil {
+			secrets = append(secrets, job.BtrfsRestic.Password)
+		}
+		if job.TarSSH != nil {
+			secrets = append(secrets, job.TarSSH.OpenSSLPassword)
+		}
+	}
+	return NewSecretRedactor(secrets)
+}
+
+// Redact scrubs all registered secrets from input.
+func (r *SecretRedactor) Redact(input string) string {
+	if r == nil || r.replacer == nil || input == "" {
+		return input
+	}
+	return r.replacer.Replace(input)
+}
+
+// NewHardenedHTTPClient returns an http.Client that refuses cross-host and
+// scheme-downgrade redirects and strips sensitive headers on redirects.
+func NewHardenedHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= maxHTTPRedirects {
+				return fmt.Errorf("stopped after %d redirects", maxHTTPRedirects)
+			}
+			initial := via[0].URL
+			if !strings.EqualFold(req.URL.Hostname(), initial.Hostname()) {
+				return fmt.Errorf("refusing cross-host redirect from %q to %q", initial.Hostname(), req.URL.Hostname())
+			}
+			if strings.EqualFold(initial.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("refusing scheme downgrade redirect from %q to %q", initial.Scheme, req.URL.Scheme)
+			}
+			req.Header.Del("Referer")
+			req.Header.Del("Authorization")
+			req.Header.Del("Cookie")
+			return nil
+		},
+	}
+}
+
 // LogBuffer is a thread-safe in-memory buffer that captures log output.
 type LogBuffer struct {
-	mutex  sync.Mutex
-	buffer bytes.Buffer
+	mutex    sync.Mutex
+	buffer   bytes.Buffer
+	redactor *SecretRedactor
 }
 
 func NewLogBuffer() *LogBuffer {
 	return &LogBuffer{}
+}
+
+func NewRedactingLogBuffer(redactor *SecretRedactor) *LogBuffer {
+	return &LogBuffer{redactor: redactor}
 }
 
 func (logBuffer *LogBuffer) Write(payload []byte) (int, error) {
@@ -32,7 +141,11 @@ func (logBuffer *LogBuffer) Write(payload []byte) (int, error) {
 func (logBuffer *LogBuffer) String() string {
 	logBuffer.mutex.Lock()
 	defer logBuffer.mutex.Unlock()
-	return logBuffer.buffer.String()
+	content := logBuffer.buffer.String()
+	if logBuffer.redactor != nil {
+		return logBuffer.redactor.Redact(content)
+	}
+	return content
 }
 
 // HTTPDoer abstracts HTTP client transport for testing.
@@ -44,12 +157,14 @@ type HTTPDoer interface {
 type TelemetryClient struct {
 	config     *config.Config
 	httpClient HTTPDoer
+	redactor   *SecretRedactor
 }
 
 func NewTelemetryClient(configuration *config.Config, httpClient HTTPDoer) *TelemetryClient {
 	return &TelemetryClient{
 		config:     configuration,
 		httpClient: httpClient,
+		redactor:   NewSecretRedactorFromConfig(configuration),
 	}
 }
 
@@ -59,7 +174,7 @@ func (telemetry *TelemetryClient) PingStart(ctx context.Context, message string)
 		return nil
 	}
 
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, telemetry.config.Telemetry.PingStartURL, strings.NewReader(message))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, telemetry.config.Telemetry.PingStartURL, strings.NewReader(telemetry.redactor.Redact(message)))
 	if err != nil {
 		return fmt.Errorf("failed to create start ping request: %w", err)
 	}
@@ -89,7 +204,7 @@ func (telemetry *TelemetryClient) PingEnd(ctx context.Context, statusCode int, l
 		endpointURL = fmt.Sprintf("%s/%d", endpointURL, statusCode)
 	}
 
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, strings.NewReader(logText))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, strings.NewReader(telemetry.redactor.Redact(logText)))
 	if err != nil {
 		return fmt.Errorf("failed to create end ping request: %w", err)
 	}
@@ -110,8 +225,9 @@ func (telemetry *TelemetryClient) PingEnd(ctx context.Context, statusCode int, l
 
 // UploadLogs uploads captured logs to a remote journal or paste endpoint.
 func (telemetry *TelemetryClient) UploadLogs(ctx context.Context, logText string) string {
+	redactedLog := telemetry.redactor.Redact(logText)
 	if telemetry.config.Telemetry.JournalUploadURL == "" {
-		return logText
+		return redactedLog
 	}
 
 	var payloadBuffer bytes.Buffer
@@ -119,34 +235,39 @@ func (telemetry *TelemetryClient) UploadLogs(ctx context.Context, logText string
 
 	formFileWriter, err := multipartWriter.CreateFormFile("logs", "backup.log")
 	if err != nil {
-		return logText
+		return redactedLog
 	}
-	if _, err := io.Copy(formFileWriter, strings.NewReader(logText)); err != nil {
-		return logText
+	if _, err := io.Copy(formFileWriter, strings.NewReader(redactedLog)); err != nil {
+		return redactedLog
 	}
 	_ = multipartWriter.Close()
 
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, telemetry.config.Telemetry.JournalUploadURL, &payloadBuffer)
 	if err != nil {
-		return logText
+		return redactedLog
 	}
 	request.Header.Set("Content-Type", multipartWriter.FormDataContentType())
 
 	response, err := telemetry.httpClient.Do(request)
 	if err != nil {
-		return logText
+		return redactedLog
 	}
 	defer response.Body.Close()
 
 	if response.StatusCode >= http.StatusBadRequest {
 		_, _ = io.Copy(io.Discard, response.Body)
-		return logText
+		return redactedLog
 	}
 
-	bodyBytes, err := io.ReadAll(response.Body)
-	if err != nil {
-		return logText
+	bodyBytes, err := io.ReadAll(io.LimitReader(response.Body, maxUploadResponseBytes+1))
+	if err != nil || len(bodyBytes) > maxUploadResponseBytes {
+		return redactedLog
 	}
 
-	return fmt.Sprintf("日志：%s", strings.TrimSpace(string(bodyBytes)))
+	trimmed := strings.TrimSpace(string(bodyBytes))
+	if trimmed == "" {
+		return redactedLog
+	}
+
+	return fmt.Sprintf("日志：%s", trimmed)
 }
