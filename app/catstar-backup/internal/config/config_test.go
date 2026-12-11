@@ -368,8 +368,8 @@ jobs:
 		}
 	})
 
-	t.Run("RejectsInvalidTarFileNameTemplateAndMissingJobBlock", func(t *testing.T) {
-		badTemplateYAML := fmt.Sprintf(`
+	t.Run("RejectsNewlineInTarFileNameAndMissingJobBlock", func(t *testing.T) {
+		badFileNameYAML := fmt.Sprintf(`
 app:
   machine_name: "Node-1"
   timezone: "UTC"
@@ -381,12 +381,12 @@ jobs:
       ssh_server: "user@host"
       openssl_type: "aes-128-cbc"
       openssl_password: "pw"
-      file_name: "/data/backup-%%Q.tar.zst"
+      file_name: "/data/backup-\n.tar.zst"
 `, validDir)
-		p := filepath.Join(t.TempDir(), "bad_tmpl.yaml")
-		_ = os.WriteFile(p, []byte(badTemplateYAML), 0644)
+		p := filepath.Join(t.TempDir(), "bad_name.yaml")
+		_ = os.WriteFile(p, []byte(badFileNameYAML), 0644)
 		if _, err := Load(p); err == nil {
-			t.Fatal("expected error for unsupported strftime specifier in tar_ssh.file_name")
+			t.Fatal("expected error for newline in tar_ssh.file_name")
 		}
 
 		missingBlockYAML := `

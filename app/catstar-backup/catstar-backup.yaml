@@ -57,4 +57,5 @@ jobs:
       ssh_server: "user@legacy-nas.local"
       openssl_type: "aes-128-cbc"
       openssl_password: "${TAR_OPENSSL_PASSWORD}"
-      file_name: "/data/backup-%(%F_%H%M%S)T.tar.zstd.aes-128-cbc"
+      file_name: "/data/backup-{timestamp}.tar.zstd.aes-128-cbc"
+      timestamp_format: "2006-01-02_150405"

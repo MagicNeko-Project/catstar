@@ -16,11 +16,12 @@ import (
 	"github.com/MagicNeko-Project/catstar-backup/internal/notify"
 )
 
-const defaultStreamingBlockSize = "bs=64K"
-
-// GNU tar exits 1 when files change while being read from a live filesystem.
-// The archive is still complete and restorable, so this is a warning, not a failure.
-const tarExitCodeFilesChanged = 1
+const (
+	defaultTarTimestampFormat = "2006-01-02_150405"
+	// GNU tar exits 1 when files change while being read from a live filesystem.
+	// The archive is still complete and restorable, so this is a warning, not a failure.
+	tarExitCodeFilesChanged = 1
+)
 
 func isTarFilesChangedWarning(err error) bool {
 	var exitStatus interface{ ExitCode() int }
@@ -32,14 +33,7 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-func startAndWaitPipelineProcess(pipelineProcess Process) error {
-	if err := pipelineProcess.Start(); err != nil {
-		return fmt.Errorf("failed to start pipeline process: %w", err)
-	}
-	return pipelineProcess.Wait()
-}
-
-// TarSSHEngine runs a streaming backup pipeline: tar | openssl | dd | ssh.
+// TarSSHEngine runs a streaming backup pipeline: tar | zstd | openssl | ssh.
 type TarSSHEngine struct {
 	jobName        string
 	machineName    string
@@ -81,70 +75,94 @@ func (engine *TarSSHEngine) Execute(ctx context.Context) error {
 		engine.notifier.Send(ctx, fmt.Sprintf("%s 开始备份 (%s)：tar.zst", engine.machineName, engine.jobName))
 	}
 
-	targetFileName, err := config.FormatTarFileName(engine.config.FileName, engine.clockProvider.Now())
-	if err != nil {
-		return fmt.Errorf("invalid tar_ssh filename template: %w", err)
+	if strings.ContainsAny(engine.config.FileName, "\r\n\x00") {
+		return fmt.Errorf("invalid tar_ssh filename: must not contain newline or NUL characters")
 	}
 
-	pipelineGroup, pipelineContext := errgroup.WithContext(ctx)
+	timestampLayout := engine.config.TimestampFormat
+	if timestampLayout == "" {
+		timestampLayout = defaultTarTimestampFormat
+	}
+	formattedTimestamp := engine.clockProvider.Now().Format(timestampLayout)
+	targetFileName := strings.ReplaceAll(engine.config.FileName, "{timestamp}", formattedTimestamp)
 
-	tarCommand := engine.commandFactory.Create(pipelineContext, "tar", "-I", "zstd", "-cp", "--one-file-system", engine.config.Target)
-	sslCommand := engine.commandFactory.Create(pipelineContext, "openssl", engine.config.OpenSSLType, "-salt", "-pass", "env:CATSTAR_SSL_PASS")
-	ddCommand := engine.commandFactory.Create(pipelineContext, "dd", defaultStreamingBlockSize)
-	sshCommand := engine.commandFactory.Create(pipelineContext, "ssh", "--", engine.config.SSHServer, "cat > "+shellQuote(targetFileName))
+	pipelineCtx, cancelPipeline := context.WithCancel(ctx)
+	defer cancelPipeline()
+
+	tarCommand := engine.commandFactory.Create(pipelineCtx, "tar", "-cp", "--one-file-system", "--", engine.config.Target)
+	zstdCommand := engine.commandFactory.Create(pipelineCtx, "zstd")
+	sslCommand := engine.commandFactory.Create(pipelineCtx, "openssl", engine.config.OpenSSLType, "-salt", "-pass", "env:CATSTAR_SSL_PASS")
+	sshCommand := engine.commandFactory.Create(pipelineCtx, "ssh", "--", engine.config.SSHServer, "cat > "+shellQuote(targetFileName))
 
 	sslCommand.SetEnv(append(os.Environ(), "CATSTAR_SSL_PASS="+engine.config.OpenSSLPassword))
 
+	type stage struct {
+		name      string
+		process   Process
+		isTarStep bool
+	}
+	stages := []stage{
+		{name: "tar", process: tarCommand, isTarStep: true},
+		{name: "zstd", process: zstdCommand},
+		{name: "openssl", process: sslCommand},
+		{name: "ssh", process: sshCommand},
+	}
+
 	var pipesToClose []io.Closer
-	defer func() {
-		for _, pipe := range pipesToClose {
-			_ = pipe.Close()
+	closeUnstartedPipes := func() {
+		for _, p := range pipesToClose {
+			_ = p.Close()
 		}
-	}()
-
-	tarStdout, err := tarCommand.StdoutPipe()
-	if err != nil {
-		return fmt.Errorf("failed to create tar stdout pipe: %w", err)
+		pipesToClose = nil
 	}
-	pipesToClose = append(pipesToClose, tarStdout)
-	sslCommand.SetStdin(tarStdout)
 
-	sslStdout, err := sslCommand.StdoutPipe()
-	if err != nil {
-		return fmt.Errorf("failed to create openssl stdout pipe: %w", err)
+	for i := 0; i < len(stages)-1; i++ {
+		stdoutPipe, err := stages[i].process.StdoutPipe()
+		if err != nil {
+			closeUnstartedPipes()
+			return fmt.Errorf("failed to create %s stdout pipe: %w", stages[i].name, err)
+		}
+		pipesToClose = append(pipesToClose, stdoutPipe)
+		stages[i+1].process.SetStdin(stdoutPipe)
 	}
-	pipesToClose = append(pipesToClose, sslStdout)
-	ddCommand.SetStdin(sslStdout)
 
-	ddStdout, err := ddCommand.StdoutPipe()
-	if err != nil {
-		return fmt.Errorf("failed to create dd stdout pipe: %w", err)
+	for _, s := range stages {
+		s.process.SetStderr(newSlogWriter(engine.logger, slog.LevelWarn, s.name))
 	}
-	pipesToClose = append(pipesToClose, ddStdout)
-	sshCommand.SetStdin(ddStdout)
 
+	// Start all stages synchronously in order before waiting so no upstream
+	// Wait() can close a StdoutPipe read end before the downstream stage starts.
+	startedCount := 0
+	for _, s := range stages {
+		if err := s.process.Start(); err != nil {
+			cancelPipeline()
+			closeUnstartedPipes()
+			for j := 0; j < startedCount; j++ {
+				_ = stages[j].process.Wait()
+			}
+			return fmt.Errorf("failed to start %s stage: %w", s.name, err)
+		}
+		startedCount++
+	}
 	pipesToClose = nil
 
-	tarCommand.SetStderr(newSlogWriter(engine.logger, slog.LevelError, "tar"))
-	sslCommand.SetStderr(newSlogWriter(engine.logger, slog.LevelError, "openssl"))
-	ddCommand.SetStderr(newSlogWriter(engine.logger, slog.LevelError, "dd"))
-	sshCommand.SetStderr(newSlogWriter(engine.logger, slog.LevelError, "ssh"))
-
-	pipelineGroup.Go(func() error {
-		err := startAndWaitPipelineProcess(tarCommand)
-		if isTarFilesChangedWarning(err) {
-			engine.logger.Warn("tar reported files changed while reading; archive is complete", "error", err)
-			return nil
-		}
-		return err
-	})
-
-	streamProcesses := []Process{sslCommand, ddCommand, sshCommand}
-	for _, pipelineProcess := range streamProcesses {
+	pipelineGroup, groupCtx := errgroup.WithContext(pipelineCtx)
+	for _, s := range stages {
+		stageItem := s
 		pipelineGroup.Go(func() error {
-			return startAndWaitPipelineProcess(pipelineProcess)
+			err := stageItem.process.Wait()
+			if err != nil && stageItem.isTarStep && isTarFilesChangedWarning(err) {
+				engine.logger.Warn("tar reported files changed while reading; archive is complete", "error", err)
+				return nil
+			}
+			if err != nil {
+				cancelPipeline()
+				return fmt.Errorf("%s stage failed: %w", stageItem.name, err)
+			}
+			return nil
 		})
 	}
+	_ = groupCtx
 
 	if err := pipelineGroup.Wait(); err != nil {
 		engine.logger.Error("Tar SSH Pipeline failed", "error", err)

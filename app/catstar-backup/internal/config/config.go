@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -115,6 +114,7 @@ type TarSSHConfig struct {
 	OpenSSLType     string `yaml:"openssl_type" validate:"required"`
 	OpenSSLPassword string `yaml:"openssl_password" validate:"required"`
 	FileName        string `yaml:"file_name" validate:"required"`
+	TimestampFormat string `yaml:"timestamp_format"`
 }
 
 // Load reads and parses YAML configuration from the specified path,
@@ -172,7 +172,6 @@ func Load(configPath string) (*Config, error) {
 }
 
 func validateJobs(cfg *Config) error {
-	now := time.Unix(0, 0).UTC()
 	for _, job := range cfg.Jobs {
 		switch StrategyType(job.Type) {
 		case StrategyTypeRestic:
@@ -192,8 +191,8 @@ func validateJobs(cfg *Config) error {
 			if job.TarSSH == nil {
 				return fmt.Errorf("job %q is missing tar_ssh configuration block", job.Name)
 			}
-			if _, err := FormatTarFileName(job.TarSSH.FileName, now); err != nil {
-				return fmt.Errorf("job %q: invalid tar_ssh.file_name: %w", job.Name, err)
+			if strings.ContainsAny(job.TarSSH.FileName, "\r\n\x00") {
+				return fmt.Errorf("job %q: tar_ssh.file_name must not contain newline or NUL characters", job.Name)
 			}
 		case StrategyTypeTest:
 			// TestConfig is optional; defaults to exit_code 0.
@@ -208,102 +207,6 @@ func ValidateSubvolumeKey(key string) error {
 		return fmt.Errorf("invalid btrfs subvolume key %q: must be a single path segment", key)
 	}
 	return nil
-}
-
-// FormatTarFileName expands bash-style %(<strftime>)T placeholders and standard
-// strftime tokens (%Y, %y, %m, %d, %H, %M, %S, %F, %T, %s, %z, %Z, %%).
-// Unknown format specifiers return an error instead of silently remaining literal.
-func FormatTarFileName(template string, timestamp time.Time) (string, error) {
-	var out strings.Builder
-	out.Grow(len(template) + 16)
-
-	for i := 0; i < len(template); {
-		if template[i] != '%' {
-			out.WriteByte(template[i])
-			i++
-			continue
-		}
-		if i+1 >= len(template) {
-			return "", fmt.Errorf("trailing '%%' in filename template %q", template)
-		}
-		if template[i+1] == '(' {
-			end := strings.Index(template[i+2:], ")T")
-			if end < 0 {
-				return "", fmt.Errorf("unclosed '%%(... )T' placeholder in filename template %q", template)
-			}
-			inner := template[i+2 : i+2+end]
-			expanded, err := expandStrftime(inner, timestamp)
-			if err != nil {
-				return "", fmt.Errorf("invalid time format in %q: %w", template, err)
-			}
-			out.WriteString(expanded)
-			i += 2 + end + 2
-			continue
-		}
-
-		token, err := expandStrftimeToken(template[i+1], timestamp)
-		if err != nil {
-			return "", fmt.Errorf("invalid format specifier in %q: %w", template, err)
-		}
-		out.WriteString(token)
-		i += 2
-	}
-
-	return out.String(), nil
-}
-
-func expandStrftime(format string, timestamp time.Time) (string, error) {
-	var out strings.Builder
-	for i := 0; i < len(format); {
-		if format[i] != '%' {
-			out.WriteByte(format[i])
-			i++
-			continue
-		}
-		if i+1 >= len(format) {
-			return "", fmt.Errorf("trailing '%%' in strftime format %q", format)
-		}
-		token, err := expandStrftimeToken(format[i+1], timestamp)
-		if err != nil {
-			return "", err
-		}
-		out.WriteString(token)
-		i += 2
-	}
-	return out.String(), nil
-}
-
-func expandStrftimeToken(spec byte, timestamp time.Time) (string, error) {
-	switch spec {
-	case '%':
-		return "%", nil
-	case 'Y':
-		return timestamp.Format("2006"), nil
-	case 'y':
-		return timestamp.Format("06"), nil
-	case 'm':
-		return timestamp.Format("01"), nil
-	case 'd':
-		return timestamp.Format("02"), nil
-	case 'H':
-		return timestamp.Format("15"), nil
-	case 'M':
-		return timestamp.Format("04"), nil
-	case 'S':
-		return timestamp.Format("05"), nil
-	case 'F':
-		return timestamp.Format("2006-01-02"), nil
-	case 'T':
-		return timestamp.Format("15:04:05"), nil
-	case 's':
-		return strconv.FormatInt(timestamp.Unix(), 10), nil
-	case 'z':
-		return timestamp.Format("-0700"), nil
-	case 'Z':
-		return timestamp.Format("MST"), nil
-	default:
-		return "", fmt.Errorf("unsupported strftime specifier '%%%c'", spec)
-	}
 }
 
 func expandNodeEnv(node *yaml.Node) error {

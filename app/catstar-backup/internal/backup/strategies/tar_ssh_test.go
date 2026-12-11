@@ -37,7 +37,7 @@ func getTarSSHJobConfig() *config.TarSSHConfig {
 		SSHServer:       "user@host",
 		OpenSSLType:     "aes-128-cbc",
 		OpenSSLPassword: "supersecretpassword",
-		FileName:        "test-%(%F_%H%M%S)T.tar.zst",
+		FileName:        "test-{timestamp}.tar.zst",
 	}
 }
 
@@ -47,6 +47,15 @@ func TestTarSSHPipeline_DataFlow(t *testing.T) {
 
 	mockFactory.CustomHandlers["tar"] = func(process *MockProcess) error {
 		_, err := process.Stdout.Write([]byte("original-data"))
+		return err
+	}
+
+	mockFactory.CustomHandlers["zstd"] = func(process *MockProcess) error {
+		data, err := io.ReadAll(process.Stdin)
+		if err != nil {
+			return err
+		}
+		_, err = process.Stdout.Write([]byte(string(data) + "-zstd"))
 		return err
 	}
 
@@ -66,15 +75,6 @@ func TestTarSSHPipeline_DataFlow(t *testing.T) {
 			return err
 		}
 		_, err = process.Stdout.Write([]byte(string(data) + "-encrypted"))
-		return err
-	}
-
-	mockFactory.CustomHandlers["dd"] = func(process *MockProcess) error {
-		data, err := io.ReadAll(process.Stdin)
-		if err != nil {
-			return err
-		}
-		_, err = process.Stdout.Write([]byte(string(data) + "-dd"))
 		return err
 	}
 
@@ -142,7 +142,7 @@ func TestTarSSHPipeline_DataFlow(t *testing.T) {
 	finalData := sshInputData
 	sshInputMutex.Unlock()
 
-	expectedData := "original-data-encrypted-dd"
+	expectedData := "original-data-zstd-encrypted"
 	if finalData != expectedData {
 		t.Errorf("expected final streaming data %q, got %q", expectedData, finalData)
 	}
@@ -178,6 +178,7 @@ func TestTarSSHPipeline_ExitStatusPolicy(t *testing.T) {
 	}{
 		{name: "tar files changed while reading is a warning", failingCommand: "tar", exitCode: 1, expectFailure: false},
 		{name: "tar fatal error fails the pipeline", failingCommand: "tar", exitCode: 2, expectFailure: true},
+		{name: "zstd exit 1 fails the pipeline", failingCommand: "zstd", exitCode: 1, expectFailure: true},
 		{name: "openssl exit 1 fails the pipeline", failingCommand: "openssl", exitCode: 1, expectFailure: true},
 		{name: "ssh exit 1 fails the pipeline", failingCommand: "ssh", exitCode: 1, expectFailure: true},
 	}
@@ -267,39 +268,38 @@ func TestTarSSHPipeline_ShellQuotesFileName(t *testing.T) {
 	}
 }
 
-func TestFormatTarFileName(t *testing.T) {
-	ts := time.Date(2026, 5, 21, 12, 34, 56, 0, time.UTC)
+func TestTarSSHPipeline_CustomTimestampFormatAndNewlineRejection(t *testing.T) {
+	testConfig, logger, notifier := createPipelineTestDependencies()
+	mockFactory := NewMockCommandFactory()
 
-	validCases := []struct {
-		template string
-		want     string
-	}{
-		{template: "/data/backup-%(%F_%H%M%S)T.tar.zst", want: "/data/backup-2026-05-21_123456.tar.zst"},
-		{template: "/data/backup-%Y%m%d-%T.tar.zst", want: "/data/backup-20260521-12:34:56.tar.zst"},
-		{template: "/data/backup-100%%-%y.tar.zst", want: "/data/backup-100%-26.tar.zst"},
-		{template: "/data/backup-%(%s)T.tar.zst", want: fmt.Sprintf("/data/backup-%d.tar.zst", ts.Unix())},
+	jobConfig := getTarSSHJobConfig()
+	jobConfig.FileName = "/mnt/disk01/backup-{timestamp}.tar.zst"
+	jobConfig.TimestampFormat = "20060102T150405Z"
+
+	mockClock := clock.NewMockClock(time.Date(2026, 5, 21, 12, 34, 56, 0, time.UTC))
+	engine := NewTarSSHEngine("tar_ts", testConfig.App.MachineName, false, jobConfig, logger, notifier, mockFactory, mockClock)
+
+	if err := engine.Execute(context.Background()); err != nil {
+		t.Fatalf("pipeline execution failed: %v", err)
 	}
 
-	for _, tc := range validCases {
-		got, err := config.FormatTarFileName(tc.template, ts)
-		if err != nil {
-			t.Errorf("FormatTarFileName(%q) unexpected error: %v", tc.template, err)
-			continue
+	var sshProcess *MockProcess
+	for _, p := range mockFactory.Processes {
+		if p.Name == "ssh" {
+			sshProcess = p
+			break
 		}
-		if got != tc.want {
-			t.Errorf("FormatTarFileName(%q) = %q, want %q", tc.template, got, tc.want)
-		}
+	}
+	wantCmd := "cat > '/mnt/disk01/backup-20260521T123456Z.tar.zst'"
+	if sshProcess == nil || sshProcess.Args[2] != wantCmd {
+		t.Fatalf("expected ssh remote cmd %q, got %v", wantCmd, sshProcess.Args)
 	}
 
-	invalidTemplates := []string{
-		"/data/backup-%Q.tar.zst",
-		"/data/backup-%(%F",
-		"/data/backup-%(%Q)T.tar.zst",
-		"/data/backup-%",
-	}
-	for _, tmpl := range invalidTemplates {
-		if got, err := config.FormatTarFileName(tmpl, ts); err == nil {
-			t.Errorf("FormatTarFileName(%q) expected error, got %q", tmpl, got)
-		}
+	// Reject newline in filename.
+	badCfg := getTarSSHJobConfig()
+	badCfg.FileName = "/data/bad\nname.tar.zst"
+	badEngine := NewTarSSHEngine("tar_nl", testConfig.App.MachineName, false, badCfg, logger, notifier, NewMockCommandFactory(), mockClock)
+	if err := badEngine.Execute(context.Background()); err == nil {
+		t.Fatal("expected error for newline in filename")
 	}
 }
