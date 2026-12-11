@@ -277,10 +277,11 @@ func (telemetry *TelemetryClient) PingEnd(ctx context.Context, statusCode int, l
 }
 
 // UploadLogs uploads captured logs to a remote journal or paste endpoint.
-func (telemetry *TelemetryClient) UploadLogs(ctx context.Context, logText string) string {
+// On failure, it returns the redacted inline log along with a sanitized error.
+func (telemetry *TelemetryClient) UploadLogs(ctx context.Context, logText string) (string, error) {
 	redactedLog := telemetry.redactor.Redact(logText)
 	if telemetry.config.Telemetry.JournalUploadURL == "" {
-		return redactedLog
+		return redactedLog, nil
 	}
 
 	var payloadBuffer bytes.Buffer
@@ -288,39 +289,44 @@ func (telemetry *TelemetryClient) UploadLogs(ctx context.Context, logText string
 
 	formFileWriter, err := multipartWriter.CreateFormFile("logs", "backup.log")
 	if err != nil {
-		return redactedLog
+		return redactedLog, fmt.Errorf("failed to create log upload form: %w", err)
 	}
 	if _, err := io.Copy(formFileWriter, strings.NewReader(redactedLog)); err != nil {
-		return redactedLog
+		return redactedLog, fmt.Errorf("failed to write log upload payload: %w", err)
 	}
-	_ = multipartWriter.Close()
+	if err := multipartWriter.Close(); err != nil {
+		return redactedLog, fmt.Errorf("failed to finalize log upload payload: %w", err)
+	}
 
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, telemetry.config.Telemetry.JournalUploadURL, &payloadBuffer)
 	if err != nil {
-		return redactedLog
+		return redactedLog, fmt.Errorf("failed to create log upload request: %w", SanitizeRequestError(err))
 	}
 	request.Header.Set("Content-Type", multipartWriter.FormDataContentType())
 
 	response, err := telemetry.httpClient.Do(request)
 	if err != nil {
-		return redactedLog
+		return redactedLog, fmt.Errorf("failed to execute log upload: %w", SanitizeRequestError(err))
 	}
 	defer response.Body.Close()
 
 	if response.StatusCode >= http.StatusBadRequest {
 		_, _ = io.Copy(io.Discard, response.Body)
-		return redactedLog
+		return redactedLog, fmt.Errorf("log upload failed with status code: %d", response.StatusCode)
 	}
 
 	bodyBytes, err := io.ReadAll(io.LimitReader(response.Body, maxUploadResponseBytes+1))
-	if err != nil || len(bodyBytes) > maxUploadResponseBytes {
-		return redactedLog
+	if err != nil {
+		return redactedLog, fmt.Errorf("failed to read log upload response: %w", err)
+	}
+	if len(bodyBytes) > maxUploadResponseBytes {
+		return redactedLog, fmt.Errorf("log upload response exceeded %d bytes", maxUploadResponseBytes)
 	}
 
 	trimmed := strings.TrimSpace(string(bodyBytes))
 	if trimmed == "" {
-		return redactedLog
+		return redactedLog, fmt.Errorf("log upload returned empty response body")
 	}
 
-	return fmt.Sprintf("日志：%s", trimmed)
+	return fmt.Sprintf("日志：%s", trimmed), nil
 }

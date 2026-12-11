@@ -128,7 +128,7 @@ func (app *App) Run(ctx context.Context) int {
 	reportCtx, cancelReport := context.WithTimeout(context.WithoutCancel(ctx), defaultReportingTimeout)
 	defer cancelReport()
 
-	finalLogContent := fmt.Sprintf("Catstar - 喵星备份日志\n%s\n=================================\n", app.logBuffer.String())
+	finalLogContent := fmt.Sprintf("Backup Log\n%s\n=================================\n", app.logBuffer.String())
 
 	if app.config.Telemetry.PingEndURL != "" {
 		if err := app.telemetry.PingEnd(reportCtx, result.ExitCode, finalLogContent); err != nil {
@@ -136,8 +136,16 @@ func (app *App) Run(ctx context.Context) int {
 		}
 	}
 
+	uploadOrInline := func() string {
+		link, err := app.telemetry.UploadLogs(reportCtx, finalLogContent)
+		if err != nil {
+			app.logger.Warn("Failed to upload logs; falling back to inline log", "error", err)
+		}
+		return link
+	}
+
 	if result.Err != nil {
-		journalLink := app.telemetry.UploadLogs(reportCtx, finalLogContent)
+		journalLink := uploadOrInline()
 		if result.PartialOnly {
 			partialMessage := fmt.Sprintf("%s 备份部分完成⚠️（部分文件不可读，快照已保存）\n状态码：%d\n开始：%s\n结束：%s\n%s",
 				app.config.App.MachineName,
@@ -167,7 +175,7 @@ func (app *App) Run(ctx context.Context) int {
 		shouldSendSummary := len(app.config.Notifications.SummaryHours) == 0 || slices.Contains(app.config.Notifications.SummaryHours, backupEndTime.Hour())
 
 		if shouldSendSummary {
-			journalLink := app.telemetry.UploadLogs(reportCtx, finalLogContent)
+			journalLink := uploadOrInline()
 			successMessage := fmt.Sprintf("%s 备份完成✅\n开始：%s\n结束：%s\n%s",
 				app.config.App.MachineName,
 				backupStartTime.Format("2006-01-02 15:04:05"),

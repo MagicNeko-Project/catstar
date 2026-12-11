@@ -93,7 +93,10 @@ func TestTelemetryClient_Ping(t *testing.T) {
 	})
 
 	t.Run("UploadLogs Success", func(subtest *testing.T) {
-		uploadedURL := telemetryClient.UploadLogs(ctx, "log content")
+		uploadedURL, err := telemetryClient.UploadLogs(ctx, "log content")
+		if err != nil {
+			subtest.Fatalf("unexpected upload error: %v", err)
+		}
 		expectedURL := "日志：https://pastebin.example.com/xyz123"
 		if uploadedURL != expectedURL {
 			subtest.Fatalf("expected URL %q, got %q", expectedURL, uploadedURL)
@@ -176,22 +179,22 @@ func TestSecretRedactor_AndUploadLogsBounds(t *testing.T) {
 	}
 
 	client := NewTelemetryClient(cfg, mockServer.Client())
-	res := client.UploadLogs(context.Background(), rawLog)
-	if res != "日志：https://paste.example.com/ok" {
-		t.Fatalf("unexpected upload result: %q", res)
+	res, err := client.UploadLogs(context.Background(), rawLog)
+	if err != nil || res != "日志：https://paste.example.com/ok" {
+		t.Fatalf("unexpected upload result: %q, err=%v", res, err)
 	}
 	if strings.Contains(uploadedBody, "111:TG_SECRET") || strings.Contains(uploadedBody, "RESTIC_SECRET_PW") {
 		t.Errorf("UploadLogs leaked secret in uploaded body: %s", uploadedBody)
 	}
 
 	cfg.Telemetry.JournalUploadURL = mockServer.URL + "/upload-empty"
-	if got := client.UploadLogs(context.Background(), rawLog); strings.HasPrefix(got, "日志：") || strings.Contains(got, "111:TG_SECRET") {
-		t.Errorf("empty 200 upload response should fall back to redacted log, got %q", got)
+	if got, err := client.UploadLogs(context.Background(), rawLog); err == nil || strings.HasPrefix(got, "日志：") || strings.Contains(got, "111:TG_SECRET") {
+		t.Errorf("empty 200 upload response should error and fall back to redacted log, got %q err=%v", got, err)
 	}
 
 	cfg.Telemetry.JournalUploadURL = mockServer.URL + "/upload-huge"
-	if got := client.UploadLogs(context.Background(), rawLog); strings.HasPrefix(got, "日志：") || len(got) > len(rawLog)+64 {
-		t.Errorf("oversized 200 upload response should fall back to redacted log, got len=%d", len(got))
+	if got, err := client.UploadLogs(context.Background(), rawLog); err == nil || strings.HasPrefix(got, "日志：") || len(got) > len(rawLog)+64 {
+		t.Errorf("oversized 200 upload response should error and fall back to redacted log, got len=%d err=%v", len(got), err)
 	}
 }
 
