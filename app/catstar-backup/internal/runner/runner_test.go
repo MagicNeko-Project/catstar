@@ -224,9 +224,7 @@ func (stubPartialEngine) Execute(context.Context) error {
 	return &strategies.PartialSuccessError{Code: 3, Message: "some files unreadable; snapshot saved"}
 }
 
-func TestApp_Run_PropagatesRealExitCodeAndJournal(t *testing.T) {
-	t.Setenv("INVOCATION_ID", "abc123invocation")
-
+func TestApp_Run_PropagatesRealExitCode(t *testing.T) {
 	var endPingPath, uploadedLog, discordContent string
 	var mu sync.Mutex
 
@@ -264,10 +262,6 @@ func TestApp_Run_PropagatesRealExitCodeAndJournal(t *testing.T) {
 				WebhookURL: mockServer.URL + "/discord",
 				Username:   "backup-bot",
 			},
-			Telegram: &config.TelegramConfig{
-				BotToken: "SECRET_BOT_TOKEN_IN_JOURNAL",
-				ChatID:   "123",
-			},
 		},
 		Jobs: []config.JobConfig{
 			{
@@ -281,9 +275,6 @@ func TestApp_Run_PropagatesRealExitCodeAndJournal(t *testing.T) {
 	appInstance, err := NewApp(testConfig, &bytes.Buffer{}, clock.NewMockClock(time.Date(2026, 5, 21, 10, 0, 0, 0, time.UTC)))
 	if err != nil {
 		t.Fatalf("NewApp failed: %v", err)
-	}
-	appInstance.journalFetcher = func(_ context.Context, invocationID string) string {
-		return "systemd[1]: Starting unit for " + invocationID + " token=SECRET_BOT_TOKEN_IN_JOURNAL"
 	}
 
 	exitCode := appInstance.Run(context.Background())
@@ -299,11 +290,8 @@ func TestApp_Run_PropagatesRealExitCodeAndJournal(t *testing.T) {
 	if !strings.Contains(discordContent, "错误码：42") {
 		t.Errorf("expected notification to report exit code 42, got %q", discordContent)
 	}
-	if !strings.Contains(uploadedLog, "systemd[1]: Starting unit for abc123invocation") {
-		t.Errorf("expected systemd journal output in uploaded log, got:\n%s", uploadedLog)
-	}
-	if strings.Contains(uploadedLog, "SECRET_BOT_TOKEN_IN_JOURNAL") {
-		t.Errorf("expected secret in journal output to be redacted, got:\n%s", uploadedLog)
+	if !strings.Contains(uploadedLog, "test_fail") {
+		t.Errorf("expected structured app logs in uploaded log, got:\n%s", uploadedLog)
 	}
 }
 

@@ -2,7 +2,6 @@ package backup
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -18,6 +17,7 @@ import (
 type MockEngine struct {
 	name       string
 	shouldFail bool
+	err        error
 	executed   bool
 }
 
@@ -25,11 +25,25 @@ func (mock *MockEngine) Name() string { return mock.name }
 
 func (mock *MockEngine) Execute(ctx context.Context) error {
 	mock.executed = true
+	if mock.err != nil {
+		return mock.err
+	}
 	if mock.shouldFail {
 		return fmt.Errorf("mock engine %s failure", mock.name)
 	}
 	return nil
 }
+
+type fakeExitError struct{ code int }
+
+func (e fakeExitError) Error() string { return fmt.Sprintf("exit %d", e.code) }
+func (e fakeExitError) ExitCode() int { return e.code }
+
+type fakePartialError struct{ code int }
+
+func (e fakePartialError) Error() string          { return fmt.Sprintf("partial %d", e.code) }
+func (e fakePartialError) ExitCode() int          { return e.code }
+func (e fakePartialError) IsPartialSuccess() bool { return true }
 
 func TestOrchestrator_Run(t *testing.T) {
 	testConfig := &config.Config{
@@ -51,8 +65,9 @@ func TestOrchestrator_Run(t *testing.T) {
 
 		orchestrator := NewOrchestrator(testConfig, discardLogger, compositeNotifier, []Engine{engineA, engineB}, mockClock)
 
-		if err := orchestrator.Run(context.Background()); err != nil {
-			subtest.Fatalf("expected success, got %v", err)
+		res := orchestrator.Run(context.Background())
+		if res.Err != nil || res.ExitCode != 0 || res.PartialOnly {
+			subtest.Fatalf("expected clean success, got %+v", res)
 		}
 		if !engineA.executed || !engineB.executed {
 			subtest.Fatalf("not all engines executed")
@@ -65,44 +80,34 @@ func TestOrchestrator_Run(t *testing.T) {
 
 		orchestrator := NewOrchestrator(testConfig, discardLogger, compositeNotifier, []Engine{engineA, engineB}, mockClock)
 
-		err := orchestrator.Run(context.Background())
-		if err == nil {
-			subtest.Fatalf("expected error due to engine failure, got nil")
+		res := orchestrator.Run(context.Background())
+		if res.Err == nil || res.ExitCode != 1 || res.PartialOnly {
+			subtest.Fatalf("expected fatal failure with exit 1, got %+v", res)
 		}
 
 		if !engineA.executed || !engineB.executed {
 			subtest.Fatalf("expected all engines to execute even if one fails")
 		}
 	})
-}
 
-type fakeExitError struct{ code int }
+	t.Run("Partial Success Only", func(subtest *testing.T) {
+		engineA := &MockEngine{name: "Restic", err: fakePartialError{code: 3}}
+		orchestrator := NewOrchestrator(testConfig, discardLogger, compositeNotifier, []Engine{engineA}, mockClock)
 
-func (e fakeExitError) Error() string { return fmt.Sprintf("exit %d", e.code) }
-func (e fakeExitError) ExitCode() int { return e.code }
+		res := orchestrator.Run(context.Background())
+		if res.Err == nil || res.ExitCode != 3 || !res.PartialOnly {
+			subtest.Fatalf("expected partial success with exit 3, got %+v", res)
+		}
+	})
 
-type fakePartialError struct{ code int }
+	t.Run("Fatal Overrides Partial And Preserves Real Exit Code", func(subtest *testing.T) {
+		engineA := &MockEngine{name: "Restic", err: fakePartialError{code: 3}}
+		engineB := &MockEngine{name: "SSH", err: fmt.Errorf("ssh failed: %w", fakeExitError{code: 255})}
+		orchestrator := NewOrchestrator(testConfig, discardLogger, compositeNotifier, []Engine{engineA, engineB}, mockClock)
 
-func (e fakePartialError) Error() string          { return fmt.Sprintf("partial %d", e.code) }
-func (e fakePartialError) ExitCode() int          { return e.code }
-func (e fakePartialError) IsPartialSuccess() bool { return true }
-
-func TestClassifyError(t *testing.T) {
-	if code, partial := ClassifyError(nil); code != 0 || partial {
-		t.Fatalf("nil error: got (%d, %v), want (0, false)", code, partial)
-	}
-
-	if code, partial := ClassifyError(fmt.Errorf("wrapped: %w", fakeExitError{code: 10})); code != 10 || partial {
-		t.Fatalf("restic exit 10: got (%d, %v), want (10, false)", code, partial)
-	}
-
-	if code, partial := ClassifyError(fmt.Errorf("wrapped: %w", fakePartialError{code: 3})); code != 3 || !partial {
-		t.Fatalf("partial exit 3: got (%d, %v), want (3, true)", code, partial)
-	}
-
-	// Fatal error must take precedence over partial success.
-	combined := errors.Join(fakePartialError{code: 3}, fmt.Errorf("ssh: %w", fakeExitError{code: 255}))
-	if code, partial := ClassifyError(combined); code != 255 || partial {
-		t.Fatalf("partial + fatal 255: got (%d, %v), want (255, false)", code, partial)
-	}
+		res := orchestrator.Run(context.Background())
+		if res.Err == nil || res.ExitCode != 255 || res.PartialOnly {
+			subtest.Fatalf("expected fatal exit 255 overriding partial, got %+v", res)
+		}
+	})
 }

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"slices"
 	"time"
 
@@ -25,15 +24,13 @@ const (
 
 // App manages the lifecycle, orchestration, and execution of backup operations.
 type App struct {
-	config         *config.Config
-	logger         *slog.Logger
-	telemetry      *observability.TelemetryClient
-	notifier       *notify.CompositeNotifier
-	logBuffer      *observability.LogBuffer
-	redactor       *observability.SecretRedactor
-	journalFetcher observability.JournalFetcher
-	engines        []backup.Engine
-	clockProvider  clock.Provider
+	config        *config.Config
+	logger        *slog.Logger
+	telemetry     *observability.TelemetryClient
+	notifier      *notify.CompositeNotifier
+	logBuffer     *observability.LogBuffer
+	engines       []backup.Engine
+	clockProvider clock.Provider
 }
 
 // NewApp wires together dependencies and initializes the backup execution plan.
@@ -97,28 +94,14 @@ func NewApp(configuration *config.Config, outputStream io.Writer, clockProvider 
 	}
 
 	return &App{
-		config:         configuration,
-		logger:         logger,
-		telemetry:      telemetryClient,
-		notifier:       compositeNotifier,
-		logBuffer:      logBuffer,
-		redactor:       secretRedactor,
-		journalFetcher: observability.CollectSystemdJournal,
-		engines:        engines,
-		clockProvider:  clockProvider,
+		config:        configuration,
+		logger:        logger,
+		telemetry:     telemetryClient,
+		notifier:      compositeNotifier,
+		logBuffer:     logBuffer,
+		engines:       engines,
+		clockProvider: clockProvider,
 	}, nil
-}
-
-func (app *App) buildFinalLogContent(ctx context.Context) string {
-	baseLog := fmt.Sprintf("Catstar - 喵星备份日志\n%s\n=================================\n", app.logBuffer.String())
-	if app.journalFetcher != nil {
-		if invocationID := os.Getenv("INVOCATION_ID"); invocationID != "" {
-			if systemdJournal := app.journalFetcher(ctx, invocationID); systemdJournal != "" {
-				baseLog += systemdJournal + "\n"
-			}
-		}
-	}
-	return app.redactor.Redact(baseLog)
 }
 
 // Run executes configured backup operations and returns an application exit status code.
@@ -139,48 +122,46 @@ func (app *App) Run(ctx context.Context) int {
 		}
 	}
 
-	executionError := orchestrator.Run(ctx)
+	result := orchestrator.Run(ctx)
 
 	backupEndTime := app.clockProvider.Now()
-
-	statusCode, partialOnly := backup.ClassifyError(executionError)
 
 	reportCtx, cancelReport := context.WithTimeout(context.WithoutCancel(ctx), defaultReportingTimeout)
 	defer cancelReport()
 
-	finalLogContent := app.buildFinalLogContent(reportCtx)
+	finalLogContent := fmt.Sprintf("Catstar - 喵星备份日志\n%s\n=================================\n", app.logBuffer.String())
 
 	if app.config.Telemetry.PingEndURL != "" {
-		if err := app.telemetry.PingEnd(reportCtx, statusCode, finalLogContent); err != nil {
+		if err := app.telemetry.PingEnd(reportCtx, result.ExitCode, finalLogContent); err != nil {
 			app.logger.Error("Failed to send end ping", "error", err)
 		}
 	}
 
-	if executionError != nil {
+	if result.Err != nil {
 		journalLink := app.telemetry.UploadLogs(reportCtx, finalLogContent)
-		if partialOnly {
+		if result.PartialOnly {
 			partialMessage := fmt.Sprintf("%s 备份部分完成⚠️（部分文件不可读，快照已保存）\n状态码：%d\n开始：%s\n结束：%s\n%s",
 				app.config.App.MachineName,
-				statusCode,
+				result.ExitCode,
 				backupStartTime.Format("2006-01-02 15:04:05"),
 				backupEndTime.Format("2006-01-02 15:04:05"),
 				journalLink,
 			)
 			app.notifier.Send(reportCtx, partialMessage)
-			app.logger.Warn("Backup completed with partial success", "status_code", statusCode, "duration", backupEndTime.Sub(backupStartTime), "error", executionError)
-			return statusCode
+			app.logger.Warn("Backup completed with partial success", "status_code", result.ExitCode, "duration", backupEndTime.Sub(backupStartTime), "error", result.Err)
+			return result.ExitCode
 		}
 
 		failureMessage := fmt.Sprintf("%s 备份失败❌！\n错误码：%d\n开始：%s\n结束：%s\n%s",
 			app.config.App.MachineName,
-			statusCode,
+			result.ExitCode,
 			backupStartTime.Format("2006-01-02 15:04:05"),
 			backupEndTime.Format("2006-01-02 15:04:05"),
 			journalLink,
 		)
 		app.notifier.Send(reportCtx, failureMessage)
-		app.logger.Error("Backup completed with errors", "status_code", statusCode, "duration", backupEndTime.Sub(backupStartTime), "error", executionError)
-		return statusCode
+		app.logger.Error("Backup completed with errors", "status_code", result.ExitCode, "duration", backupEndTime.Sub(backupStartTime), "error", result.Err)
+		return result.ExitCode
 	}
 
 	if app.config.Notifications.SendSummary {
