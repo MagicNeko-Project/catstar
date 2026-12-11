@@ -251,3 +251,190 @@ notifications:
 		})
 	}
 }
+
+func TestConfigHardening(t *testing.T) {
+	validDir := t.TempDir()
+	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+
+	t.Run("PreservesBareDollarInSecretsAndEscapesDoubleDollar", func(t *testing.T) {
+		t.Setenv("HOME", "/home/alice")
+		t.Setenv("SECRET_PW", "val: with\nnewline: injected")
+
+		yamlContent := fmt.Sprintf(`
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "r1"
+    type: "restic"
+    restic:
+      root: %q
+      repository: "local:/repo"
+      password: "pa$$HOMEword-$HOME-$${LITERAL}"
+  - name: "r2"
+    type: "restic"
+    restic:
+      root: %q
+      repository: "local:/repo2"
+      password: "${SECRET_PW}"
+`, validDir, validDir)
+
+		p := filepath.Join(t.TempDir(), "cfg.yaml")
+		if err := os.WriteFile(p, []byte(yamlContent), 0644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(p)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := cfg.Jobs[0].Restic.Password; got != "pa$$HOMEword-$HOME-${LITERAL}" {
+			t.Errorf("bare dollar password corrupted: got %q", got)
+		}
+		if got := cfg.Jobs[1].Restic.Password; got != "val: with\nnewline: injected" {
+			t.Errorf("multiline env secret corrupted: got %q", got)
+		}
+	})
+
+	t.Run("RejectsNulBytesInFileAndYAMLEscape", func(t *testing.T) {
+		rawWithNul := "app:\n  machine_name: \"bad\x00name\"\n  timezone: \"UTC\"\n"
+		p := filepath.Join(t.TempDir(), "nul.yaml")
+		if err := os.WriteFile(p, []byte(rawWithNul), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(p); err == nil {
+			t.Fatal("expected error for raw NUL byte in config file")
+		}
+
+		yamlWithEscapedNul := fmt.Sprintf(`
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "r"
+    type: "restic"
+    restic:
+      root: %q
+      repository: "local:/repo"
+      password: "abc\u0000def"
+`, validDir)
+		p2 := filepath.Join(t.TempDir(), "nul_escape.yaml")
+		if err := os.WriteFile(p2, []byte(yamlWithEscapedNul), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(p2); err == nil {
+			t.Fatal("expected error for YAML-escaped NUL byte in config value")
+		}
+	})
+
+	t.Run("RejectsBtrfsGhostSubvolumeAndTraversalKey", func(t *testing.T) {
+		ghostYAML := fmt.Sprintf(`
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "b"
+    type: "btrfs_restic"
+    btrfs_restic:
+      snapshots_root: %q
+      repository: "local:/repo"
+      password: "pw"
+      subvolumes:
+        data: %q
+`, validDir, missingDir)
+		p := filepath.Join(t.TempDir(), "ghost.yaml")
+		_ = os.WriteFile(p, []byte(ghostYAML), 0644)
+		if _, err := Load(p); err == nil {
+			t.Fatal("expected error for nonexistent btrfs subvolume source path")
+		}
+
+		traversalYAML := fmt.Sprintf(`
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "b"
+    type: "btrfs_restic"
+    btrfs_restic:
+      snapshots_root: %q
+      repository: "local:/repo"
+      password: "pw"
+      subvolumes:
+        "../evil": %q
+`, validDir, validDir)
+		p2 := filepath.Join(t.TempDir(), "trav.yaml")
+		_ = os.WriteFile(p2, []byte(traversalYAML), 0644)
+		if _, err := Load(p2); err == nil {
+			t.Fatal("expected error for traversal subvolume key")
+		}
+	})
+
+	t.Run("RejectsInvalidTarFileNameTemplateAndMissingJobBlock", func(t *testing.T) {
+		badTemplateYAML := fmt.Sprintf(`
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "t"
+    type: "tar_ssh"
+    tar_ssh:
+      target: %q
+      ssh_server: "user@host"
+      openssl_type: "aes-128-cbc"
+      openssl_password: "pw"
+      file_name: "/data/backup-%%Q.tar.zst"
+`, validDir)
+		p := filepath.Join(t.TempDir(), "bad_tmpl.yaml")
+		_ = os.WriteFile(p, []byte(badTemplateYAML), 0644)
+		if _, err := Load(p); err == nil {
+			t.Fatal("expected error for unsupported strftime specifier in tar_ssh.file_name")
+		}
+
+		missingBlockYAML := `
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "t"
+    type: "tar_ssh"
+`
+		p2 := filepath.Join(t.TempDir(), "missing_block.yaml")
+		_ = os.WriteFile(p2, []byte(missingBlockYAML), 0644)
+		if _, err := Load(p2); err == nil {
+			t.Fatal("expected error for missing tar_ssh block")
+		}
+	})
+
+	t.Run("ResticOneFileSystemDefaultAndOverride", func(t *testing.T) {
+		yamlContent := fmt.Sprintf(`
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "default_ofs"
+    type: "restic"
+    restic:
+      root: %q
+      repository: "local:/repo"
+      password: "pw"
+  - name: "disabled_ofs"
+    type: "restic"
+    restic:
+      root: %q
+      repository: "local:/repo"
+      password: "pw"
+      one_file_system: false
+`, validDir, validDir)
+		p := filepath.Join(t.TempDir(), "ofs.yaml")
+		_ = os.WriteFile(p, []byte(yamlContent), 0644)
+		cfg, err := Load(p)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !cfg.Jobs[0].Restic.UseOneFileSystem() {
+			t.Error("expected one_file_system to default to true")
+		}
+		if cfg.Jobs[1].Restic.UseOneFileSystem() {
+			t.Error("expected one_file_system: false to be honored")
+		}
+	})
+}

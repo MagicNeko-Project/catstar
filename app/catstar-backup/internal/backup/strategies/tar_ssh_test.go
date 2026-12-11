@@ -281,7 +281,7 @@ func TestFormatTarFileName(t *testing.T) {
 	}
 
 	for _, tc := range validCases {
-		got, err := FormatTarFileName(tc.template, ts)
+		got, err := config.FormatTarFileName(tc.template, ts)
 		if err != nil {
 			t.Errorf("FormatTarFileName(%q) unexpected error: %v", tc.template, err)
 			continue
@@ -298,7 +298,7 @@ func TestFormatTarFileName(t *testing.T) {
 		"/data/backup-%",
 	}
 	for _, tmpl := range invalidTemplates {
-		if got, err := FormatTarFileName(tmpl, ts); err == nil {
+		if got, err := config.FormatTarFileName(tmpl, ts); err == nil {
 			t.Errorf("FormatTarFileName(%q) expected error, got %q", tmpl, got)
 		}
 	}

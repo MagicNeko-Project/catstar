@@ -131,7 +131,13 @@ func (engine *ResticEngine) Execute(ctx context.Context) error {
 		return fmt.Errorf("restic version check failed: %w", err)
 	}
 
-	if err := runSimpleCommand(ctx, engine.commandFactory, engine.logger, resticEnvironment, "restic", "backup", "--exclude-caches", "--one-file-system", engine.config.Root); err != nil {
+	backupArgs := []string{"backup", "--exclude-caches"}
+	if engine.config.UseOneFileSystem() {
+		backupArgs = append(backupArgs, "--one-file-system")
+	}
+	backupArgs = append(backupArgs, engine.config.Root)
+
+	if err := runSimpleCommand(ctx, engine.commandFactory, engine.logger, resticEnvironment, "restic", backupArgs...); err != nil {
 		return fmt.Errorf("restic backup failed: %w", err)
 	}
 
@@ -177,8 +183,8 @@ func (engine *BtrfsResticEngine) Name() string { return engine.jobName }
 const defaultCleanupTimeout = 2 * time.Minute
 
 func resolveSnapshotDestination(snapshotsRoot, key string) (string, error) {
-	if key == "" || key == "." || key == ".." || strings.ContainsAny(key, "/\\\x00") || filepath.Clean(key) != key {
-		return "", fmt.Errorf("invalid btrfs subvolume key %q: must be a single path segment", key)
+	if err := config.ValidateSubvolumeKey(key); err != nil {
+		return "", err
 	}
 	cleanRoot := filepath.Clean(snapshotsRoot)
 	destination := filepath.Join(cleanRoot, key)

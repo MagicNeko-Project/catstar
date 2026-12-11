@@ -62,6 +62,27 @@ func TestResticEngine_Success(t *testing.T) {
 	if !strings.Contains(mockFactory.Processes[1].FullCommand, "restic backup") {
 		t.Errorf("expected restic backup command, got %s", mockFactory.Processes[1].FullCommand)
 	}
+	if !slices.Contains(mockFactory.Processes[1].Args, "--one-file-system") {
+		t.Errorf("expected --one-file-system by default, got %v", mockFactory.Processes[1].Args)
+	}
+}
+
+func TestResticEngine_OneFileSystemFalse(t *testing.T) {
+	testConfig, logger, notifier := createTestDependencies()
+	mockFactory := NewMockCommandFactory()
+	disableOFS := false
+	resticConfig := &config.ResticConfig{
+		Root:          "/data",
+		OneFileSystem: &disableOFS,
+	}
+	engine := NewResticEngine("restic_subvols", testConfig.App.MachineName, false, resticConfig, logger, notifier, mockFactory)
+
+	if err := engine.Execute(context.Background()); err != nil {
+		t.Fatalf("expected success, got %v", err)
+	}
+	if slices.Contains(mockFactory.Processes[1].Args, "--one-file-system") {
+		t.Errorf("expected --one-file-system to be omitted when disabled, got %v", mockFactory.Processes[1].Args)
+	}
 }
 
 func TestBtrfsResticEngine_Success(t *testing.T) {
