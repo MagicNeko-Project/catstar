@@ -167,21 +167,6 @@ func (process *MockProcess) StdoutPipe() (io.ReadCloser, error) {
 	return pipeReader, nil
 }
 
-func (process *MockProcess) StdinPipe() (io.WriteCloser, error) {
-	process.mutex.Lock()
-	defer process.mutex.Unlock()
-
-	if process.started {
-		return nil, fmt.Errorf("StdinPipe called after process %s started", process.Name)
-	}
-	if process.Stdin != nil {
-		return nil, fmt.Errorf("stdin already set for process %s", process.Name)
-	}
-	pipeReader, pipeWriter := io.Pipe()
-	process.Stdin = pipeReader
-	return pipeWriter, nil
-}
-
 func (process *MockProcess) SetStdin(reader io.Reader) {
 	process.mutex.Lock()
 	defer process.mutex.Unlock()

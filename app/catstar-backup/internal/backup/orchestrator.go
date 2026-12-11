@@ -73,6 +73,9 @@ func (orchestrator *Orchestrator) Run(ctx context.Context) RunResult {
 
 	for _, engine := range orchestrator.engines {
 		orchestrator.logger.Info("Executing engine", "engine", engine.Name())
+		if orchestrator.config.Notifications.SendVerbose {
+			orchestrator.notifier.Send(ctx, fmt.Sprintf("%s 开始备份 (%s)", orchestrator.config.App.MachineName, engine.Name()))
+		}
 
 		if err := engine.Execute(ctx); err != nil {
 			var partial interface{ IsPartialSuccess() bool }

@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -13,36 +13,23 @@ import (
 
 	"github.com/MagicNeko-Project/catstar-backup/internal/clock"
 	"github.com/MagicNeko-Project/catstar-backup/internal/config"
-	"github.com/MagicNeko-Project/catstar-backup/internal/notify"
 )
 
-func createPipelineTestDependencies() (*config.Config, *slog.Logger, *notify.CompositeNotifier) {
-	testConfig := &config.Config{
-		App: config.AppConfig{
-			MachineName: "TestHost",
-		},
-		Notifications: config.NotificationsConfig{
-			SendVerbose: false,
-		},
-	}
-	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	dummyHTTP := &http.Client{}
-	compositeNotifier := notify.NewCompositeNotifier(testConfig, discardLogger, dummyHTTP)
-	return testConfig, discardLogger, compositeNotifier
+func discardLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
 func getTarSSHJobConfig() *config.TarSSHConfig {
 	return &config.TarSSHConfig{
 		Target:          "/",
 		SSHServer:       "user@host",
-		OpenSSLType:     "aes-128-cbc",
+		OpenSSLType:     "aes-256-cbc",
 		OpenSSLPassword: "supersecretpassword",
 		FileName:        "test-{timestamp}.tar.zst",
 	}
 }
 
 func TestTarSSHPipeline_DataFlow(t *testing.T) {
-	testConfig, logger, notifier := createPipelineTestDependencies()
 	mockFactory := NewMockCommandFactory()
 
 	mockFactory.CustomHandlers["tar"] = func(process *MockProcess) error {
@@ -60,13 +47,10 @@ func TestTarSSHPipeline_DataFlow(t *testing.T) {
 	}
 
 	mockFactory.CustomHandlers["openssl"] = func(process *MockProcess) error {
-		hasPassword := false
-		for _, environmentVariable := range process.Environment {
-			if environmentVariable == "CATSTAR_SSL_PASS=supersecretpassword" {
-				hasPassword = true
-			}
+		if !slices.Contains(process.Args, "-pbkdf2") {
+			return fmt.Errorf("missing -pbkdf2 in openssl args: %v", process.Args)
 		}
-		if !hasPassword {
+		if !slices.Contains(process.Environment, "CATSTAR_SSL_PASS=supersecretpassword") {
 			return fmt.Errorf("missing openssl password in env")
 		}
 
@@ -94,7 +78,7 @@ func TestTarSSHPipeline_DataFlow(t *testing.T) {
 	jobConfig := getTarSSHJobConfig()
 	mockClock := clock.NewMockClock(time.Date(2026, 5, 21, 12, 0, 0, 0, time.UTC))
 
-	engine := NewTarSSHEngine("tar_job", testConfig.App.MachineName, testConfig.Notifications.SendVerbose, jobConfig, logger, notifier, mockFactory, mockClock)
+	engine := NewTarSSHEngine("tar_job", jobConfig, discardLogger(), mockFactory, mockClock)
 
 	err := engine.Execute(context.Background())
 	if err != nil {
@@ -127,14 +111,7 @@ func TestTarSSHPipeline_DataFlow(t *testing.T) {
 	if opensslProcess == nil {
 		t.Fatalf("openssl process was not created")
 	}
-	hasPassword := false
-	for _, environmentVariable := range opensslProcess.Environment {
-		if environmentVariable == "CATSTAR_SSL_PASS=supersecretpassword" {
-			hasPassword = true
-			break
-		}
-	}
-	if !hasPassword {
+	if !slices.Contains(opensslProcess.Environment, "CATSTAR_SSL_PASS=supersecretpassword") {
 		t.Fatalf("openssl process did not receive injected password in environment")
 	}
 
@@ -185,7 +162,6 @@ func TestTarSSHPipeline_ExitStatusPolicy(t *testing.T) {
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			testConfig, logger, notifier := createPipelineTestDependencies()
 			mockFactory := NewMockCommandFactory()
 			mockFactory.CustomHandlers[testCase.failingCommand] = func(process *MockProcess) error {
 				if process.Stdin != nil {
@@ -195,7 +171,7 @@ func TestTarSSHPipeline_ExitStatusPolicy(t *testing.T) {
 			}
 
 			mockClock := clock.NewMockClock(time.Date(2026, 5, 21, 12, 0, 0, 0, time.UTC))
-			engine := NewTarSSHEngine("tar_job", testConfig.App.MachineName, testConfig.Notifications.SendVerbose, getTarSSHJobConfig(), logger, notifier, mockFactory, mockClock)
+			engine := NewTarSSHEngine("tar_job", getTarSSHJobConfig(), discardLogger(), mockFactory, mockClock)
 
 			err := engine.Execute(context.Background())
 			if testCase.expectFailure && err == nil {
@@ -209,14 +185,13 @@ func TestTarSSHPipeline_ExitStatusPolicy(t *testing.T) {
 }
 
 func TestTarSSHPipeline_ContextCancellation(t *testing.T) {
-	testConfig, logger, notifier := createPipelineTestDependencies()
 	mockFactory := NewMockCommandFactory()
 	mockFactory.FailOnCreate = "ssh"
 
 	jobConfig := getTarSSHJobConfig()
 	mockClock := clock.NewMockClock(time.Date(2026, 5, 21, 12, 0, 0, 0, time.UTC))
 
-	engine := NewTarSSHEngine("tar_job", testConfig.App.MachineName, testConfig.Notifications.SendVerbose, jobConfig, logger, notifier, mockFactory, mockClock)
+	engine := NewTarSSHEngine("tar_job", jobConfig, discardLogger(), mockFactory, mockClock)
 
 	err := engine.Execute(context.Background())
 	if err == nil {
@@ -229,14 +204,13 @@ func TestTarSSHPipeline_ContextCancellation(t *testing.T) {
 }
 
 func TestTarSSHPipeline_ShellQuotesFileName(t *testing.T) {
-	testConfig, logger, notifier := createPipelineTestDependencies()
 	mockFactory := NewMockCommandFactory()
 
 	jobConfig := getTarSSHJobConfig()
 	jobConfig.FileName = "x'; touch /tmp/pwned-B; echo '"
 
 	mockClock := clock.NewMockClock(time.Date(2026, 5, 21, 12, 0, 0, 0, time.UTC))
-	engine := NewTarSSHEngine("tar_inject", testConfig.App.MachineName, false, jobConfig, logger, notifier, mockFactory, mockClock)
+	engine := NewTarSSHEngine("tar_inject", jobConfig, discardLogger(), mockFactory, mockClock)
 
 	if err := engine.Execute(context.Background()); err != nil {
 		t.Fatalf("pipeline execution failed: %v", err)
@@ -254,22 +228,19 @@ func TestTarSSHPipeline_ShellQuotesFileName(t *testing.T) {
 	}
 
 	expectedArgs := []string{
+		"-T",
+		"-o",
+		"BatchMode=yes",
 		"--",
 		"user@host",
 		`cat > 'x'\''; touch /tmp/pwned-B; echo '\'''`,
 	}
-	if len(sshProcess.Args) != len(expectedArgs) {
+	if !slices.Equal(sshProcess.Args, expectedArgs) {
 		t.Fatalf("expected ssh args %v, got %v", expectedArgs, sshProcess.Args)
-	}
-	for i := range expectedArgs {
-		if sshProcess.Args[i] != expectedArgs[i] {
-			t.Errorf("ssh arg[%d] = %q, want %q", i, sshProcess.Args[i], expectedArgs[i])
-		}
 	}
 }
 
 func TestTarSSHPipeline_CustomTimestampFormatAndNewlineRejection(t *testing.T) {
-	testConfig, logger, notifier := createPipelineTestDependencies()
 	mockFactory := NewMockCommandFactory()
 
 	jobConfig := getTarSSHJobConfig()
@@ -277,7 +248,7 @@ func TestTarSSHPipeline_CustomTimestampFormatAndNewlineRejection(t *testing.T) {
 	jobConfig.TimestampFormat = "20060102T150405Z"
 
 	mockClock := clock.NewMockClock(time.Date(2026, 5, 21, 12, 34, 56, 0, time.UTC))
-	engine := NewTarSSHEngine("tar_ts", testConfig.App.MachineName, false, jobConfig, logger, notifier, mockFactory, mockClock)
+	engine := NewTarSSHEngine("tar_ts", jobConfig, discardLogger(), mockFactory, mockClock)
 
 	if err := engine.Execute(context.Background()); err != nil {
 		t.Fatalf("pipeline execution failed: %v", err)
@@ -291,14 +262,14 @@ func TestTarSSHPipeline_CustomTimestampFormatAndNewlineRejection(t *testing.T) {
 		}
 	}
 	wantCmd := "cat > '/mnt/disk01/backup-20260521T123456Z.tar.zst'"
-	if sshProcess == nil || sshProcess.Args[2] != wantCmd {
+	if sshProcess == nil || sshProcess.Args[len(sshProcess.Args)-1] != wantCmd {
 		t.Fatalf("expected ssh remote cmd %q, got %v", wantCmd, sshProcess.Args)
 	}
 
 	// Reject newline in filename.
 	badCfg := getTarSSHJobConfig()
 	badCfg.FileName = "/data/bad\nname.tar.zst"
-	badEngine := NewTarSSHEngine("tar_nl", testConfig.App.MachineName, false, badCfg, logger, notifier, NewMockCommandFactory(), mockClock)
+	badEngine := NewTarSSHEngine("tar_nl", badCfg, discardLogger(), NewMockCommandFactory(), mockClock)
 	if err := badEngine.Execute(context.Background()); err == nil {
 		t.Fatal("expected error for newline in filename")
 	}

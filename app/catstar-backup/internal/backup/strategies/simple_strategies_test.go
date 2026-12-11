@@ -3,9 +3,6 @@ package strategies
 import (
 	"context"
 	"errors"
-	"io"
-	"log/slog"
-	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,27 +10,10 @@ import (
 	"testing"
 
 	"github.com/MagicNeko-Project/catstar-backup/internal/config"
-	"github.com/MagicNeko-Project/catstar-backup/internal/notify"
 )
 
-func createTestDependencies() (*config.Config, *slog.Logger, *notify.CompositeNotifier) {
-	testConfig := &config.Config{
-		App: config.AppConfig{
-			MachineName: "TestHost",
-		},
-		Notifications: config.NotificationsConfig{
-			SendVerbose: true,
-		},
-	}
-	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	dummyHTTP := &http.Client{}
-	compositeNotifier := notify.NewCompositeNotifier(testConfig, discardLogger, dummyHTTP)
-	return testConfig, discardLogger, compositeNotifier
-}
-
 func TestTestEngine_Success(t *testing.T) {
-	testConfig, logger, notifier := createTestDependencies()
-	testEngine := NewTestEngine("test_job", testConfig.App.MachineName, testConfig.Notifications.SendVerbose, 0, logger, notifier)
+	testEngine := NewTestEngine("test_job", 0, discardLogger())
 
 	if testEngine.Name() != "test_job" {
 		t.Fatalf("expected job name 'test_job', got %q", testEngine.Name())
@@ -45,8 +25,7 @@ func TestTestEngine_Success(t *testing.T) {
 }
 
 func TestTestEngine_FailureInjection(t *testing.T) {
-	testConfig, logger, notifier := createTestDependencies()
-	testEngine := NewTestEngine("test_fail_job", testConfig.App.MachineName, false, 42, logger, notifier)
+	testEngine := NewTestEngine("test_fail_job", 42, discardLogger())
 
 	err := testEngine.Execute(context.Background())
 	if err == nil {
@@ -59,7 +38,6 @@ func TestTestEngine_FailureInjection(t *testing.T) {
 }
 
 func TestResticEngine_PartialSuccessExit3(t *testing.T) {
-	testConfig, logger, notifier := createTestDependencies()
 	mockFactory := NewMockCommandFactory()
 	callCount := 0
 	mockFactory.CustomHandlers["restic"] = func(process *MockProcess) error {
@@ -70,7 +48,7 @@ func TestResticEngine_PartialSuccessExit3(t *testing.T) {
 		return processExitError{code: 3}
 	}
 
-	engine := NewResticEngine("restic_partial", testConfig.App.MachineName, false, &config.ResticConfig{Root: "/data"}, logger, notifier, mockFactory)
+	engine := NewResticEngine("restic_partial", &config.ResticConfig{Root: "/data"}, discardLogger(), mockFactory)
 	err := engine.Execute(context.Background())
 	if err == nil {
 		t.Fatal("expected PartialSuccessError for restic exit 3")
@@ -85,12 +63,11 @@ func TestResticEngine_PartialSuccessExit3(t *testing.T) {
 }
 
 func TestResticEngine_Success(t *testing.T) {
-	testConfig, logger, notifier := createTestDependencies()
 	mockFactory := NewMockCommandFactory()
 	resticConfig := &config.ResticConfig{
 		Root: "/data",
 	}
-	engine := NewResticEngine("restic_job", testConfig.App.MachineName, testConfig.Notifications.SendVerbose, resticConfig, logger, notifier, mockFactory)
+	engine := NewResticEngine("restic_job", resticConfig, discardLogger(), mockFactory)
 
 	err := engine.Execute(context.Background())
 	if err != nil {
@@ -109,14 +86,13 @@ func TestResticEngine_Success(t *testing.T) {
 }
 
 func TestResticEngine_OneFileSystemFalse(t *testing.T) {
-	testConfig, logger, notifier := createTestDependencies()
 	mockFactory := NewMockCommandFactory()
 	disableOFS := false
 	resticConfig := &config.ResticConfig{
 		Root:          "/data",
 		OneFileSystem: &disableOFS,
 	}
-	engine := NewResticEngine("restic_subvols", testConfig.App.MachineName, false, resticConfig, logger, notifier, mockFactory)
+	engine := NewResticEngine("restic_subvols", resticConfig, discardLogger(), mockFactory)
 
 	if err := engine.Execute(context.Background()); err != nil {
 		t.Fatalf("expected success, got %v", err)
@@ -127,7 +103,6 @@ func TestResticEngine_OneFileSystemFalse(t *testing.T) {
 }
 
 func TestBtrfsResticEngine_Success(t *testing.T) {
-	testConfig, logger, notifier := createTestDependencies()
 	mockFactory := NewMockCommandFactory()
 
 	snapshotsRoot := t.TempDir()
@@ -142,7 +117,7 @@ func TestBtrfsResticEngine_Success(t *testing.T) {
 			"root": "/",
 		},
 	}
-	engine := NewBtrfsResticEngine("btrfs_job", testConfig.App.MachineName, testConfig.Notifications.SendVerbose, btrfsResticConfig, logger, notifier, mockFactory)
+	engine := NewBtrfsResticEngine("btrfs_job", btrfsResticConfig, discardLogger(), mockFactory)
 
 	err := engine.Execute(context.Background())
 	if err != nil {
@@ -165,7 +140,6 @@ func TestBtrfsResticEngine_Success(t *testing.T) {
 }
 
 func TestBtrfsResticEngine_FailureCleanup(t *testing.T) {
-	testConfig, logger, notifier := createTestDependencies()
 	mockFactory := NewMockCommandFactory()
 	mockFactory.FailOnCreate = "restic"
 
@@ -180,7 +154,7 @@ func TestBtrfsResticEngine_FailureCleanup(t *testing.T) {
 			"root": "/",
 		},
 	}
-	engine := NewBtrfsResticEngine("btrfs_job", testConfig.App.MachineName, testConfig.Notifications.SendVerbose, btrfsResticConfig, logger, notifier, mockFactory)
+	engine := NewBtrfsResticEngine("btrfs_job", btrfsResticConfig, discardLogger(), mockFactory)
 
 	err := engine.Execute(context.Background())
 	if err == nil {
@@ -194,7 +168,6 @@ func TestBtrfsResticEngine_FailureCleanup(t *testing.T) {
 }
 
 func TestBtrfsResticEngine_SkipsSymlinksAndFailsOnSurvivingDestination(t *testing.T) {
-	testConfig, logger, notifier := createTestDependencies()
 	mockFactory := NewMockCommandFactory()
 
 	externalDir := t.TempDir()
@@ -212,7 +185,7 @@ func TestBtrfsResticEngine_SkipsSymlinksAndFailsOnSurvivingDestination(t *testin
 		SnapshotsRoot: snapshotsRoot,
 		Subvolumes:    map[string]string{"root": "/"},
 	}
-	engine := NewBtrfsResticEngine("btrfs_symlink", testConfig.App.MachineName, false, btrfsCfg, logger, notifier, mockFactory)
+	engine := NewBtrfsResticEngine("btrfs_symlink", btrfsCfg, discardLogger(), mockFactory)
 
 	if err := engine.Execute(context.Background()); err != nil {
 		t.Fatalf("expected success skipping symlink/file, got %v", err)
@@ -228,7 +201,7 @@ func TestBtrfsResticEngine_SkipsSymlinksAndFailsOnSurvivingDestination(t *testin
 		t.Fatal(err)
 	}
 	mockFactory2 := NewMockCommandFactory()
-	engine2 := NewBtrfsResticEngine("btrfs_stale", testConfig.App.MachineName, false, btrfsCfg, logger, notifier, mockFactory2)
+	engine2 := NewBtrfsResticEngine("btrfs_stale", btrfsCfg, discardLogger(), mockFactory2)
 	err := engine2.Execute(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "still exists after cleanup") {
 		t.Fatalf("expected fail-fast error for surviving snapshot destination, got: %v", err)
@@ -236,10 +209,8 @@ func TestBtrfsResticEngine_SkipsSymlinksAndFailsOnSurvivingDestination(t *testin
 }
 
 func TestBtrfsResticEngine_NoShellInjectionInSnapshotsRoot(t *testing.T) {
-	testConfig, logger, notifier := createTestDependencies()
 	mockFactory := NewMockCommandFactory()
 
-	// Directory name containing shell injection metacharacters.
 	parentDir := t.TempDir()
 	maliciousRoot := filepath.Join(parentDir, "snaps; touch $(id) `uname`")
 	if err := os.MkdirAll(filepath.Join(maliciousRoot, "existing"), 0755); err != nil {
@@ -252,7 +223,7 @@ func TestBtrfsResticEngine_NoShellInjectionInSnapshotsRoot(t *testing.T) {
 			"root": "/",
 		},
 	}
-	engine := NewBtrfsResticEngine("btrfs_inject_job", testConfig.App.MachineName, false, btrfsResticConfig, logger, notifier, mockFactory)
+	engine := NewBtrfsResticEngine("btrfs_inject_job", btrfsResticConfig, discardLogger(), mockFactory)
 
 	if err := engine.Execute(context.Background()); err != nil {
 		t.Fatalf("expected success, got %v", err)
@@ -269,7 +240,6 @@ func TestBtrfsResticEngine_RejectsSubvolumeKeyTraversal(t *testing.T) {
 	badKeys := []string{"", ".", "..", "../evil", "a/b", "a\\b", "foo\x00bar"}
 	for _, key := range badKeys {
 		t.Run("key="+key, func(t *testing.T) {
-			testConfig, logger, notifier := createTestDependencies()
 			mockFactory := NewMockCommandFactory()
 			btrfsResticConfig := &config.BtrfsResticConfig{
 				SnapshotsRoot: t.TempDir(),
@@ -277,7 +247,7 @@ func TestBtrfsResticEngine_RejectsSubvolumeKeyTraversal(t *testing.T) {
 					key: "/",
 				},
 			}
-			engine := NewBtrfsResticEngine("btrfs_traversal", testConfig.App.MachineName, false, btrfsResticConfig, logger, notifier, mockFactory)
+			engine := NewBtrfsResticEngine("btrfs_traversal", btrfsResticConfig, discardLogger(), mockFactory)
 			if err := engine.Execute(context.Background()); err == nil {
 				t.Fatalf("expected error for traversal key %q, got nil", key)
 			}
@@ -289,7 +259,6 @@ func TestBtrfsResticEngine_RejectsSubvolumeKeyTraversal(t *testing.T) {
 }
 
 func TestResticEngine_EnvironmentPropagation(t *testing.T) {
-	testConfig, logger, notifier := createTestDependencies()
 	mockFactory := NewMockCommandFactory()
 	cacheDirectory := t.TempDir()
 	resticConfig := &config.ResticConfig{
@@ -299,7 +268,7 @@ func TestResticEngine_EnvironmentPropagation(t *testing.T) {
 		PackSize:   64,
 		CacheDir:   cacheDirectory,
 	}
-	engine := NewResticEngine("restic_env_job", testConfig.App.MachineName, false, resticConfig, logger, notifier, mockFactory)
+	engine := NewResticEngine("restic_env_job", resticConfig, discardLogger(), mockFactory)
 
 	if err := engine.Execute(context.Background()); err != nil {
 		t.Fatalf("expected success, got %v", err)
@@ -325,19 +294,19 @@ func TestResticEngine_EnvironmentPropagation(t *testing.T) {
 }
 
 func TestBtrfsResticEngine_EnvironmentPropagation(t *testing.T) {
-	testConfig, logger, notifier := createTestDependencies()
 	mockFactory := NewMockCommandFactory()
 	cacheDirectory := t.TempDir()
 	btrfsResticConfig := &config.BtrfsResticConfig{
-		SnapshotsRoot: "/snapshots",
+		SnapshotsRoot: t.TempDir(),
 		Repository:    "rest:https://backup.example.com/btrfs",
 		Password:      "test-secret-password",
+		PackSize:      32,
 		CacheDir:      cacheDirectory,
 		Subvolumes: map[string]string{
 			"root": "/",
 		},
 	}
-	engine := NewBtrfsResticEngine("btrfs_env_job", testConfig.App.MachineName, false, btrfsResticConfig, logger, notifier, mockFactory)
+	engine := NewBtrfsResticEngine("btrfs_env_job", btrfsResticConfig, discardLogger(), mockFactory)
 
 	if err := engine.Execute(context.Background()); err != nil {
 		t.Fatalf("expected success, got %v", err)
@@ -346,6 +315,7 @@ func TestBtrfsResticEngine_EnvironmentPropagation(t *testing.T) {
 	expectedEntries := []string{
 		"RESTIC_REPOSITORY=rest:https://backup.example.com/btrfs",
 		"RESTIC_PASSWORD=test-secret-password",
+		"RESTIC_PACK_SIZE=32",
 		"RESTIC_CACHE_DIR=" + cacheDirectory,
 	}
 	resticInvocations := 0

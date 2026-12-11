@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/MagicNeko-Project/catstar-backup/internal/config"
-	"github.com/MagicNeko-Project/catstar-backup/internal/notify"
 )
 
 // Restic exits 3 when some source files could not be read, but the snapshot
@@ -64,29 +63,20 @@ func isResticIncompleteSnapshot(err error) bool {
 // ----------------------------------------------------------------------------
 
 type TestEngine struct {
-	jobName     string
-	machineName string
-	verbose     bool
-	exitCode    int
-	logger      *slog.Logger
-	notifier    *notify.CompositeNotifier
+	jobName  string
+	exitCode int
+	logger   *slog.Logger
 }
 
 func NewTestEngine(
 	jobName string,
-	machineName string,
-	verbose bool,
 	exitCode int,
 	logger *slog.Logger,
-	notifier *notify.CompositeNotifier,
 ) *TestEngine {
 	return &TestEngine{
-		jobName:     jobName,
-		machineName: machineName,
-		verbose:     verbose,
-		exitCode:    exitCode,
-		logger:      logger.With("job", jobName),
-		notifier:    notifier,
+		jobName:  jobName,
+		exitCode: exitCode,
+		logger:   logger.With("job", jobName),
 	}
 }
 
@@ -94,9 +84,6 @@ func (engine *TestEngine) Name() string { return engine.jobName }
 
 func (engine *TestEngine) Execute(ctx context.Context) error {
 	engine.logger.Info("Executing Test Backup Engine")
-	if engine.verbose {
-		engine.notifier.Send(ctx, fmt.Sprintf("%s 开始备份 (%s)：测试，只输出消息", engine.machineName, engine.jobName))
-	}
 
 	for stepIndex := 1; stepIndex <= 2; stepIndex++ {
 		engine.logger.Info(fmt.Sprintf("测试备份消息：123*%d", stepIndex))
@@ -118,30 +105,21 @@ func (engine *TestEngine) Execute(ctx context.Context) error {
 
 type ResticEngine struct {
 	jobName        string
-	machineName    string
-	verbose        bool
 	config         *config.ResticConfig
 	logger         *slog.Logger
-	notifier       *notify.CompositeNotifier
 	commandFactory CommandFactory
 }
 
 func NewResticEngine(
 	jobName string,
-	machineName string,
-	verbose bool,
 	resticConfig *config.ResticConfig,
 	logger *slog.Logger,
-	notifier *notify.CompositeNotifier,
 	commandFactory CommandFactory,
 ) *ResticEngine {
 	return &ResticEngine{
 		jobName:        jobName,
-		machineName:    machineName,
-		verbose:        verbose,
 		config:         resticConfig,
 		logger:         logger.With("job", jobName),
-		notifier:       notifier,
 		commandFactory: commandFactory,
 	}
 }
@@ -170,9 +148,6 @@ func buildResticEnvironment(repository, password string, packSize int, cacheDire
 
 func (engine *ResticEngine) Execute(ctx context.Context) error {
 	engine.logger.Info("Executing Restic Backup Engine")
-	if engine.verbose {
-		engine.notifier.Send(ctx, fmt.Sprintf("%s 开始备份 (%s)：restic", engine.machineName, engine.jobName))
-	}
 
 	resticEnvironment := buildResticEnvironment(
 		engine.config.Repository,
@@ -212,30 +187,21 @@ func (engine *ResticEngine) Execute(ctx context.Context) error {
 
 type BtrfsResticEngine struct {
 	jobName        string
-	machineName    string
-	verbose        bool
 	config         *config.BtrfsResticConfig
 	logger         *slog.Logger
-	notifier       *notify.CompositeNotifier
 	commandFactory CommandFactory
 }
 
 func NewBtrfsResticEngine(
 	jobName string,
-	machineName string,
-	verbose bool,
 	btrfsResticConfig *config.BtrfsResticConfig,
 	logger *slog.Logger,
-	notifier *notify.CompositeNotifier,
 	commandFactory CommandFactory,
 ) *BtrfsResticEngine {
 	return &BtrfsResticEngine{
 		jobName:        jobName,
-		machineName:    machineName,
-		verbose:        verbose,
 		config:         btrfsResticConfig,
 		logger:         logger.With("job", jobName),
-		notifier:       notifier,
 		commandFactory: commandFactory,
 	}
 }
@@ -257,11 +223,10 @@ func resolveSnapshotDestination(snapshotsRoot, key string) (string, error) {
 	return destination, nil
 }
 
-func (engine *BtrfsResticEngine) cleanSnapshotsDirectory(ctx context.Context) {
+func (engine *BtrfsResticEngine) cleanSnapshotsDirectory(ctx context.Context) error {
 	entries, err := os.ReadDir(engine.config.SnapshotsRoot)
 	if err != nil {
-		engine.logger.Warn("Failed to read snapshots directory for cleanup", "root", engine.config.SnapshotsRoot, "error", err)
-		return
+		return fmt.Errorf("failed to read snapshots directory %q: %w", engine.config.SnapshotsRoot, err)
 	}
 	for _, entry := range entries {
 		// Never follow symlinks (which could delete an external subvolume) and skip regular files.
@@ -274,13 +239,11 @@ func (engine *BtrfsResticEngine) cleanSnapshotsDirectory(ctx context.Context) {
 			engine.logger.Warn("Failed to delete btrfs snapshot during cleanup", "path", snapshotPath, "error", err)
 		}
 	}
+	return nil
 }
 
 func (engine *BtrfsResticEngine) Execute(ctx context.Context) error {
 	engine.logger.Info("Executing BTRFS Restic Backup Engine")
-	if engine.verbose {
-		engine.notifier.Send(ctx, fmt.Sprintf("%s 开始备份 (%s)：btrfs 子卷快照 + restic", engine.machineName, engine.jobName))
-	}
 
 	sortedSubvolumeKeys := slices.Sorted(maps.Keys(engine.config.Subvolumes))
 	snapshotDestinations := make(map[string]string, len(sortedSubvolumeKeys))
@@ -292,7 +255,9 @@ func (engine *BtrfsResticEngine) Execute(ctx context.Context) error {
 		snapshotDestinations[key] = dest
 	}
 
-	engine.cleanSnapshotsDirectory(ctx)
+	if err := engine.cleanSnapshotsDirectory(ctx); err != nil {
+		return err
+	}
 
 	for _, key := range sortedSubvolumeKeys {
 		dest := snapshotDestinations[key]
@@ -306,7 +271,9 @@ func (engine *BtrfsResticEngine) Execute(ctx context.Context) error {
 	defer func() {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCleanupTimeout)
 		defer cancel()
-		engine.cleanSnapshotsDirectory(cleanupCtx)
+		if err := engine.cleanSnapshotsDirectory(cleanupCtx); err != nil {
+			engine.logger.Warn("Post-run snapshot cleanup failed", "error", err)
+		}
 	}()
 
 	for _, destinationSubvolumeKey := range sortedSubvolumeKeys {

@@ -1,12 +1,15 @@
 package strategies
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"log/slog"
 	"os"
 	"os/exec"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -18,7 +21,6 @@ type Process interface {
 	Start() error
 	Wait() error
 	StdoutPipe() (io.ReadCloser, error)
-	StdinPipe() (io.WriteCloser, error)
 	SetStdin(io.Reader)
 	SetStdout(io.Writer)
 	SetStderr(io.Writer)
@@ -91,10 +93,6 @@ func (process *DefaultProcess) StdoutPipe() (io.ReadCloser, error) {
 	return process.command.StdoutPipe()
 }
 
-func (process *DefaultProcess) StdinPipe() (io.WriteCloser, error) {
-	return process.command.StdinPipe()
-}
-
 func (process *DefaultProcess) SetStdin(reader io.Reader) {
 	process.command.Stdin = reader
 }
@@ -131,13 +129,17 @@ func runSimpleCommand(
 	if err := process.Start(); err != nil {
 		return err
 	}
-	return process.Wait()
+	err := process.Wait()
+	outputWriter.Flush()
+	return err
 }
 
 type slogWriter struct {
+	mutex  sync.Mutex
 	logger *slog.Logger
 	level  slog.Level
 	prefix string
+	buf    bytes.Buffer
 }
 
 func newSlogWriter(logger *slog.Logger, level slog.Level, prefix string) *slogWriter {
@@ -145,6 +147,35 @@ func newSlogWriter(logger *slog.Logger, level slog.Level, prefix string) *slogWr
 }
 
 func (writer *slogWriter) Write(payload []byte) (int, error) {
-	writer.logger.Log(context.Background(), writer.level, "Process Output", "command", writer.prefix, "output", string(payload))
+	writer.mutex.Lock()
+	defer writer.mutex.Unlock()
+
+	writer.buf.Write(payload)
+	for {
+		data := writer.buf.Bytes()
+		newlineIdx := bytes.IndexByte(data, '\n')
+		if newlineIdx < 0 {
+			break
+		}
+		line := strings.TrimRight(string(data[:newlineIdx]), "\r")
+		writer.buf.Next(newlineIdx + 1)
+		if line != "" {
+			writer.logger.Log(context.Background(), writer.level, "Process Output", "command", writer.prefix, "output", line)
+		}
+	}
 	return len(payload), nil
+}
+
+func (writer *slogWriter) Flush() {
+	writer.mutex.Lock()
+	defer writer.mutex.Unlock()
+
+	if writer.buf.Len() == 0 {
+		return
+	}
+	line := strings.TrimRight(writer.buf.String(), "\r\n")
+	writer.buf.Reset()
+	if line != "" {
+		writer.logger.Log(context.Background(), writer.level, "Process Output", "command", writer.prefix, "output", line)
+	}
 }

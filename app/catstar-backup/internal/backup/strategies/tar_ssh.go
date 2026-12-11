@@ -13,7 +13,6 @@ import (
 
 	"github.com/MagicNeko-Project/catstar-backup/internal/clock"
 	"github.com/MagicNeko-Project/catstar-backup/internal/config"
-	"github.com/MagicNeko-Project/catstar-backup/internal/notify"
 )
 
 const (
@@ -36,32 +35,23 @@ func shellQuote(s string) string {
 // TarSSHEngine runs a streaming backup pipeline: tar | zstd | openssl | ssh.
 type TarSSHEngine struct {
 	jobName        string
-	machineName    string
-	verbose        bool
 	config         *config.TarSSHConfig
 	logger         *slog.Logger
-	notifier       *notify.CompositeNotifier
 	commandFactory CommandFactory
 	clockProvider  clock.Provider
 }
 
 func NewTarSSHEngine(
 	jobName string,
-	machineName string,
-	verbose bool,
 	tarSSHConfig *config.TarSSHConfig,
 	logger *slog.Logger,
-	notifier *notify.CompositeNotifier,
 	commandFactory CommandFactory,
 	clockProvider clock.Provider,
 ) *TarSSHEngine {
 	return &TarSSHEngine{
 		jobName:        jobName,
-		machineName:    machineName,
-		verbose:        verbose,
 		config:         tarSSHConfig,
 		logger:         logger.With("job", jobName),
-		notifier:       notifier,
 		commandFactory: commandFactory,
 		clockProvider:  clockProvider,
 	}
@@ -71,9 +61,6 @@ func (engine *TarSSHEngine) Name() string { return engine.jobName }
 
 func (engine *TarSSHEngine) Execute(ctx context.Context) error {
 	engine.logger.Info("Executing Tar SSH Backup Pipeline")
-	if engine.verbose {
-		engine.notifier.Send(ctx, fmt.Sprintf("%s 开始备份 (%s)：tar.zst", engine.machineName, engine.jobName))
-	}
 
 	if strings.ContainsAny(engine.config.FileName, "\r\n\x00") {
 		return fmt.Errorf("invalid tar_ssh filename: must not contain newline or NUL characters")
@@ -91,14 +78,15 @@ func (engine *TarSSHEngine) Execute(ctx context.Context) error {
 
 	tarCommand := engine.commandFactory.Create(pipelineCtx, "tar", "-cp", "--one-file-system", "--", engine.config.Target)
 	zstdCommand := engine.commandFactory.Create(pipelineCtx, "zstd")
-	sslCommand := engine.commandFactory.Create(pipelineCtx, "openssl", engine.config.OpenSSLType, "-salt", "-pass", "env:CATSTAR_SSL_PASS")
-	sshCommand := engine.commandFactory.Create(pipelineCtx, "ssh", "--", engine.config.SSHServer, "cat > "+shellQuote(targetFileName))
+	sslCommand := engine.commandFactory.Create(pipelineCtx, "openssl", "enc", "-"+engine.config.OpenSSLType, "-pbkdf2", "-salt", "-pass", "env:CATSTAR_SSL_PASS")
+	sshCommand := engine.commandFactory.Create(pipelineCtx, "ssh", "-T", "-o", "BatchMode=yes", "--", engine.config.SSHServer, "cat > "+shellQuote(targetFileName))
 
 	sslCommand.SetEnv(append(os.Environ(), "CATSTAR_SSL_PASS="+engine.config.OpenSSLPassword))
 
 	type stage struct {
 		name      string
 		process   Process
+		stderr    *slogWriter
 		isTarStep bool
 	}
 	stages := []stage{
@@ -126,8 +114,9 @@ func (engine *TarSSHEngine) Execute(ctx context.Context) error {
 		stages[i+1].process.SetStdin(stdoutPipe)
 	}
 
-	for _, s := range stages {
-		s.process.SetStderr(newSlogWriter(engine.logger, slog.LevelWarn, s.name))
+	for i := range stages {
+		stages[i].stderr = newSlogWriter(engine.logger, slog.LevelWarn, stages[i].name)
+		stages[i].process.SetStderr(stages[i].stderr)
 	}
 
 	// Start all stages synchronously in order before waiting so no upstream
@@ -139,6 +128,7 @@ func (engine *TarSSHEngine) Execute(ctx context.Context) error {
 			closeUnstartedPipes()
 			for j := 0; j < startedCount; j++ {
 				_ = stages[j].process.Wait()
+				stages[j].stderr.Flush()
 			}
 			return fmt.Errorf("failed to start %s stage: %w", s.name, err)
 		}
@@ -151,6 +141,7 @@ func (engine *TarSSHEngine) Execute(ctx context.Context) error {
 		stageItem := s
 		pipelineGroup.Go(func() error {
 			err := stageItem.process.Wait()
+			stageItem.stderr.Flush()
 			if err != nil && stageItem.isTarStep && isTarFilesChangedWarning(err) {
 				engine.logger.Warn("tar reported files changed while reading; archive is complete", "error", err)
 				return nil

@@ -65,31 +65,28 @@ func NewApp(configuration *config.Config, outputStream io.Writer, clockProvider 
 	var engines []backup.Engine
 
 	for _, job := range configuration.Jobs {
-		machineName := configuration.App.MachineName
-		sendVerbose := configuration.Notifications.SendVerbose
-
 		switch job.Type {
 		case config.StrategyTypeTest:
 			exitCode := 0
 			if job.Test != nil {
 				exitCode = job.Test.ExitCode
 			}
-			engines = append(engines, strategies.NewTestEngine(job.Name, machineName, sendVerbose, exitCode, logger, compositeNotifier))
+			engines = append(engines, strategies.NewTestEngine(job.Name, exitCode, logger))
 		case config.StrategyTypeTarSSH:
 			if job.TarSSH == nil {
 				return nil, fmt.Errorf("job %q is missing tar_ssh configuration block", job.Name)
 			}
-			engines = append(engines, strategies.NewTarSSHEngine(job.Name, machineName, sendVerbose, job.TarSSH, logger, compositeNotifier, commandFactory, clockProvider))
+			engines = append(engines, strategies.NewTarSSHEngine(job.Name, job.TarSSH, logger, commandFactory, clockProvider))
 		case config.StrategyTypeRestic:
 			if job.Restic == nil {
 				return nil, fmt.Errorf("job %q is missing restic configuration block", job.Name)
 			}
-			engines = append(engines, strategies.NewResticEngine(job.Name, machineName, sendVerbose, job.Restic, logger, compositeNotifier, commandFactory))
+			engines = append(engines, strategies.NewResticEngine(job.Name, job.Restic, logger, commandFactory))
 		case config.StrategyTypeBtrfsRestic:
 			if job.BtrfsRestic == nil {
 				return nil, fmt.Errorf("job %q is missing btrfs_restic configuration block", job.Name)
 			}
-			engines = append(engines, strategies.NewBtrfsResticEngine(job.Name, machineName, sendVerbose, job.BtrfsRestic, logger, compositeNotifier, commandFactory))
+			engines = append(engines, strategies.NewBtrfsResticEngine(job.Name, job.BtrfsRestic, logger, commandFactory))
 		default:
 			return nil, fmt.Errorf("unknown job type: %q", job.Type)
 		}
