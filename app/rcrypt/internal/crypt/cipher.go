@@ -131,7 +131,10 @@ func NewCipher(opts Options) (*Cipher, error) {
 		dirNameEncrypt = *opts.DirNameEncryption
 	}
 
-	suffix := normalizeSuffix(opts.Suffix)
+	suffix, err := normalizeSuffix(opts.Suffix)
+	if err != nil {
+		return nil, err
+	}
 
 	const derivedKeyLen = 32 + 32 + aes.BlockSize
 	var derived []byte
@@ -176,17 +179,29 @@ func (c *Cipher) HasEmptyPassword() bool {
 	return c.emptyPassword
 }
 
-func normalizeSuffix(s string) string {
+// ValidateSuffix checks that a NameModeOff suffix contains no path separators or control chars.
+func ValidateSuffix(s string) error {
+	_, err := normalizeSuffix(s)
+	return err
+}
+
+func normalizeSuffix(s string) (string, error) {
 	if s == "" {
-		return defaultEncryptedSuffix
+		return defaultEncryptedSuffix, nil
 	}
 	if strings.EqualFold(s, "none") {
-		return ""
+		return "", nil
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b == '/' || b == '\\' || b == 0 || b < 0x20 || b == 0x7f {
+			return "", fmt.Errorf("invalid suffix %q: contains disallowed character", s)
+		}
 	}
 	if !strings.HasPrefix(s, ".") {
-		return "." + s
+		return "." + s, nil
 	}
-	return s
+	return s, nil
 }
 
 // Zero clears in-memory key material. A Cipher must not be used during or after Zero.

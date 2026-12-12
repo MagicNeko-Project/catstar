@@ -256,4 +256,31 @@ func TestKeyfileSaveLoadAndPermissions(t *testing.T) {
 	if _, _, err := LoadKeyfile(trailing); err == nil {
 		t.Fatal("expected error for trailing JSON data")
 	}
+
+	// JSON null rejected.
+	nullKey := filepath.Join(dir, "null.key")
+	if err := os.WriteFile(nullKey, []byte("null\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile null: %v", err)
+	}
+	if _, _, err := LoadKeyfile(nullKey); err == nil {
+		t.Fatal("expected error for JSON null keyfile")
+	}
+
+	// Traversal suffix rejected.
+	badSuffix := filepath.Join(dir, "badsuffix.key")
+	if err := os.WriteFile(badSuffix, []byte(`{"password":"x","suffix":"./../../evil"}`), 0o600); err != nil {
+		t.Fatalf("WriteFile badsuffix: %v", err)
+	}
+	if _, _, err := LoadKeyfile(badSuffix); err == nil {
+		t.Fatal("expected error for path-traversal suffix in keyfile")
+	}
+
+	// SaveKeyfile with force=true refuses to replace a directory.
+	subDir := filepath.Join(dir, "subdir")
+	if err := os.Mkdir(subDir, 0o700); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	if err := SaveKeyfile(subDir, in, true); err == nil {
+		t.Fatal("expected SaveKeyfile(force=true) to reject directory target")
+	}
 }

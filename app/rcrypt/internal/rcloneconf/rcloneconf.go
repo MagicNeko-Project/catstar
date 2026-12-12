@@ -66,12 +66,23 @@ func DefaultConfigPath(getenv func(string) string) (string, error) {
 	return filepath.Join(home, ".config", "rclone", "rclone.conf"), nil
 }
 
+const maxConfigSize = 16 << 20 // 16 MiB
+
 // LoadRemote reads rclone.conf from path (decrypting if RCLONE_ENCRYPT_V0)
 // and resolves the named crypt remote section.
 func LoadRemote(path, remoteName string, getConfigPass func() (string, error)) (*RemoteConfig, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read rclone config %q: %w", path, err)
+	}
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxConfigSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read rclone config %q: %w", path, err)
+	}
+	if len(data) > maxConfigSize {
+		return nil, fmt.Errorf("rclone config %q exceeds maximum supported size (%d bytes)", path, maxConfigSize)
 	}
 	return ParseRemote(data, remoteName, getConfigPass)
 }
@@ -84,9 +95,12 @@ func ParseRemote(data []byte, remoteName string, getConfigPass func() (string, e
 		return nil, fmt.Errorf("%w: empty remote name", ErrRemoteNotFound)
 	}
 
-	plainINI, err := decryptConfigIfNeeded(data, getConfigPass)
+	plainINI, decrypted, err := decryptConfigIfNeeded(data, getConfigPass)
 	if err != nil {
 		return nil, err
+	}
+	if decrypted {
+		defer clear(plainINI)
 	}
 
 	sections, err := parseINI(plainINI)
@@ -209,18 +223,18 @@ func EncryptConfig(plaintext []byte, password string) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-func decryptConfigIfNeeded(data []byte, getConfigPass func() (string, error)) ([]byte, error) {
+func decryptConfigIfNeeded(data []byte, getConfigPass func() (string, error)) ([]byte, bool, error) {
 	data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 	r := bufio.NewReader(bytes.NewReader(data))
 	for {
 		line, err := r.ReadString('\n')
 		if err != nil && !errors.Is(err, io.EOF) {
-			return nil, fmt.Errorf("failed to scan rclone config: %w", err)
+			return nil, false, fmt.Errorf("failed to scan rclone config: %w", err)
 		}
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
 			if errors.Is(err, io.EOF) {
-				return data, nil
+				return data, false, nil
 			}
 			continue
 		}
@@ -228,39 +242,39 @@ func decryptConfigIfNeeded(data []byte, getConfigPass func() (string, error)) ([
 			break
 		}
 		if strings.HasPrefix(trimmed, encryptVPrefix) {
-			return nil, fmt.Errorf("%w: %s", ErrUnsupportedEncrypt, trimmed)
+			return nil, false, fmt.Errorf("%w: %s", ErrUnsupportedEncrypt, trimmed)
 		}
-		return data, nil
+		return data, false, nil
 	}
 
 	if getConfigPass == nil {
-		return nil, ErrConfigPasswordNeeded
+		return nil, false, ErrConfigPasswordNeeded
 	}
 	pass, err := getConfigPass()
 	if err != nil {
-		return nil, fmt.Errorf("failed to obtain rclone config password: %w", err)
+		return nil, false, fmt.Errorf("failed to obtain rclone config password: %w", err)
 	}
 	key, err := deriveConfigKey(pass)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer clear(key[:])
 
 	box, err := io.ReadAll(base64.NewDecoder(base64.StdEncoding, r))
 	if err != nil {
-		return nil, fmt.Errorf("failed to decode encrypted rclone config base64: %w", err)
+		return nil, false, fmt.Errorf("failed to decode encrypted rclone config base64: %w", err)
 	}
 	if len(box) < 24+secretbox.Overhead {
-		return nil, ErrConfigDecryptFailed
+		return nil, false, ErrConfigDecryptFailed
 	}
 
 	var nonce [24]byte
 	copy(nonce[:], box[:24])
 	plain, ok := secretbox.Open(nil, box[24:], &nonce, &key)
 	if !ok {
-		return nil, ErrConfigDecryptFailed
+		return nil, false, ErrConfigDecryptFailed
 	}
-	return plain, nil
+	return plain, true, nil
 }
 
 func parseINI(data []byte) (map[string]map[string]string, error) {

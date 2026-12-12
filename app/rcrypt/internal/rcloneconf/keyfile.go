@@ -57,6 +57,11 @@ func (k *Keyfile) Validate() error {
 			return err
 		}
 	}
+	if k.Suffix != "" {
+		if err := crypt.ValidateSuffix(k.Suffix); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -90,11 +95,14 @@ func LoadKeyfile(path string) (kf *Keyfile, insecurePerms bool, err error) {
 		return nil, insecurePerms, fmt.Errorf("failed to read keyfile %q: %w", path, err)
 	}
 
-	var parsed Keyfile
+	var parsed *Keyfile
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&parsed); err != nil {
 		return nil, insecurePerms, fmt.Errorf("failed to parse keyfile %q: %w", path, err)
+	}
+	if parsed == nil {
+		return nil, insecurePerms, fmt.Errorf("failed to parse keyfile %q: expected JSON object, got null", path)
 	}
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		return nil, insecurePerms, fmt.Errorf("keyfile %q contains trailing data after JSON object", path)
@@ -102,12 +110,13 @@ func LoadKeyfile(path string) (kf *Keyfile, insecurePerms bool, err error) {
 	if err := parsed.Validate(); err != nil {
 		return nil, insecurePerms, fmt.Errorf("invalid keyfile %q: %w", path, err)
 	}
-	return &parsed, insecurePerms, nil
+	return parsed, insecurePerms, nil
 }
 
 // SaveKeyfile writes kf as indented JSON with strict 0600 permissions.
 // When force is false, creation is atomic via O_EXCL and fails if path exists.
-// When force is true, writes to a 0600 temp file in the target directory and renames.
+// When force is true, writes to a 0600 temp file in the target directory and renames,
+// refusing to replace existing non-regular special files (directories, FIFOs, devices).
 func SaveKeyfile(path string, kf *Keyfile, force bool) error {
 	if err := kf.Validate(); err != nil {
 		return err
@@ -138,6 +147,14 @@ func SaveKeyfile(path string, kf *Keyfile, force bool) error {
 			return fmt.Errorf("failed to close keyfile %q: %w", path, err)
 		}
 		return nil
+	}
+
+	if info, lstatErr := os.Lstat(path); lstatErr == nil {
+		if !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
+			return fmt.Errorf("refusing to overwrite non-regular file %q", path)
+		}
+	} else if !errors.Is(lstatErr, os.ErrNotExist) {
+		return fmt.Errorf("failed to inspect keyfile path %q: %w", path, lstatErr)
 	}
 
 	dir := filepath.Dir(path)
