@@ -65,8 +65,8 @@ func (engine *TarSSHEngine) Name() string { return engine.jobName }
 func (engine *TarSSHEngine) Execute(ctx context.Context) error {
 	engine.logger.Info("Executing Tar SSH Backup Pipeline")
 
-	if strings.ContainsAny(engine.config.FileName, "\r\n\x00") {
-		return fmt.Errorf("invalid tar_ssh filename: must not contain newline or NUL characters")
+	if err := config.ValidateTarSSHFileName(engine.config.FileName); err != nil {
+		return err
 	}
 
 	timestampLayout := engine.config.TimestampFormat

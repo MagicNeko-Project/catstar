@@ -198,7 +198,13 @@ func countJobStrategyBlocks(job JobConfig) int {
 }
 
 func validateJobs(cfg *Config) error {
+	seenNames := make(map[string]struct{}, len(cfg.Jobs))
 	for _, job := range cfg.Jobs {
+		if _, exists := seenNames[job.Name]; exists {
+			return fmt.Errorf("duplicate job name %q", job.Name)
+		}
+		seenNames[job.Name] = struct{}{}
+
 		expectedBlocks := 1
 		switch job.Type {
 		case StrategyTypeRestic:
@@ -218,8 +224,8 @@ func validateJobs(cfg *Config) error {
 			if job.TarSSH == nil {
 				return fmt.Errorf("job %q is missing tar_ssh configuration block", job.Name)
 			}
-			if strings.ContainsAny(job.TarSSH.FileName, "\r\n\x00") {
-				return fmt.Errorf("job %q: tar_ssh.file_name must not contain newline or NUL characters", job.Name)
+			if err := ValidateTarSSHFileName(job.TarSSH.FileName); err != nil {
+				return fmt.Errorf("job %q: %w", job.Name, err)
 			}
 		case StrategyTypeTest:
 			if job.Test == nil {
@@ -229,6 +235,37 @@ func validateJobs(cfg *Config) error {
 		if countJobStrategyBlocks(job) != expectedBlocks {
 			return fmt.Errorf("job %q of type %q must not define other strategy blocks", job.Name, job.Type)
 		}
+	}
+	return nil
+}
+
+// ValidateTarSSHFileName checks tar_ssh.file_name for forbidden control characters,
+// unsupported {placeholder} tokens (only {timestamp} is supported), and bash printf
+// time specifiers (%(...)T).
+func ValidateTarSSHFileName(fileName string) error {
+	if strings.ContainsAny(fileName, "\r\n\x00") {
+		return fmt.Errorf("tar_ssh.file_name must not contain newline or NUL characters")
+	}
+	for i := 0; i < len(fileName); {
+		if fileName[i] == '{' {
+			closeRel := strings.IndexByte(fileName[i+1:], '}')
+			if closeRel < 0 {
+				return fmt.Errorf("tar_ssh.file_name contains unclosed placeholder starting at %q", fileName[i:])
+			}
+			token := fileName[i : i+closeRel+2]
+			if token != "{timestamp}" {
+				return fmt.Errorf("tar_ssh.file_name contains unsupported placeholder %q (only {timestamp} is supported)", token)
+			}
+			i += closeRel + 2
+			continue
+		}
+		if fileName[i] == '%' && i+1 < len(fileName) && fileName[i+1] == '(' {
+			if closeRel := strings.Index(fileName[i+2:], ")T"); closeRel >= 0 {
+				token := fileName[i : i+2+closeRel+2]
+				return fmt.Errorf("tar_ssh.file_name contains unsupported printf time specifier %q (use {timestamp} with timestamp_format)", token)
+			}
+		}
+		i++
 	}
 	return nil
 }

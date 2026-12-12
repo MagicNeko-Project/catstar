@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -510,6 +511,51 @@ jobs:
 		_ = os.WriteFile(p3, []byte(mismatchedYAML), 0644)
 		if _, err := Load(p3); err == nil {
 			t.Fatal("expected error for extraneous restic block on test job")
+		}
+	})
+
+	t.Run("RejectsDuplicateJobNames", func(t *testing.T) {
+		dupYAML := `
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "daily"
+    type: "test"
+  - name: "daily"
+    type: "test"
+`
+		p := filepath.Join(t.TempDir(), "dup.yaml")
+		_ = os.WriteFile(p, []byte(dupYAML), 0644)
+		if _, err := Load(p); err == nil || !strings.Contains(err.Error(), "duplicate job name") {
+			t.Fatalf("expected duplicate job name error, got: %v", err)
+		}
+	})
+
+	t.Run("ValidatesTarSSHFileNameTemplates", func(t *testing.T) {
+		validNames := []string{
+			"/backups/host-{timestamp}.tar.zst.enc",
+			"/backups/host-100%clean.tar.zst.enc",
+			"/backups/static-name.tar.zst.enc",
+		}
+		for _, name := range validNames {
+			if err := ValidateTarSSHFileName(name); err != nil {
+				t.Errorf("expected %q to be valid, got: %v", name, err)
+			}
+		}
+
+		invalidNames := []string{
+			"/backups/host-{date}.tar.zst.enc",
+			"/backups/host-{timestamp}-{host}.tar.zst.enc",
+			"/backups/host-{timestamp.tar.zst.enc",
+			"/backups/host-{}.tar.zst.enc",
+			"/backups/host-%(%F)T.tar.zst.enc",
+			"/backups/bad\nname.tar.zst.enc",
+		}
+		for _, name := range invalidNames {
+			if err := ValidateTarSSHFileName(name); err == nil {
+				t.Errorf("expected %q to be rejected", name)
+			}
 		}
 	})
 }
