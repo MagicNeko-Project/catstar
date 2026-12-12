@@ -111,9 +111,13 @@ func (a *App) printInspectText(res *crypt.InspectResult) {
 		status = "invalid"
 	}
 	_, _ = fmt.Fprintf(a.Stdout, "Status:         %s\n", status)
-	_, _ = fmt.Fprintf(a.Stdout, "Magic Match:    %t\n", res.MagicMatch)
-	_, _ = fmt.Fprintf(a.Stdout, "Expected Magic: 0x%s (%d bytes)\n", res.ExpectedMagicHex, res.MagicLength)
-	_, _ = fmt.Fprintf(a.Stdout, "Actual Magic:   0x%s (%q)\n", res.ActualMagicHex, res.ActualMagicASCII)
+	if res.MagicLength == 0 {
+		_, _ = fmt.Fprintln(a.Stdout, "Magic:          none (0 bytes)")
+	} else {
+		_, _ = fmt.Fprintf(a.Stdout, "Magic Match:    %t\n", res.MagicMatch)
+		_, _ = fmt.Fprintf(a.Stdout, "Expected Magic: 0x%s (%d bytes)\n", res.ExpectedMagicHex, res.MagicLength)
+		_, _ = fmt.Fprintf(a.Stdout, "Actual Magic:   0x%s (%q)\n", res.ActualMagicHex, res.ActualMagicASCII)
+	}
 	_, _ = fmt.Fprintf(a.Stdout, "Header Size:    %d bytes\n", res.HeaderSize)
 	if res.NonceHex != "" {
 		_, _ = fmt.Fprintf(a.Stdout, "Nonce:          %s\n", res.NonceHex)

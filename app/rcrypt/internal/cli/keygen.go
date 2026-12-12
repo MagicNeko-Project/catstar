@@ -53,8 +53,8 @@ func (a *App) runKeygen(_ context.Context, args []string) int {
 	if outputPath != "" && fs.Changed("format") && normFormat != "json" {
 		return a.fail(errUsage("--output writes a JSON keyfile and cannot be combined with a non-json --format"))
 	}
-	if outputPath == "" && normFormat == "rclone" && (fs.Changed("magic") || fs.Changed("magic-hex")) {
-		return a.fail(errUsage("--magic/--magic-hex cannot be represented in --format rclone (use --format json, env, text, or -o keyfile)"))
+	if outputPath == "" && normFormat == "rclone" && (fs.Changed("magic") || fs.Changed("magic-hex") || mf.noMagic) {
+		return a.fail(errUsage("--magic/--magic-hex/--no-magic cannot be represented in --format rclone (use --format json, env, text, or -o keyfile)"))
 	}
 
 	if outputPath == "" && normFormat == "rclone" {
@@ -129,7 +129,11 @@ func (a *App) runKeygen(_ context.Context, args []string) int {
 			_, _ = fmt.Fprintf(a.Stdout, "Obscured Salt:      %s\n", obsSalt)
 		}
 		if customMagic.IsCustom() {
-			_, _ = fmt.Fprintf(a.Stdout, "\nMagic (hex):        %s (%s)\n", *magicHexPtr, formatMagicDisplay(customMagic.Bytes()))
+			if customMagic.Len() == 0 {
+				_, _ = fmt.Fprintln(a.Stdout, "\nMagic:              none (0 bytes)")
+			} else {
+				_, _ = fmt.Fprintf(a.Stdout, "\nMagic (hex):        %s (%s)\n", *magicHexPtr, formatMagicDisplay(customMagic.Bytes()))
+			}
 		}
 
 	case "rclone":

@@ -582,3 +582,255 @@ func TestCLIHardeningRegressions(t *testing.T) {
 		t.Fatalf("restored '-' file = (%q, %v), want dash-file-body", gotDash, err)
 	}
 }
+
+func TestZeroByteMagicCLI(t *testing.T) {
+	dir := t.TempDir()
+	plain := []byte("zero-magic-payload-0123456789")
+	baseEnv := map[string]string{"RCRYPT_PASSWORD": "pw", "RCRYPT_SALT": "salt"}
+
+	// 1. All 5 ways to specify 0-byte magic produce a 24-byte nonce-only header and interoperate.
+	encWays := []struct {
+		name string
+		env  map[string]string
+		args []string
+	}{
+		{"flag --no-magic", baseEnv, []string{"enc", "--no-magic"}},
+		{"flag --magic empty", baseEnv, []string{"enc", "--magic", ""}},
+		{"flag --magic-hex empty", baseEnv, []string{"enc", "--magic-hex", ""}},
+		{"env RCRYPT_MAGIC empty", map[string]string{"RCRYPT_PASSWORD": "pw", "RCRYPT_SALT": "salt", "RCRYPT_MAGIC": ""}, []string{"enc"}},
+		{"env RCRYPT_MAGIC_HEX empty", map[string]string{"RCRYPT_PASSWORD": "pw", "RCRYPT_SALT": "salt", "RCRYPT_MAGIC_HEX": ""}, []string{"enc"}},
+	}
+
+	var firstCT []byte
+	wantCTLen := crypt.NonceSize + crypt.BlockOverhead + len(plain)
+	for i, w := range encWays {
+		hEnc := newHarness(w.env)
+		hEnc.stdin.Write(plain)
+		if code := hEnc.app.Run(context.Background(), w.args); code != exitOK {
+			t.Fatalf("%s: enc failed: exit=%d stderr=%s", w.name, code, hEnc.stderr.String())
+		}
+		ct := hEnc.stdout.Bytes()
+		if len(ct) != wantCTLen {
+			t.Fatalf("%s: ct len = %d, want %d", w.name, len(ct), wantCTLen)
+		}
+		if i == 0 {
+			firstCT = append([]byte(nil), ct...)
+		}
+
+		// Decrypt via --no-magic succeeds.
+		hDec := newHarness(baseEnv)
+		hDec.stdin.Write(ct)
+		if code := hDec.app.Run(context.Background(), []string{"dec", "--no-magic"}); code != exitOK {
+			t.Fatalf("%s: dec --no-magic failed: exit=%d stderr=%s", w.name, code, hDec.stderr.String())
+		}
+		if !bytes.Equal(hDec.stdout.Bytes(), plain) {
+			t.Fatalf("%s: decrypted payload mismatch", w.name)
+		}
+	}
+
+	// Default magic rejects 0-byte magic ciphertext.
+	hDefDec := newHarness(baseEnv)
+	hDefDec.stdin.Write(firstCT)
+	if code := hDefDec.app.Run(context.Background(), []string{"dec"}); code == exitOK {
+		t.Fatal("expected default-magic decrypt to fail on 0-byte magic ciphertext")
+	}
+
+	// --no-magic=false acts as a true no-op: falls through to default, env, or --magic, and does not block --format rclone.
+	hNoOp := newHarness(baseEnv)
+	hNoOp.stdin.Write(plain)
+	if code := hNoOp.app.Run(context.Background(), []string{"enc", "--no-magic=false"}); code != exitOK {
+		t.Fatalf("enc --no-magic=false failed: %s", hNoOp.stderr.String())
+	}
+	if !bytes.HasPrefix(hNoOp.stdout.Bytes(), crypt.DefaultMagic) {
+		t.Fatal("enc --no-magic=false did not use DefaultMagic")
+	}
+	hNoOpEnv := newHarness(map[string]string{"RCRYPT_PASSWORD": "pw", "RCRYPT_SALT": "salt", "RCRYPT_MAGIC": "ENV!"})
+	hNoOpEnv.stdin.Write(plain)
+	if code := hNoOpEnv.app.Run(context.Background(), []string{"enc", "--no-magic=false"}); code != exitOK {
+		t.Fatalf("enc --no-magic=false with env magic failed: %s", hNoOpEnv.stderr.String())
+	}
+	if !bytes.HasPrefix(hNoOpEnv.stdout.Bytes(), []byte("ENV!")) {
+		t.Fatal("enc --no-magic=false did not fall through to RCRYPT_MAGIC")
+	}
+	hNoOpFlag := newHarness(baseEnv)
+	hNoOpFlag.stdin.Write(plain)
+	if code := hNoOpFlag.app.Run(context.Background(), []string{"enc", "--no-magic=false", "--magic", "FOO!"}); code != exitOK {
+		t.Fatalf("enc --no-magic=false --magic FOO! failed: %s", hNoOpFlag.stderr.String())
+	}
+	if !bytes.HasPrefix(hNoOpFlag.stdout.Bytes(), []byte("FOO!")) {
+		t.Fatal("enc --no-magic=false --magic FOO! did not use FOO!")
+	}
+	if code := newHarness(nil).app.Run(context.Background(), []string{"keygen", "--format", "rclone", "--no-magic=false"}); code != exitOK {
+		t.Fatalf("keygen --format rclone --no-magic=false exit = %d, want %d", code, exitOK)
+	}
+
+	// 2. 3-way mutual exclusion among --magic, --magic-hex, and --no-magic, plus env mutual exclusion.
+	mutexCases := [][]string{
+		{"enc", "--no-magic", "--magic", "abc"},
+		{"enc", "--no-magic", "--magic", ""},
+		{"enc", "--no-magic", "--magic-hex", "6162"},
+		{"enc", "--no-magic", "--magic-hex", ""},
+		{"enc", "--magic", "", "--magic-hex", ""},
+	}
+	for _, args := range mutexCases {
+		if code := newHarness(baseEnv).app.Run(context.Background(), args); code != exitUsage {
+			t.Fatalf("args %v exit = %d, want %d", args, code, exitUsage)
+		}
+	}
+	hEnvMutex := newHarness(map[string]string{"RCRYPT_PASSWORD": "pw", "RCRYPT_MAGIC": "", "RCRYPT_MAGIC_HEX": ""})
+	if code := hEnvMutex.app.Run(context.Background(), []string{"enc"}); code != exitUsage {
+		t.Fatalf("empty RCRYPT_MAGIC + RCRYPT_MAGIC_HEX exit = %d, want %d", code, exitUsage)
+	}
+
+	// 3. Keygen --no-magic across -o keyfile, json, env, text, and rclone (rejected / env warning).
+	zeroKeyPath := filepath.Join(dir, "zero.key")
+	hKgFile := newHarness(nil)
+	if code := hKgFile.app.Run(context.Background(), []string{"keygen", "--bits", "128", "--no-magic", "-o", zeroKeyPath}); code != exitOK {
+		t.Fatalf("keygen --no-magic -o failed: exit=%d stderr=%s", code, hKgFile.stderr.String())
+	}
+	rawKey, err := os.ReadFile(zeroKeyPath)
+	if err != nil {
+		t.Fatalf("ReadFile zero.key: %v", err)
+	}
+	if !strings.Contains(string(rawKey), `"magic_hex": ""`) {
+		t.Fatalf("zero.key missing empty magic_hex: %s", rawKey)
+	}
+
+	// Keyfile with "magic_hex": "" works with enc, inspect, dec, and name.
+	plainFile := filepath.Join(dir, "plain.bin")
+	encFile := filepath.Join(dir, "enc.bin")
+	decFile := filepath.Join(dir, "dec.bin")
+	if err := os.WriteFile(plainFile, plain, 0o600); err != nil {
+		t.Fatalf("WriteFile plain: %v", err)
+	}
+	if code := newHarness(nil).app.Run(context.Background(), []string{"enc", "-k", zeroKeyPath, plainFile, "-o", encFile}); code != exitOK {
+		t.Fatal("enc with 0-byte magic keyfile failed")
+	}
+	ctFileBytes, err := os.ReadFile(encFile)
+	if err != nil || len(ctFileBytes) != wantCTLen {
+		t.Fatalf("encFile len = %d (err=%v), want %d", len(ctFileBytes), err, wantCTLen)
+	}
+	if code := newHarness(nil).app.Run(context.Background(), []string{"dec", "-k", zeroKeyPath, encFile, "-o", decFile}); code != exitOK {
+		t.Fatal("dec with 0-byte magic keyfile failed")
+	}
+	gotDec, _ := os.ReadFile(decFile)
+	if !bytes.Equal(gotDec, plain) {
+		t.Fatalf("dec with 0-byte magic keyfile mismatch")
+	}
+	if code := newHarness(nil).app.Run(context.Background(), []string{"name", "enc", "-k", zeroKeyPath, "hello.txt"}); code != exitOK {
+		t.Fatal("name enc with 0-byte magic keyfile failed")
+	}
+
+	// Bidirectional precedence:
+	// (a) 0-byte magic keyfile overridden by CLI --magic and env RCRYPT_MAGIC.
+	hOverCustom := newHarness(nil)
+	hOverCustom.stdin.Write(plain)
+	if code := hOverCustom.app.Run(context.Background(), []string{"enc", "-k", zeroKeyPath, "--magic", "OVR!"}); code != exitOK {
+		t.Fatalf("CLI override of 0-byte keyfile failed: %s", hOverCustom.stderr.String())
+	}
+	if !bytes.HasPrefix(hOverCustom.stdout.Bytes(), []byte("OVR!")) {
+		t.Fatal("CLI --magic did not override 0-byte magic keyfile")
+	}
+	hOverEnv := newHarness(map[string]string{"RCRYPT_MAGIC": "ENV!"})
+	hOverEnv.stdin.Write(plain)
+	if code := hOverEnv.app.Run(context.Background(), []string{"enc", "-k", zeroKeyPath}); code != exitOK {
+		t.Fatalf("env override of 0-byte keyfile failed: %s", hOverEnv.stderr.String())
+	}
+	if !bytes.HasPrefix(hOverEnv.stdout.Bytes(), []byte("ENV!")) {
+		t.Fatal("env RCRYPT_MAGIC did not override 0-byte magic keyfile")
+	}
+
+	// (b) Custom magic keyfile overridden by --no-magic and RCRYPT_MAGIC_HEX="".
+	customKeyPath := filepath.Join(dir, "custom.key")
+	if code := newHarness(nil).app.Run(context.Background(), []string{"keygen", "--bits", "128", "--magic-hex", "deadbeef", "-o", customKeyPath}); code != exitOK {
+		t.Fatal("keygen custom.key failed")
+	}
+	hOverZeroCLI := newHarness(nil)
+	hOverZeroCLI.stdin.Write(plain)
+	if code := hOverZeroCLI.app.Run(context.Background(), []string{"enc", "-k", customKeyPath, "--no-magic"}); code != exitOK {
+		t.Fatalf("--no-magic override of custom keyfile failed: %s", hOverZeroCLI.stderr.String())
+	}
+	if hOverZeroCLI.stdout.Len() != wantCTLen {
+		t.Fatalf("--no-magic override len = %d, want %d", hOverZeroCLI.stdout.Len(), wantCTLen)
+	}
+	hOverZeroEnv := newHarness(map[string]string{"RCRYPT_MAGIC_HEX": ""})
+	hOverZeroEnv.stdin.Write(plain)
+	if code := hOverZeroEnv.app.Run(context.Background(), []string{"enc", "-k", customKeyPath}); code != exitOK {
+		t.Fatalf("RCRYPT_MAGIC_HEX='' override of custom keyfile failed: %s", hOverZeroEnv.stderr.String())
+	}
+	if hOverZeroEnv.stdout.Len() != wantCTLen {
+		t.Fatalf("RCRYPT_MAGIC_HEX='' override len = %d, want %d", hOverZeroEnv.stdout.Len(), wantCTLen)
+	}
+
+	// Keygen formats with --no-magic.
+	hKgJSON := newHarness(nil)
+	if code := hKgJSON.app.Run(context.Background(), []string{"keygen", "--bits", "128", "--no-magic", "--format", "json"}); code != exitOK {
+		t.Fatalf("keygen --no-magic json failed: %s", hKgJSON.stderr.String())
+	}
+	if !strings.Contains(hKgJSON.stdout.String(), `"magic_hex": ""`) {
+		t.Fatalf("keygen --no-magic json missing empty magic_hex: %s", hKgJSON.stdout.String())
+	}
+
+	hKgEnv := newHarness(nil)
+	if code := hKgEnv.app.Run(context.Background(), []string{"keygen", "--bits", "128", "--no-magic", "--format", "env"}); code != exitOK {
+		t.Fatalf("keygen --no-magic env failed: %s", hKgEnv.stderr.String())
+	}
+	if !strings.Contains(hKgEnv.stdout.String(), `RCRYPT_MAGIC_HEX=""`) {
+		t.Fatalf("keygen --no-magic env missing RCRYPT_MAGIC_HEX=\"\": %s", hKgEnv.stdout.String())
+	}
+
+	hKgText := newHarness(nil)
+	if code := hKgText.app.Run(context.Background(), []string{"keygen", "--bits", "128", "--no-magic", "--format", "text"}); code != exitOK {
+		t.Fatalf("keygen --no-magic text failed: %s", hKgText.stderr.String())
+	}
+	if !strings.Contains(hKgText.stdout.String(), "Magic:              none (0 bytes)") {
+		t.Fatalf("keygen --no-magic text unexpected: %s", hKgText.stdout.String())
+	}
+
+	if code := newHarness(nil).app.Run(context.Background(), []string{"keygen", "--format", "rclone", "--no-magic"}); code != exitUsage {
+		t.Fatalf("keygen --format rclone --no-magic exit = %d, want %d", code, exitUsage)
+	}
+	hKgRcloneEnv := newHarness(map[string]string{"RCRYPT_MAGIC": ""})
+	if code := hKgRcloneEnv.app.Run(context.Background(), []string{"keygen", "--bits", "128", "--format", "rclone"}); code != exitOK {
+		t.Fatalf("keygen --format rclone with RCRYPT_MAGIC='' failed: %s", hKgRcloneEnv.stderr.String())
+	}
+	if !strings.Contains(hKgRcloneEnv.stderr.String(), "warning:") {
+		t.Fatalf("expected stderr warning when RCRYPT_MAGIC='' is omitted from rclone format, got: %s", hKgRcloneEnv.stderr.String())
+	}
+
+	// 4. Inspect with --no-magic and -k zeroKeyPath (text and JSON), plus <24-byte failure.
+	hInspText := newHarness(nil)
+	if code := hInspText.app.Run(context.Background(), []string{"inspect", "-k", zeroKeyPath, encFile}); code != exitOK {
+		t.Fatalf("inspect text failed: exit=%d stderr=%s", code, hInspText.stderr.String())
+	}
+	inspOut := hInspText.stdout.String()
+	if !strings.Contains(inspOut, "Magic:          none (0 bytes)") || !strings.Contains(inspOut, "Header Size:    24 bytes") {
+		t.Fatalf("inspect text unexpected:\n%s", inspOut)
+	}
+	if strings.Contains(inspOut, "Expected Magic:") || strings.Contains(inspOut, "Actual Magic:") || strings.Contains(inspOut, "Magic Match:") {
+		t.Fatalf("inspect text should omit Magic Match/Expected Magic/Actual Magic for 0-byte magic:\n%s", inspOut)
+	}
+
+	hInspJSON := newHarness(nil)
+	if code := hInspJSON.app.Run(context.Background(), []string{"inspect", "--no-magic", "--json", encFile}); code != exitOK {
+		t.Fatalf("inspect json failed: exit=%d stderr=%s", code, hInspJSON.stderr.String())
+	}
+	var res crypt.InspectResult
+	if err := json.Unmarshal(hInspJSON.stdout.Bytes(), &res); err != nil {
+		t.Fatalf("unmarshal inspect json: %v", err)
+	}
+	if !res.Valid || res.MagicLength != 0 || res.HeaderSize != crypt.NonceSize || res.DecryptedSize == nil || *res.DecryptedSize != int64(len(plain)) {
+		t.Fatalf("unexpected inspect json: %+v", res)
+	}
+
+	// Truncated (<24B) stream fails inspect --no-magic with exitErr and clean text output.
+	hInspShort := newHarness(nil)
+	hInspShort.stdin.Write(make([]byte, 10))
+	if code := hInspShort.app.Run(context.Background(), []string{"inspect", "--no-magic"}); code != exitErr {
+		t.Fatalf("inspect --no-magic on 10-byte stdin exit = %d, want %d", code, exitErr)
+	}
+	shortOut := hInspShort.stdout.String()
+	if !strings.Contains(shortOut, "Status:         invalid") || !strings.Contains(shortOut, "Magic:          none (0 bytes)") || strings.Contains(shortOut, "Magic Match:") {
+		t.Fatalf("inspect --no-magic short text unexpected:\n%s", shortOut)
+	}
+}

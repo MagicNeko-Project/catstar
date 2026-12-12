@@ -196,8 +196,8 @@ Commands:
 Environment variables:
   RCRYPT_PASSWORD    Password (set to "" to explicitly use an empty password)
   RCRYPT_SALT        Optional salt (password2)
-  RCRYPT_MAGIC       Custom file header magic as raw string
-  RCRYPT_MAGIC_HEX   Custom file header magic as hex bytes (no 0x prefix)
+  RCRYPT_MAGIC       Custom file header magic as raw string (set to "" for 0-byte magic)
+  RCRYPT_MAGIC_HEX   Custom file header magic as hex bytes without 0x prefix (set to "" for 0-byte magic)
   RCLONE_CONFIG      Path to rclone.conf
   RCLONE_CONFIG_PASS Password for encrypted (RCLONE_ENCRYPT_V0) rclone.conf
 
@@ -208,19 +208,35 @@ Run "rcrypt <command> --help" for command-specific flags.
 type magicFlags struct {
 	magic    string
 	magicHex string
+	noMagic  bool
 }
 
 func (m *magicFlags) register(fs *pflag.FlagSet) {
-	fs.StringVar(&m.magic, "magic", "", "Custom file header magic as raw string (1..1024 bytes; default RCLONE\\x00\\x00)")
-	fs.StringVar(&m.magicHex, "magic-hex", "", "Custom file header magic as hex bytes without 0x prefix (1..1024 bytes)")
+	fs.StringVar(&m.magic, "magic", "", "Custom file header magic as raw string (0..1024 bytes; default RCLONE\\x00\\x00)")
+	fs.StringVar(&m.magicHex, "magic-hex", "", "Custom file header magic as hex bytes without 0x prefix (0..1024 bytes)")
+	fs.BoolVar(&m.noMagic, "no-magic", false, "Use 0-byte header magic (24-byte nonce-only header)")
 }
 
 // resolve resolves magic with precedence: CLI flag > env > keyfile > default (zero crypt.Magic).
 func (m *magicFlags) resolve(fs *pflag.FlagSet, a *App, keyfileMagic crypt.Magic) (crypt.Magic, error) {
 	cliMagicSet := fs.Changed("magic")
 	cliHexSet := fs.Changed("magic-hex")
-	if cliMagicSet && cliHexSet {
-		return crypt.Magic{}, errUsage("--magic and --magic-hex are mutually exclusive")
+	cliNoMagic := m.noMagic
+	cliCount := 0
+	if cliMagicSet {
+		cliCount++
+	}
+	if cliHexSet {
+		cliCount++
+	}
+	if cliNoMagic {
+		cliCount++
+	}
+	if cliCount > 1 {
+		return crypt.Magic{}, errUsage("--magic, --magic-hex, and --no-magic are mutually exclusive")
+	}
+	if cliNoMagic {
+		return crypt.NoMagic(), nil
 	}
 	if cliMagicSet {
 		magic, err := crypt.CustomMagic([]byte(m.magic))
