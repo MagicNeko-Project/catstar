@@ -57,6 +57,12 @@ func (a *App) runKeygen(_ context.Context, args []string) int {
 		return a.fail(errUsage("--magic/--magic-hex cannot be represented in --format rclone (use --format json, env, text, or -o keyfile)"))
 	}
 
+	if outputPath == "" && normFormat == "rclone" {
+		if _, err := sanitizeRcloneSectionName(remoteName); err != nil {
+			return a.fail(err)
+		}
+	}
+
 	customMagic, err := mf.resolve(fs, a, nil)
 	if err != nil {
 		return a.fail(err)
@@ -126,13 +132,13 @@ func (a *App) runKeygen(_ context.Context, args []string) int {
 		}
 
 	case "rclone":
+		secName, err := sanitizeRcloneSectionName(remoteName)
+		if err != nil {
+			return a.fail(err)
+		}
 		obsPass, err := obscure.Obscure(password)
 		if err != nil {
 			return a.fail(fmt.Errorf("failed to obscure password: %w", err))
-		}
-		secName := strings.TrimSuffix(strings.TrimSpace(remoteName), ":")
-		if secName == "" {
-			secName = "mycrypt"
 		}
 		_, _ = fmt.Fprintf(a.Stdout, "[%s]\n", secName)
 		_, _ = fmt.Fprintln(a.Stdout, "type = crypt")
@@ -169,4 +175,18 @@ func (a *App) runKeygen(_ context.Context, args []string) int {
 	}
 
 	return exitOK
+}
+
+func sanitizeRcloneSectionName(raw string) (string, error) {
+	sec := strings.TrimSuffix(strings.TrimSpace(raw), ":")
+	if sec == "" {
+		return "", errUsage("--name must not be empty")
+	}
+	for i := 0; i < len(sec); i++ {
+		b := sec[i]
+		if b < 0x20 || b == 0x7f || b == '[' || b == ']' || b == ':' || b == '=' {
+			return "", errUsagef("invalid --name %q: contains disallowed character", raw)
+		}
+	}
+	return sec, nil
 }

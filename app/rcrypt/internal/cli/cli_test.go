@@ -521,4 +521,64 @@ func TestCLIHardeningRegressions(t *testing.T) {
 	if len(hCanceled.prompts) != 0 {
 		t.Fatalf("canceled context should not prompt, got %v", hCanceled.prompts)
 	}
+
+	// Explicit empty positional arg and empty -r/-k/-c flags fail with exitUsage (2).
+	for _, args := range [][]string{
+		{"enc", ""},
+		{"dec", ""},
+		{"inspect", ""},
+		{"enc", "-r", "", srcFile},
+		{"enc", "-k", "", srcFile},
+		{"enc", "-r", "myremote", "-c", "", srcFile},
+		{"inspect", "-k", "", srcFile},
+	} {
+		if code := newHarness(env).app.Run(context.Background(), args); code != exitUsage {
+			t.Fatalf("%v exit = %d, want %d", args, code, exitUsage)
+		}
+	}
+
+	// Keygen --format rclone rejects INI-injection characters in --name.
+	for _, badName := range []string{"", ":", "a]\n[evil", "foo]bar", "a=b", "a::"} {
+		if code := newHarness(nil).app.Run(context.Background(), []string{"keygen", "--format", "rclone", "--name", badName}); code != exitUsage {
+			t.Fatalf("keygen --name %q exit = %d, want %d", badName, code, exitUsage)
+		}
+	}
+
+	// enc -N with --name-enc=off --suffix=none refuses same-name output.
+	if code := newHarness(env).app.Run(context.Background(), []string{"enc", "-N", "--name-enc", "off", "--suffix", "none", srcFile}); code == exitOK {
+		t.Fatal("expected enc -N with identical output name to fail")
+	}
+
+	// dec -N where decrypted basename is "-" in CWD writes file "./-", NOT stdout.
+	subDir := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	if err := os.Chdir(subDir); err != nil {
+		t.Fatalf("Chdir: %v", err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	if err := os.WriteFile(filepath.Join(subDir, "-"), []byte("dash-file-body"), 0o600); err != nil {
+		t.Fatalf("WriteFile '-': %v", err)
+	}
+	if code := newHarness(env).app.Run(context.Background(), []string{"enc", "-N", "./-"}); code != exitOK {
+		t.Fatal("enc -N ./- failed")
+	}
+	c, _ := crypt.NewCipher(crypt.Options{Password: "pw"})
+	encDashBase, _ := c.EncryptFileName("-")
+	_ = os.Remove(filepath.Join(subDir, "-"))
+
+	hDecDash := newHarness(env)
+	if code := hDecDash.app.Run(context.Background(), []string{"dec", "-N", encDashBase}); code != exitOK {
+		t.Fatalf("dec -N %q failed: %s", encDashBase, hDecDash.stderr.String())
+	}
+	if hDecDash.stdout.Len() != 0 {
+		t.Fatalf("dec -N into basename '-' leaked to stdout: %q", hDecDash.stdout.String())
+	}
+	gotDash, err := os.ReadFile(filepath.Join(subDir, "-"))
+	if err != nil || string(gotDash) != "dash-file-body" {
+		t.Fatalf("restored '-' file = (%q, %v), want dash-file-body", gotDash, err)
+	}
 }

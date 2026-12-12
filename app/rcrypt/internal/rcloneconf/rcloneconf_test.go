@@ -275,12 +275,46 @@ func TestKeyfileSaveLoadAndPermissions(t *testing.T) {
 		t.Fatal("expected error for path-traversal suffix in keyfile")
 	}
 
-	// SaveKeyfile with force=true refuses to replace a directory.
+	// SaveKeyfile with force=true refuses to replace a directory or symlink to directory.
 	subDir := filepath.Join(dir, "subdir")
 	if err := os.Mkdir(subDir, 0o700); err != nil {
 		t.Fatalf("Mkdir: %v", err)
 	}
 	if err := SaveKeyfile(subDir, in, true); err == nil {
 		t.Fatal("expected SaveKeyfile(force=true) to reject directory target")
+	}
+	dirLink := filepath.Join(dir, "dirlink")
+	if err := os.Symlink(subDir, dirLink); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if err := SaveKeyfile(dirLink, in, true); err == nil {
+		t.Fatal("expected SaveKeyfile(force=true) to reject symlink pointing to directory")
+	}
+
+	// Oversized keyfile (>1 MiB) fails explicitly instead of truncating.
+	bigKey := filepath.Join(dir, "big.key")
+	bigPayload := append([]byte(`{"password":"x"}`), make([]byte, maxKeyfileSize)...)
+	for i := len(`{"password":"x"}`); i < len(bigPayload); i++ {
+		bigPayload[i] = ' '
+	}
+	bigPayload = append(bigPayload, []byte(`{"trailing":1}`)...)
+	if err := os.WriteFile(bigKey, bigPayload, 0o600); err != nil {
+		t.Fatalf("WriteFile big: %v", err)
+	}
+	if _, _, err := LoadKeyfile(bigKey); err == nil {
+		t.Fatal("expected LoadKeyfile to reject >1 MiB file")
+	}
+}
+
+func TestParseINIEmptySectionDoesNotMutatePrevious(t *testing.T) {
+	obsPass, _ := obscure.Obscure("good-pass")
+	obsEvil, _ := obscure.Obscure("evil-pass")
+	ini := "[vault]\ntype = crypt\npassword = " + obsPass + "\n[]\npassword = " + obsEvil + "\n"
+	cfg, err := ParseRemote([]byte(ini), "vault", nil)
+	if err != nil {
+		t.Fatalf("ParseRemote: %v", err)
+	}
+	if cfg.Password != "good-pass" {
+		t.Fatalf("empty [] section leaked into previous section: got %q", cfg.Password)
 	}
 }

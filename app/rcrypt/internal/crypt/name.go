@@ -126,8 +126,8 @@ func pkcs7Unpad(src []byte, blockSize int) ([]byte, error) {
 // EncryptFileName encrypts a slash-separated file path according to the cipher's name settings.
 func (c *Cipher) EncryptFileName(in string) (string, error) {
 	if c.nameMode == NameModeOff {
-		if in == "" {
-			return "", nil
+		if in == "" || strings.HasSuffix(in, "/") {
+			return in, nil
 		}
 		return in + c.suffix, nil
 	}
@@ -137,7 +137,7 @@ func (c *Cipher) EncryptFileName(in string) (string, error) {
 // DecryptFileName decrypts a slash-separated file path according to the cipher's name settings.
 func (c *Cipher) DecryptFileName(in string) (string, error) {
 	if c.nameMode == NameModeOff {
-		if in == "" || c.suffix == "" {
+		if in == "" || strings.HasSuffix(in, "/") || c.suffix == "" {
 			return in, nil
 		}
 		base := in

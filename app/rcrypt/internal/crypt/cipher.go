@@ -51,7 +51,7 @@ var (
 	ErrSegmentTooLong      = errors.New("filename segment exceeds maximum length")
 	ErrSegmentNotAligned   = errors.New("decoded filename is not a multiple of AES block size")
 	ErrInvalidPadding      = errors.New("invalid PKCS#7 padding")
-	ErrUnsafeDecryptedName = errors.New("decrypted filename is unsafe")
+	ErrUnsafeDecryptedName = errors.New("unsafe output filename")
 )
 
 // Options configures a Cipher instance.

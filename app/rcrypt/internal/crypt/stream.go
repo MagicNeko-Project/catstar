@@ -51,6 +51,20 @@ func (c *Cipher) newEncryptReaderWithNonce(src io.Reader, initialNonce Nonce) *E
 	}
 }
 
+// readBlockFull reads until buf is full or r returns an error, preserving any
+// error (including io.EOF) returned alongside the final bytes filling buf.
+func readBlockFull(r io.Reader, buf []byte) (int, error) {
+	total := 0
+	for total < len(buf) {
+		n, err := r.Read(buf[total:])
+		total += n
+		if err != nil {
+			return total, err
+		}
+	}
+	return total, nil
+}
+
 // Read implements io.Reader.
 func (e *EncryptReader) Read(p []byte) (int, error) {
 	if len(p) == 0 {
@@ -65,10 +79,10 @@ func (e *EncryptReader) Read(p []byte) (int, error) {
 		return 0, e.finalErr
 	}
 
-	n, err := io.ReadFull(e.src, e.inBuf)
+	n, err := readBlockFull(e.src, e.inBuf)
 	if n == 0 {
 		e.done = true
-		if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		if err == nil || errors.Is(err, io.EOF) {
 			e.finalErr = io.EOF
 		} else {
 			e.finalErr = err
@@ -84,7 +98,7 @@ func (e *EncryptReader) Read(p []byte) (int, error) {
 
 	if err != nil {
 		e.done = true
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		if errors.Is(err, io.EOF) {
 			e.finalErr = io.EOF
 		} else {
 			e.finalErr = err
@@ -166,7 +180,7 @@ func (c *Cipher) NewDecryptRangeReader(rs io.ReadSeeker, offset, length int64) (
 		remaining: length,
 	}
 
-	if offset > 0 {
+	if offset > 0 || length > 0 {
 		if err := d.fillBlock(); err != nil {
 			if errors.Is(err, io.EOF) {
 				return nil, ErrSeekOutOfRange
@@ -203,16 +217,16 @@ func (c *Cipher) readAndVerifyHeader(r io.Reader) (Nonce, error) {
 }
 
 func (d *DecryptReader) fillBlock() error {
-	n, err := io.ReadFull(d.src, d.inBuf)
+	n, err := readBlockFull(d.src, d.inBuf)
 	if n == 0 {
-		if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		if err == nil || errors.Is(err, io.EOF) {
 			return io.EOF
 		}
 		return err
 	}
 
 	if n <= BlockOverhead {
-		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
 		return ErrTruncatedBlock
@@ -221,7 +235,7 @@ func (d *DecryptReader) fillBlock() error {
 	var nonceArr [NonceSize]byte = d.nonce
 	opened, ok := secretbox.Open(d.outBuf[:0], d.inBuf[:n], &nonceArr, &d.cipher.dataKey)
 	if !ok {
-		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
 		return ErrAuthFailed
@@ -233,7 +247,7 @@ func (d *DecryptReader) fillBlock() error {
 
 	if err != nil {
 		d.done = true
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		if errors.Is(err, io.EOF) {
 			d.finalErr = io.EOF
 		} else {
 			d.finalErr = err

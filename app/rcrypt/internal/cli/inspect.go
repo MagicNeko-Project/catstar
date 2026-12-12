@@ -36,8 +36,12 @@ func (a *App) runInspect(_ context.Context, args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return handleParseErr(a, fs, inspectUsage, err)
 	}
-	if fs.NArg() > 1 {
-		return a.fail(errUsage("expected at most one input file argument"))
+	inputArg, useStdin, err := resolveInputArg(fs.Args())
+	if err != nil {
+		return a.fail(err)
+	}
+	if fs.Changed("keyfile") && keyfile == "" {
+		return a.fail(errUsage("--keyfile must not be empty"))
 	}
 
 	var keyfileMagic []byte
@@ -64,15 +68,15 @@ func (a *App) runInspect(_ context.Context, args []string) int {
 		in        io.Reader = a.Stdin
 		totalSize int64     = -1
 	)
-	if fs.NArg() == 1 && fs.Arg(0) != "-" {
-		f, err := os.Open(fs.Arg(0))
+	if !useStdin {
+		f, err := os.Open(inputArg)
 		if err != nil {
-			return a.fail(fmt.Errorf("failed to open %q: %w", fs.Arg(0), err))
+			return a.fail(fmt.Errorf("failed to open %q: %w", inputArg, err))
 		}
 		defer f.Close()
 		info, statErr := f.Stat()
 		if statErr == nil && info.IsDir() {
-			return a.fail(fmt.Errorf("input path %q is a directory", fs.Arg(0)))
+			return a.fail(fmt.Errorf("input path %q is a directory", inputArg))
 		}
 		in = f
 		if statErr == nil && info.Mode().IsRegular() {

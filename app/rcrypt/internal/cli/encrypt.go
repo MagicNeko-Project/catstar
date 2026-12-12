@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/MagicNeko-Project/rcrypt/internal/crypt"
 )
@@ -32,6 +33,23 @@ Flags:
 `
 )
 
+func resolveInputArg(args []string) (path string, useStdin bool, err error) {
+	switch len(args) {
+	case 0:
+		return "", true, nil
+	case 1:
+		if args[0] == "" {
+			return "", false, errUsage("input file path must not be empty (omit or use '-' for stdin)")
+		}
+		if args[0] == "-" {
+			return "", true, nil
+		}
+		return args[0], false, nil
+	default:
+		return "", false, errUsage("expected at most one input file argument")
+	}
+}
+
 func (a *App) runEncrypt(ctx context.Context, args []string) int {
 	fs := newFlagSet("encrypt", a.Stderr)
 	var (
@@ -48,8 +66,9 @@ func (a *App) runEncrypt(ctx context.Context, args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return handleParseErr(a, fs, encryptUsage, err)
 	}
-	if fs.NArg() > 1 {
-		return a.fail(errUsage("expected at most one input file argument"))
+	inputArg, useStdin, err := resolveInputArg(fs.Args())
+	if err != nil {
+		return a.fail(err)
 	}
 	outputChanged := fs.Changed("output")
 	if outputChanged && outputPath == "" {
@@ -58,12 +77,7 @@ func (a *App) runEncrypt(ctx context.Context, args []string) int {
 	if encryptName && outputChanged {
 		return a.fail(errUsage("--encrypt-name (-N) and --output (-o) are mutually exclusive"))
 	}
-
-	inputArg := ""
-	if fs.NArg() == 1 {
-		inputArg = fs.Arg(0)
-	}
-	if encryptName && (inputArg == "" || inputArg == "-") {
+	if encryptName && useStdin {
 		return a.fail(errUsage("--encrypt-name (-N) requires a file path argument, not stdin"))
 	}
 
@@ -73,6 +87,7 @@ func (a *App) runEncrypt(ctx context.Context, args []string) int {
 	}
 	defer c.Zero()
 
+	toStdout := !encryptName && (!outputChanged || outputPath == "-")
 	if encryptName {
 		base := filepath.Base(inputArg)
 		encBase, err := c.EncryptFileName(base)
@@ -82,10 +97,13 @@ func (a *App) runEncrypt(ctx context.Context, args []string) int {
 		if err := crypt.ValidateSafeBaseName(encBase); err != nil {
 			return a.fail(err)
 		}
+		if encBase == base {
+			return a.fail(fmt.Errorf("--encrypt-name produced the same filename %q as input (use -o to specify an output path)", encBase))
+		}
 		outputPath = filepath.Join(filepath.Dir(inputArg), encBase)
 	}
 
-	if err := a.streamTransform(ctx, inputArg, outputPath, force, func(in io.Reader, _ *os.File) (io.Reader, error) {
+	if err := a.streamTransform(ctx, inputArg, useStdin, outputPath, toStdout, force, func(in io.Reader, _ *os.File) (io.Reader, error) {
 		return c.NewEncryptReader(in)
 	}); err != nil {
 		return a.fail(err)
@@ -111,8 +129,9 @@ func (a *App) runDecrypt(ctx context.Context, args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return handleParseErr(a, fs, decryptUsage, err)
 	}
-	if fs.NArg() > 1 {
-		return a.fail(errUsage("expected at most one input file argument"))
+	inputArg, useStdin, err := resolveInputArg(fs.Args())
+	if err != nil {
+		return a.fail(err)
 	}
 	outputChanged := fs.Changed("output")
 	if outputChanged && outputPath == "" {
@@ -121,12 +140,7 @@ func (a *App) runDecrypt(ctx context.Context, args []string) int {
 	if decryptName && outputChanged {
 		return a.fail(errUsage("--decrypt-name (-N) and --output (-o) are mutually exclusive"))
 	}
-
-	inputArg := ""
-	if fs.NArg() == 1 {
-		inputArg = fs.Arg(0)
-	}
-	if decryptName && (inputArg == "" || inputArg == "-") {
+	if decryptName && useStdin {
 		return a.fail(errUsage("--decrypt-name (-N) requires a file path argument, not stdin"))
 	}
 
@@ -136,12 +150,11 @@ func (a *App) runDecrypt(ctx context.Context, args []string) int {
 		rangeLength int64
 	)
 	if fs.Changed("range") {
-		var err error
 		rangeOffset, rangeLength, err = parseByteRange(rangeSpec)
 		if err != nil {
 			return a.fail(errUsage(err.Error()))
 		}
-		if inputArg == "" || inputArg == "-" {
+		if useStdin {
 			return a.fail(errUsage("--range requires a seekable file argument, not stdin"))
 		}
 		useRange = true
@@ -153,6 +166,7 @@ func (a *App) runDecrypt(ctx context.Context, args []string) int {
 	}
 	defer c.Zero()
 
+	toStdout := !decryptName && (!outputChanged || outputPath == "-")
 	if decryptName {
 		base := filepath.Base(inputArg)
 		decBase, err := c.DecryptFileName(base)
@@ -165,7 +179,7 @@ func (a *App) runDecrypt(ctx context.Context, args []string) int {
 		outputPath = filepath.Join(filepath.Dir(inputArg), decBase)
 	}
 
-	if err := a.streamTransform(ctx, inputArg, outputPath, force, func(in io.Reader, inFile *os.File) (io.Reader, error) {
+	if err := a.streamTransform(ctx, inputArg, useStdin, outputPath, toStdout, force, func(in io.Reader, inFile *os.File) (io.Reader, error) {
 		if !useRange {
 			return c.NewDecryptReader(in)
 		}
@@ -217,7 +231,9 @@ func parseByteRange(spec string) (offset, length int64, err error) {
 func (a *App) streamTransform(
 	ctx context.Context,
 	inputArg string,
+	useStdin bool,
 	outputPath string,
+	toStdout bool,
 	force bool,
 	wrap func(in io.Reader, inFile *os.File) (io.Reader, error),
 ) error {
@@ -226,8 +242,14 @@ func (a *App) streamTransform(
 		inFile   *os.File
 		inInfo   os.FileInfo
 	)
-	if inputArg == "" || inputArg == "-" {
+	if useStdin {
 		inReader = a.Stdin
+		if f, ok := a.Stdin.(*os.File); ok {
+			stopDeadline := context.AfterFunc(ctx, func() {
+				_ = f.SetReadDeadline(time.Now())
+			})
+			defer stopDeadline()
+		}
 	} else {
 		f, err := os.Open(inputArg)
 		if err != nil {
@@ -245,7 +267,11 @@ func (a *App) streamTransform(
 		inFile = f
 		inReader = f
 		inInfo = info
+		stopDeadline := context.AfterFunc(ctx, func() {
+			_ = f.SetReadDeadline(time.Now())
+		})
 		defer func() {
+			stopDeadline()
 			if inFile != nil {
 				_ = inFile.Close()
 			}
@@ -254,7 +280,6 @@ func (a *App) streamTransform(
 
 	// Pre-flight output path validation before streaming.
 	var (
-		toStdout     = outputPath == "" || outputPath == "-"
 		streamDirect = false
 		sameFile     = false
 		outInfo      os.FileInfo
@@ -286,6 +311,9 @@ func (a *App) streamTransform(
 
 	transformed, err := wrap(inReader, inFile)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return err
 	}
 
@@ -298,7 +326,11 @@ func (a *App) streamTransform(
 		if err != nil {
 			return fmt.Errorf("failed to open output %q: %w", outputPath, err)
 		}
+		stopWriteDeadline := context.AfterFunc(ctx, func() {
+			_ = outFile.SetWriteDeadline(time.Now())
+		})
 		copyErr := copyWithContext(ctx, outFile, transformed)
+		stopWriteDeadline()
 		closeErr := outFile.Close()
 		if copyErr != nil {
 			return copyErr
@@ -374,6 +406,9 @@ func copyWithContext(ctx context.Context, dst io.Writer, src io.Reader) error {
 			}
 			written, writeErr := dst.Write(buf[:n])
 			if writeErr != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				return writeErr
 			}
 			if written != n {
@@ -381,6 +416,9 @@ func copyWithContext(ctx context.Context, dst io.Writer, src io.Reader) error {
 			}
 		}
 		if readErr != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if errors.Is(readErr, io.EOF) {
 				return nil
 			}

@@ -146,6 +146,12 @@ func TestObfuscateAndOffNameVectors(t *testing.T) {
 	if got, err := cOff.EncryptFileName(""); err != nil || got != "" {
 		t.Fatalf("off empty: got (%q, %v)", got, err)
 	}
+	if got, err := cOff.EncryptFileName("dir/"); err != nil || got != "dir/" {
+		t.Fatalf("off trailing slash enc: got (%q, %v)", got, err)
+	}
+	if got, err := cOff.DecryptFileName("dir/"); err != nil || got != "dir/" {
+		t.Fatalf("off trailing slash dec: got (%q, %v)", got, err)
+	}
 	if _, err := cOff.DecryptFileName(".bin"); !errors.Is(err, ErrNotEncryptedName) {
 		t.Fatalf("off decrypt '.bin': got %v, want ErrNotEncryptedName", err)
 	}

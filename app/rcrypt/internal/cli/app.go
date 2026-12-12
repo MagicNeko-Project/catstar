@@ -115,6 +115,10 @@ func (a *App) readPasswordFromTTY(ctx context.Context, prompt string) (string, e
 	}
 	ch := make(chan result, 1)
 	go func() {
+		if ctx.Err() != nil {
+			ch <- result{err: ctx.Err()}
+			return
+		}
 		raw, rErr := term.ReadPassword(fd)
 		ch <- result{raw: raw, err: rErr}
 	}()
@@ -125,7 +129,8 @@ func (a *App) readPasswordFromTTY(ctx context.Context, prompt string) (string, e
 			_ = term.Restore(fd, oldState)
 		}
 		_, _ = fmt.Fprintln(tty)
-		_ = tty.Close()
+		// Do not close tty while term.ReadPassword may still hold fd; process exit
+		// reclaims the descriptor without risking FD-number reuse.
 		return "", ctx.Err()
 	case res := <-ch:
 		_, _ = fmt.Fprintln(tty)
@@ -289,6 +294,15 @@ func (cf *cipherFlags) register(fs *pflag.FlagSet, withMagic bool) {
 func (cf *cipherFlags) buildCipher(ctx context.Context, fs *pflag.FlagSet, a *App, confirmForEncrypt, withMagic bool) (*crypt.Cipher, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if fs.Changed("remote") && strings.TrimSpace(cf.remote) == "" {
+		return nil, errUsage("--remote must not be empty")
+	}
+	if fs.Changed("keyfile") && cf.keyfile == "" {
+		return nil, errUsage("--keyfile must not be empty")
+	}
+	if fs.Changed("rclone-conf") && cf.rcloneConf == "" {
+		return nil, errUsage("--rclone-conf must not be empty")
 	}
 	if cf.remote != "" && cf.keyfile != "" {
 		return nil, errUsage("--remote and --keyfile are mutually exclusive")

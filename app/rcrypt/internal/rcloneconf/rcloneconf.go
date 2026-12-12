@@ -293,6 +293,7 @@ func parseINI(data []byte) (map[string]map[string]string, error) {
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
 			name := strings.TrimSpace(line[1 : len(line)-1])
 			if name == "" {
+				current = nil
 				continue
 			}
 			sec, exists := sections[name]

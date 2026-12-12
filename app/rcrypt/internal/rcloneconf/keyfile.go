@@ -73,6 +73,8 @@ func (k *Keyfile) MagicBytes() ([]byte, error) {
 	return DecodeMagicHex(k.MagicHex)
 }
 
+const maxKeyfileSize = 1 << 20 // 1 MiB
+
 // LoadKeyfile reads and strictly parses a JSON keyfile.
 // insecurePerms is true when path refers to a regular file with group or world
 // permission bits set (mode & 0077 != 0); non-regular files such as FIFOs are
@@ -90,9 +92,12 @@ func LoadKeyfile(path string) (kf *Keyfile, insecurePerms bool, err error) {
 		}
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(f, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(f, maxKeyfileSize+1))
 	if err != nil {
 		return nil, insecurePerms, fmt.Errorf("failed to read keyfile %q: %w", path, err)
+	}
+	if len(raw) > maxKeyfileSize {
+		return nil, insecurePerms, fmt.Errorf("keyfile %q exceeds maximum supported size (%d bytes)", path, maxKeyfileSize)
 	}
 
 	var parsed *Keyfile
@@ -116,7 +121,7 @@ func LoadKeyfile(path string) (kf *Keyfile, insecurePerms bool, err error) {
 // SaveKeyfile writes kf as indented JSON with strict 0600 permissions.
 // When force is false, creation is atomic via O_EXCL and fails if path exists.
 // When force is true, writes to a 0600 temp file in the target directory and renames,
-// refusing to replace existing non-regular special files (directories, FIFOs, devices).
+// refusing to replace existing non-regular special files or symlinks to non-regular targets.
 func SaveKeyfile(path string, kf *Keyfile, force bool) error {
 	if err := kf.Validate(); err != nil {
 		return err
@@ -150,7 +155,13 @@ func SaveKeyfile(path string, kf *Keyfile, force bool) error {
 	}
 
 	if info, lstatErr := os.Lstat(path); lstatErr == nil {
-		if !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
+		if info.Mode()&os.ModeSymlink != 0 {
+			if targetInfo, statErr := os.Stat(path); statErr == nil && !targetInfo.Mode().IsRegular() {
+				return fmt.Errorf("refusing to overwrite symlink %q pointing to non-regular target", path)
+			} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+				return fmt.Errorf("failed to inspect keyfile symlink target %q: %w", path, statErr)
+			}
+		} else if !info.Mode().IsRegular() {
 			return fmt.Errorf("refusing to overwrite non-regular file %q", path)
 		}
 	} else if !errors.Is(lstatErr, os.ErrNotExist) {

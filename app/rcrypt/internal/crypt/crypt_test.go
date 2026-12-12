@@ -582,6 +582,86 @@ func TestDecryptRangeReader(t *testing.T) {
 	if _, err := c.NewDecryptRangeReader(bytes.NewReader(ct2), BlockDataSize, 1); !errors.Is(err, ErrSeekOutOfRange) {
 		t.Fatalf("exact block boundary EOF err = %v, want ErrSeekOutOfRange", err)
 	}
+
+	// 0-byte encrypted file: length > 0 at offset 0 fails with ErrSeekOutOfRange,
+	// while open-ended (length < 0) or length == 0 returns empty stream cleanly.
+	er0, _ := c.NewEncryptReader(bytes.NewReader(nil))
+	ct0, _ := io.ReadAll(er0)
+	if _, err := c.NewDecryptRangeReader(bytes.NewReader(ct0), 0, 1); !errors.Is(err, ErrSeekOutOfRange) {
+		t.Fatalf("0-byte file range(0,1) err = %v, want ErrSeekOutOfRange", err)
+	}
+	dr0, err := c.NewDecryptRangeReader(bytes.NewReader(ct0), 0, -1)
+	if err != nil {
+		t.Fatalf("0-byte file range(0,-1): %v", err)
+	}
+	if b, err := io.ReadAll(dr0); err != nil || len(b) != 0 {
+		t.Fatalf("0-byte file range(0,-1) read = (%d, %v), want (0, nil)", len(b), err)
+	}
+}
+
+type exactBoundaryErrReader struct {
+	data  []byte
+	err   error
+	reads int
+}
+
+func (r *exactBoundaryErrReader) Read(p []byte) (int, error) {
+	r.reads++
+	if r.reads == 1 {
+		n := copy(p, r.data)
+		return n, r.err
+	}
+	return 0, io.EOF
+}
+
+func TestStreamExactBlockBoundaryErrorPreserved(t *testing.T) {
+	c, _ := NewCipher(Options{Password: "pw", Salt: "salt"})
+	boom := errors.New("exact-block-io-failure")
+
+	// Exact BlockDataSize returned alongside an I/O error must not be swallowed.
+	src := &exactBoundaryErrReader{data: makePattern(BlockDataSize), err: boom}
+	er, err := c.NewEncryptReader(src)
+	if err != nil {
+		t.Fatalf("NewEncryptReader: %v", err)
+	}
+	if _, err := io.ReadAll(er); !errors.Is(err, boom) {
+		t.Fatalf("exact-block encrypt error = %v, want %v", err, boom)
+	}
+
+	// Exact BlockDataSize returned with io.EOF must not re-read a non-sticky reader.
+	nonSticky := &nonStickyEOFReader{chunks: [][]byte{makePattern(BlockDataSize), []byte("post-eof")}}
+	er2, err := c.NewEncryptReader(nonSticky)
+	if err != nil {
+		t.Fatalf("NewEncryptReader nonSticky: %v", err)
+	}
+	ct, err := io.ReadAll(er2)
+	if err != nil {
+		t.Fatalf("ReadAll enc: %v", err)
+	}
+	dr, err := c.NewDecryptReader(bytes.NewReader(ct))
+	if err != nil {
+		t.Fatalf("NewDecryptReader: %v", err)
+	}
+	got, err := io.ReadAll(dr)
+	if err != nil {
+		t.Fatalf("ReadAll dec: %v", err)
+	}
+	if len(got) != BlockDataSize {
+		t.Fatalf("got %d bytes, want %d", len(got), BlockDataSize)
+	}
+
+	// Exact BlockSize returned alongside an I/O error on decrypt must not be swallowed.
+	decSrc := io.MultiReader(
+		bytes.NewReader(ct[:c.HeaderSize()]),
+		&exactBoundaryErrReader{data: ct[c.HeaderSize():], err: boom},
+	)
+	dr2, err := c.NewDecryptReader(decSrc)
+	if err != nil {
+		t.Fatalf("NewDecryptReader exact boundary: %v", err)
+	}
+	if _, err := io.ReadAll(dr2); !errors.Is(err, boom) {
+		t.Fatalf("exact-block decrypt error = %v, want %v", err, boom)
+	}
 }
 
 func TestInspect(t *testing.T) {
