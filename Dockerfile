@@ -1,4 +1,4 @@
-FROM --platform=$BUILDPLATFORM docker.io/library/golang:alpine AS builder
+FROM --platform=$BUILDPLATFORM docker.io/library/golang:alpine AS builder-catstar-backup
 
 WORKDIR /src/app/catstar-backup
 COPY app/catstar-backup/go.mod app/catstar-backup/go.sum ./
@@ -17,14 +17,35 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     go build -ldflags="-s -w -X main.version=${VERSION} -X main.gitCommit=${COMMIT} -X main.buildDate=${BUILD_DATE}" \
     -o /out/catstar-backup ./cmd/catstar-backup
 
+FROM --platform=$BUILDPLATFORM docker.io/library/golang:alpine AS builder-rcrypt
+
+WORKDIR /src/app/rcrypt
+COPY app/rcrypt/go.mod app/rcrypt/go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod \
+    go mod download
+
+COPY app/rcrypt/ ./
+ARG TARGETOS TARGETARCH TARGETVARIANT
+ARG VERSION COMMIT BUILD_DATE
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 \
+    GOOS=${TARGETOS} \
+    GOARCH=${TARGETARCH} \
+    GOARM=${TARGETVARIANT#v} \
+    go build -ldflags="-s -w -X main.version=${VERSION} -X main.gitCommit=${COMMIT} -X main.buildDate=${BUILD_DATE}" \
+    -o /out/rcrypt ./cmd/rcrypt
+
 FROM gcr.io/distroless/static-debian13:latest AS distroless
-COPY --from=builder /out/catstar-backup /usr/local/bin/catstar-backup
+COPY --from=builder-catstar-backup /out/catstar-backup /usr/local/bin/catstar-backup
+COPY --from=builder-rcrypt /out/rcrypt /usr/local/bin/rcrypt
 
 FROM docker.io/library/debian:trixie-slim AS debian-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates openssh-client bash \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=builder /out/catstar-backup /usr/local/bin/catstar-backup
+COPY --from=builder-catstar-backup /out/catstar-backup /usr/local/bin/catstar-backup
+COPY --from=builder-rcrypt /out/rcrypt /usr/local/bin/rcrypt
 WORKDIR /app
 COPY . /app
 
@@ -39,7 +60,8 @@ RUN curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg -o /usr/share/keyr
 
 FROM docker.io/library/alpine:latest AS alpine-slim
 RUN apk add --no-cache ca-certificates openssh-client bash
-COPY --from=builder /out/catstar-backup /usr/local/bin/catstar-backup
+COPY --from=builder-catstar-backup /out/catstar-backup /usr/local/bin/catstar-backup
+COPY --from=builder-rcrypt /out/rcrypt /usr/local/bin/rcrypt
 WORKDIR /app
 COPY . /app
 
