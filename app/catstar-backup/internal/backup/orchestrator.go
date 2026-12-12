@@ -53,7 +53,10 @@ func NewOrchestrator(
 	}
 }
 
-// Run executes all configured engines sequentially, returning aggregated outcome metadata.
+// Run executes all configured engines sequentially and aggregates outcomes.
+// When multiple engines fail, the exit code follows last-fatal-wins (defaulting to 1
+// if no fatal engine reported a positive code); if only partial-success errors occur,
+// the last partial exit code is returned (defaulting to 3).
 func (orchestrator *Orchestrator) Run(ctx context.Context) RunResult {
 	orchestrator.logger.Info("Starting backup orchestration")
 

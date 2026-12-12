@@ -1,36 +1,53 @@
-# Catstar Backup
+# Backup Orchestrator
 
-Catstar Backup is a modernized, strongly-typed Go application designed to orchestrate system backups. It abstracts the execution of strategies like BTRFS snapshots, Restic uploads, and Tar streaming.
-
-This project evolved from a monolithic Bash script into a domain-driven Go project designed for reliability, concurrency, and observability.
+A strongly-typed Go backup orchestrator supporting Restic, BTRFS snapshot + Restic, and streaming Tar-over-SSH backup strategies with telemetry pings, failure notifications, and secret redaction.
 
 ## Architecture & Modules
 
-The application is structured following clean architecture principles to maximize testability and separation of concerns.
+* **`cmd/catstar-backup/`**: Entry point that loads YAML configuration, wires dependencies, handles signals, and exits with the aggregated status code.
+* **`internal/config/`**: Parses and strictly validates YAML configuration (`KnownFields`, `${VAR}` braced environment expansion with fail-closed unset-variable checks, unique job names, and strategy invariants).
+* **`internal/backup/`**:
+  * **`orchestrator.go`**: Executes configured backup jobs sequentially and aggregates outcomes.
+  * **`strategies/`**: Implements backup engines (`ResticEngine`, `BtrfsResticEngine`, `TarSSHEngine`, `TestEngine`) over an injectable `CommandFactory` / `Process` abstraction for safe unit testing.
+* **`internal/notify/`**: Dispatches notifications concurrently via a composite notifier (Telegram, Discord, Debug).
+* **`internal/observability/`**: Provides secret redaction (including URL-encoded repository passwords), memory-bounded log capture, hardened HTTP client construction, and telemetry start/end/upload calls.
+* **`internal/runner/`**: Coordinates end-to-end execution lifecycle, telemetry reporting, log upload fallback, and failure/summary notifications.
 
-* **`cmd/catstar-backup/`**: The main entry point. Bootstraps the application, parses configurations, wires dependencies, and triggers the orchestrator.
-* **`internal/config/`**: Strictly parses and validates system environment variables. Instead of checking configurations during backup execution, it fails fast on startup.
-* **`internal/backup/`**: Contains the core business logic.
-  * **`orchestrator.go`**: Manages the sequential/concurrent lifecycle of configured backup strategies and logs outputs.
-  * **`strategies/`**: Implements the execution engines (e.g., `BtrfsResticEngine`, `TarSSHEngine`). Uses a `CommandExecutor` interface to decouple shell commands from the execution logic, enabling destructive tests to run safely via mocks.
-* **`internal/notify/`**: Implements the Composite/Fan-Out pattern to dispatch notifications (Telegram, Discord, Debug) concurrently without blocking.
-* **`internal/observability/`**: Manages logging buffers and telemetry HTTP pings, breaking the hard coupling to `systemd/journalctl`.
+## Operational Semantics
 
-## Safe Unit Testing
+### Multi-Job Exit Codes
+All configured jobs execute sequentially even when an earlier job fails, and errors are aggregated via `errors.Join`. The final process exit code follows **last-fatal-wins**:
+* If one or more jobs fail fatally, the exit code is the last fatal job's positive exit code (or `1` if none reported a positive code).
+* If no fatal failures occurred and one or more Restic jobs returned exit code `3` (unreadable files, snapshot still saved and valid), the run is treated as partial success with exit code `3`.
+* Otherwise, the process exits `0`.
 
-To ensure safety when testing destructive backup strategies (like deleting BTRFS subvolumes), the application injects a `CommandExecutor` interface.
+### Nested BTRFS Subvolumes
+* **`restic` jobs** pass `--one-file-system` by default (`one_file_system: true`). Because Linux assigns nested BTRFS subvolumes a distinct `st_dev`, Restic skips their contents unless `one_file_system: false` is set or each nested subvolume is configured as its own job.
+* **`btrfs_restic` jobs** rely on `btrfs subvolume snapshot -r`, which by kernel design does not snapshot nested subvolumes (nested mount points appear as empty directories inside the snapshot). Configure each subvolume explicitly under `btrfs_restic.subvolumes` to include its contents.
 
-In production, the `DefaultCommandExecutor` runs actual `exec.CommandContext` system calls. In tests, the `MockCommandExecutor` merely records the CLI command that *would* have been run and returns a predetermined success/failure, preventing any actual modifications to the host filesystem.
+### Restoring `tar_ssh` Archives
+`tar_ssh` streams `tar | zstd | openssl enc -<cipher> -pbkdf2 -salt | ssh`.
 
-To run the full suite securely:
+Restore current archives (`-pbkdf2`):
 ```bash
-cd app/catstar-backup
-go test ./... -v
+openssl enc -d -aes-256-cbc -pbkdf2 -salt -in backup.tar.zst.enc \
+  | zstd -d \
+  | tar -xpf - -C /restore/target
 ```
 
-## Compilation
+Restore legacy archives created without `-pbkdf2` (replace cipher to match; add `-md md5` if the archive was created with OpenSSL < 1.1.0 and decrypted on OpenSSL 1.1.1+/3.x):
+```bash
+openssl enc -d -aes-256-cbc -salt -in legacy-backup.tar.zst.enc \
+  | zstd -d \
+  | tar -xpf - -C /restore/target
+```
+
+## Testing & Build
+
+All destructive strategies use `MockCommandFactory` in unit tests so tests never touch host subvolumes or remote servers.
 
 ```bash
 cd app/catstar-backup
+go test -race ./...
 go build -o bin/catstar-backup ./cmd/catstar-backup
 ```
