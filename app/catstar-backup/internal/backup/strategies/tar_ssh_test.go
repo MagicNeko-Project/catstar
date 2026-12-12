@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -280,11 +281,56 @@ func TestTarSSHPipeline_CustomTimestampFormatAndNewlineRejection(t *testing.T) {
 	}
 }
 
-func writeExecutableScript(t *testing.T, dir, name, body string) {
+func TestMain(m *testing.M) {
+	switch os.Getenv("TAR_SSH_HELPER_MODE") {
+	case "passthrough":
+		if _, err := io.CopyBuffer(os.Stdout, os.Stdin, make([]byte, 4096)); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	case "sink":
+		if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	case "write_file":
+		outPath := os.Getenv("TAR_SSH_HELPER_OUT")
+		f, err := os.Create(outPath)
+		if err != nil {
+			os.Exit(1)
+		}
+		_, copyErr := io.Copy(f, os.Stdin)
+		closeErr := f.Close()
+		if copyErr != nil || closeErr != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	case "prefix_exit":
+		_, _ = io.CopyN(io.Discard, os.Stdin, 1024)
+		code, _ := strconv.Atoi(os.Getenv("TAR_SSH_HELPER_EXIT"))
+		os.Exit(code)
+	}
+	os.Exit(m.Run())
+}
+
+func writeHelperStub(t *testing.T, dir, name, mode string, extraEnv ...string) {
 	t.Helper()
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatalf("failed resolving test binary path: %v", err)
+	}
+	envParts := []string{"TAR_SSH_HELPER_MODE=" + shellQuote(mode)}
+	for _, kv := range extraEnv {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			t.Fatalf("invalid env entry %q", kv)
+		}
+		envParts = append(envParts, k+"="+shellQuote(v))
+	}
+	body := fmt.Sprintf("exec env %s %s", strings.Join(envParts, " "), shellQuote(testBin))
 	scriptPath := filepath.Join(dir, name)
 	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
-		t.Fatalf("failed writing script %s: %v", name, err)
+		t.Fatalf("failed writing helper stub %s: %v", name, err)
 	}
 }
 
@@ -324,14 +370,15 @@ func TestTarSSHPipeline_DownstreamCleanEarlyExit_RealProcesses(t *testing.T) {
 		for _, earlyStage := range stages {
 			t.Run(fmt.Sprintf("%s_%s_early_exit", sz.name, earlyStage), func(t *testing.T) {
 				fakeBin := t.TempDir()
-				// Pass-through zstd and ssh stubs unless overridden as the early-exiting stage.
-				writeExecutableScript(t, fakeBin, "zstd", "exec cat")
-				writeExecutableScript(t, fakeBin, "ssh", "exec cat > /dev/null")
-				writeExecutableScript(t, fakeBin, earlyStage, "head -c 1024 > /dev/null\nexit 0")
+				// Use hermetic Go helper stubs rather than host coreutils (e.g., Ubuntu 26.04's
+				// uutils cat exits 0 on EPIPE, which would mask pipe-closure propagation).
+				writeHelperStub(t, fakeBin, "zstd", "passthrough")
+				writeHelperStub(t, fakeBin, "ssh", "sink")
+				writeHelperStub(t, fakeBin, earlyStage, "prefix_exit", "TAR_SSH_HELPER_EXIT=0")
 
 				t.Setenv("PATH", fakeBin+":"+os.Getenv("PATH"))
 
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
 
 				cfg := getTarSSHJobConfig()
@@ -360,11 +407,11 @@ func TestTarSSHPipeline_DownstreamNonZeroExitPreservesExitCode_RealProcesses(t *
 
 	srcDir := makeRandomSourceDir(t, 2*1024*1024)
 	fakeBin := t.TempDir()
-	writeExecutableScript(t, fakeBin, "zstd", "exec cat")
-	writeExecutableScript(t, fakeBin, "ssh", "head -c 1024 > /dev/null\nexit 255")
+	writeHelperStub(t, fakeBin, "zstd", "passthrough")
+	writeHelperStub(t, fakeBin, "ssh", "prefix_exit", "TAR_SSH_HELPER_EXIT=255")
 	t.Setenv("PATH", fakeBin+":"+os.Getenv("PATH"))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	cfg := getTarSSHJobConfig()
@@ -394,11 +441,11 @@ func TestTarSSHPipeline_RealHappyPath_RoundTrip(t *testing.T) {
 	outFile := filepath.Join(t.TempDir(), "backup.tar.enc")
 
 	fakeBin := t.TempDir()
-	writeExecutableScript(t, fakeBin, "zstd", "exec cat")
-	writeExecutableScript(t, fakeBin, "ssh", fmt.Sprintf("exec cat > %s", shellQuote(outFile)))
+	writeHelperStub(t, fakeBin, "zstd", "passthrough")
+	writeHelperStub(t, fakeBin, "ssh", "write_file", "TAR_SSH_HELPER_OUT="+outFile)
 	t.Setenv("PATH", fakeBin+":"+os.Getenv("PATH"))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	cfg := getTarSSHJobConfig()
