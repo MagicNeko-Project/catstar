@@ -134,3 +134,41 @@ func TestDefaultCommandFactory_WaitDelayBoundsEscapedGrandchild(t *testing.T) {
 		t.Errorf("Wait() exceeded WaitDelay bound: %v", elapsed)
 	}
 }
+
+func TestSlogWriter_BoundsLongLinesAndCRLFBoundary(t *testing.T) {
+	var out strings.Builder
+	logger := slog.New(slog.NewTextHandler(&out, nil))
+	w := newBoundedSlogWriter(logger, slog.LevelWarn, "noisy", 64)
+
+	// Exact 64-byte line with CRLF should NOT be marked truncated.
+	exactLine := strings.Repeat("A", 64) + "\r\n"
+	if _, err := w.Write([]byte(exactLine)); err != nil {
+		t.Fatalf("Write exact CRLF line failed: %v", err)
+	}
+	if strings.Contains(out.String(), slogLineTruncatedSuffix) {
+		t.Fatalf("exact maxLine CRLF line was falsely truncated: %s", out.String())
+	}
+
+	out.Reset()
+	chunk := []byte(strings.Repeat("X", 64*1024))
+	// Simulate 50 MiB of newline-less output followed by a normal line.
+	for i := 0; i < 800; i++ {
+		n, err := w.Write(chunk)
+		if err != nil || n != len(chunk) {
+			t.Fatalf("Write failed: n=%d err=%v", n, err)
+		}
+	}
+	_, _ = w.Write([]byte("\nafter-flood-ok\n"))
+	w.Flush()
+
+	logged := out.String()
+	if !strings.Contains(logged, slogLineTruncatedSuffix) {
+		t.Fatalf("expected visible truncation marker in output, got: %s", logged)
+	}
+	if !strings.Contains(logged, "after-flood-ok") {
+		t.Fatalf("expected normal line after oversized line to be logged, got: %s", logged)
+	}
+	if len(logged) > 1024 {
+		t.Fatalf("expected bounded logged output, got %d bytes", len(logged))
+	}
+}

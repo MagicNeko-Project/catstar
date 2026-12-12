@@ -151,33 +151,82 @@ func runSimpleCommand(
 	return err
 }
 
+const (
+	maxSlogLineBytes        = 64 * 1024
+	slogLineTruncatedSuffix = " ... [truncated]"
+)
+
 type slogWriter struct {
-	mutex  sync.Mutex
-	logger *slog.Logger
-	level  slog.Level
-	prefix string
-	buf    bytes.Buffer
+	mutex     sync.Mutex
+	logger    *slog.Logger
+	level     slog.Level
+	prefix    string
+	maxLine   int
+	buf       bytes.Buffer
+	truncated bool
 }
 
 func newSlogWriter(logger *slog.Logger, level slog.Level, prefix string) *slogWriter {
-	return &slogWriter{logger: logger, level: level, prefix: prefix}
+	return newBoundedSlogWriter(logger, level, prefix, maxSlogLineBytes)
+}
+
+func newBoundedSlogWriter(logger *slog.Logger, level slog.Level, prefix string, maxLine int) *slogWriter {
+	if maxLine <= 0 {
+		maxLine = maxSlogLineBytes
+	}
+	return &slogWriter{logger: logger, level: level, prefix: prefix, maxLine: maxLine}
+}
+
+func (writer *slogWriter) emitLocked() {
+	if writer.buf.Len() == 0 && !writer.truncated {
+		return
+	}
+	line := strings.TrimRight(writer.buf.String(), "\r")
+	if writer.truncated {
+		line += slogLineTruncatedSuffix
+	}
+	writer.buf.Reset()
+	writer.truncated = false
+	if line != "" {
+		writer.logger.Log(context.Background(), writer.level, "Process Output", "command", writer.prefix, "output", line)
+	}
 }
 
 func (writer *slogWriter) Write(payload []byte) (int, error) {
 	writer.mutex.Lock()
 	defer writer.mutex.Unlock()
 
-	writer.buf.Write(payload)
-	for {
-		data := writer.buf.Bytes()
-		newlineIdx := bytes.IndexByte(data, '\n')
-		if newlineIdx < 0 {
-			break
+	rem := payload
+	for len(rem) > 0 {
+		nl := bytes.IndexByte(rem, '\n')
+		segment := rem
+		hasNewline := false
+		if nl >= 0 {
+			segment = rem[:nl]
+			hasNewline = true
+			// Ignore a single trailing CR on CRLF line endings before applying the byte cap.
+			if len(segment) > 0 && segment[len(segment)-1] == '\r' {
+				segment = segment[:len(segment)-1]
+			}
 		}
-		line := strings.TrimRight(string(data[:newlineIdx]), "\r")
-		writer.buf.Next(newlineIdx + 1)
-		if line != "" {
-			writer.logger.Log(context.Background(), writer.level, "Process Output", "command", writer.prefix, "output", line)
+
+		if !writer.truncated {
+			space := writer.maxLine - writer.buf.Len()
+			if len(segment) > space {
+				if space > 0 {
+					writer.buf.Write(segment[:space])
+				}
+				writer.truncated = true
+			} else {
+				writer.buf.Write(segment)
+			}
+		}
+
+		if hasNewline {
+			writer.emitLocked()
+			rem = rem[nl+1:]
+		} else {
+			break
 		}
 	}
 	return len(payload), nil
@@ -186,13 +235,5 @@ func (writer *slogWriter) Write(payload []byte) (int, error) {
 func (writer *slogWriter) Flush() {
 	writer.mutex.Lock()
 	defer writer.mutex.Unlock()
-
-	if writer.buf.Len() == 0 {
-		return
-	}
-	line := strings.TrimRight(writer.buf.String(), "\r\n")
-	writer.buf.Reset()
-	if line != "" {
-		writer.logger.Log(context.Background(), writer.level, "Process Output", "command", writer.prefix, "output", line)
-	}
+	writer.emitLocked()
 }

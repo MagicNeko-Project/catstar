@@ -246,3 +246,27 @@ func TestTelemetry_SanitizesPingErrorsAndRedactsEscapedSlog(t *testing.T) {
 		}
 	}
 }
+
+func TestBoundedLogBuffer_RetainsHeadTailAndMarker(t *testing.T) {
+	buf := NewBoundedLogBuffer(100) // headCap=25, tailCap=75
+	headPart := strings.Repeat("H", 25)
+	middlePart := strings.Repeat("M", 500)
+	tailPart := strings.Repeat("T", 75)
+
+	_, _ = buf.Write([]byte(headPart))
+	for i := 0; i < 10; i++ {
+		_, _ = buf.Write([]byte(middlePart[:50]))
+	}
+	_, _ = buf.Write([]byte(tailPart))
+
+	got := buf.String()
+	if !strings.HasPrefix(got, headPart) {
+		t.Fatalf("expected head preserved, got: %q", got)
+	}
+	if !strings.HasSuffix(got, tailPart) {
+		t.Fatalf("expected tail preserved, got: %q", got)
+	}
+	if !strings.Contains(got, "500 bytes omitted") {
+		t.Fatalf("expected explicit truncation marker for 500 omitted bytes, got: %q", got)
+	}
+}

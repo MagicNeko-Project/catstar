@@ -20,9 +20,10 @@ import (
 )
 
 const (
-	maxUploadResponseBytes = 4096
-	maxHTTPRedirects       = 10
-	redactedPlaceholder    = "[REDACTED]"
+	maxUploadResponseBytes   = 4096
+	maxHTTPRedirects         = 10
+	defaultMaxLogBufferBytes = 1024 * 1024 // 1 MiB
+	redactedPlaceholder      = "[REDACTED]"
 )
 
 // SanitizeRequestError strips the request URL from *url.Error so secret-bearing
@@ -179,26 +180,108 @@ func NewHardenedHTTPClient(timeout time.Duration) *http.Client {
 	}
 }
 
-// LogBuffer is a thread-safe in-memory buffer that captures log output.
+// LogBuffer is a thread-safe, memory-bounded buffer that retains both the
+// beginning (head) and most recent (tail) log output when capacity is exceeded,
+// inserting an explicit truncation marker in String().
 type LogBuffer struct {
-	mutex  sync.Mutex
-	buffer bytes.Buffer
+	mutex     sync.Mutex
+	headCap   int
+	tailCap   int
+	head      []byte
+	tail      []byte
+	tailStart int
+	tailLen   int
+	dropped   int64
 }
 
 func NewLogBuffer() *LogBuffer {
-	return &LogBuffer{}
+	return NewBoundedLogBuffer(defaultMaxLogBufferBytes)
+}
+
+func NewBoundedLogBuffer(maxBytes int) *LogBuffer {
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxLogBufferBytes
+	}
+	headCap := maxBytes / 4
+	return &LogBuffer{
+		headCap: headCap,
+		tailCap: maxBytes - headCap,
+	}
 }
 
 func (logBuffer *LogBuffer) Write(payload []byte) (int, error) {
 	logBuffer.mutex.Lock()
 	defer logBuffer.mutex.Unlock()
-	return logBuffer.buffer.Write(payload)
+
+	rem := payload
+	if len(logBuffer.head) < logBuffer.headCap {
+		space := logBuffer.headCap - len(logBuffer.head)
+		take := min(space, len(rem))
+		logBuffer.head = append(logBuffer.head, rem[:take]...)
+		rem = rem[take:]
+	}
+
+	if len(rem) == 0 || logBuffer.tailCap == 0 {
+		logBuffer.dropped += int64(len(rem))
+		return len(payload), nil
+	}
+
+	if logBuffer.tail == nil {
+		logBuffer.tail = make([]byte, logBuffer.tailCap)
+	}
+
+	if len(rem) >= logBuffer.tailCap {
+		overflow := len(rem) - logBuffer.tailCap
+		logBuffer.dropped += int64(logBuffer.tailLen) + int64(overflow)
+		copy(logBuffer.tail, rem[overflow:])
+		logBuffer.tailStart = 0
+		logBuffer.tailLen = logBuffer.tailCap
+		return len(payload), nil
+	}
+
+	for len(rem) > 0 {
+		writePos := (logBuffer.tailStart + logBuffer.tailLen) % logBuffer.tailCap
+		contiguous := logBuffer.tailCap - writePos
+		chunk := min(contiguous, len(rem))
+		copy(logBuffer.tail[writePos:writePos+chunk], rem[:chunk])
+
+		free := logBuffer.tailCap - logBuffer.tailLen
+		if chunk > free {
+			overwritten := chunk - free
+			logBuffer.tailStart = (logBuffer.tailStart + overwritten) % logBuffer.tailCap
+			logBuffer.tailLen = logBuffer.tailCap
+			logBuffer.dropped += int64(overwritten)
+		} else {
+			logBuffer.tailLen += chunk
+		}
+		rem = rem[chunk:]
+	}
+
+	return len(payload), nil
 }
 
 func (logBuffer *LogBuffer) String() string {
 	logBuffer.mutex.Lock()
 	defer logBuffer.mutex.Unlock()
-	return logBuffer.buffer.String()
+
+	var out strings.Builder
+	extra := 0
+	if logBuffer.dropped > 0 {
+		extra = 64
+	}
+	out.Grow(len(logBuffer.head) + logBuffer.tailLen + extra)
+	out.Write(logBuffer.head)
+	if logBuffer.dropped > 0 {
+		fmt.Fprintf(&out, "\n... [log truncated: %d bytes omitted] ...\n", logBuffer.dropped)
+	}
+	if logBuffer.tailLen > 0 {
+		firstLen := min(logBuffer.tailLen, logBuffer.tailCap-logBuffer.tailStart)
+		out.Write(logBuffer.tail[logBuffer.tailStart : logBuffer.tailStart+firstLen])
+		if rest := logBuffer.tailLen - firstLen; rest > 0 {
+			out.Write(logBuffer.tail[:rest])
+		}
+	}
+	return out.String()
 }
 
 // HTTPDoer abstracts HTTP client transport for testing.
