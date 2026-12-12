@@ -26,7 +26,7 @@ All configured jobs execute sequentially even when an earlier job fails, and err
 * **`btrfs_restic` jobs** rely on `btrfs subvolume snapshot -r`, which by kernel design does not snapshot nested subvolumes (nested mount points appear as empty directories inside the snapshot). Configure each subvolume explicitly under `btrfs_restic.subvolumes` to include its contents.
 
 ### Restoring `tar_ssh` Archives
-`tar_ssh` streams `tar | zstd | openssl enc -<cipher> -pbkdf2 -salt | ssh`.
+`tar_ssh` streams `tar | in-process zstd | openssl enc -<cipher> -pbkdf2 -salt | ssh`.
 
 Restore current archives (`-pbkdf2`):
 ```bash

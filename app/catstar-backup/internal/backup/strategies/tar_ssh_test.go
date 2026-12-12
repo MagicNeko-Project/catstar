@@ -1,6 +1,8 @@
 package strategies
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -16,6 +18,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 
 	"github.com/MagicNeko-Project/catstar-backup/internal/clock"
 	"github.com/MagicNeko-Project/catstar-backup/internal/config"
@@ -35,20 +39,25 @@ func getTarSSHJobConfig() *config.TarSSHConfig {
 	}
 }
 
+func decompressZstd(t *testing.T, compressed []byte) []byte {
+	t.Helper()
+	dec, err := zstd.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		t.Fatalf("failed creating zstd reader: %v", err)
+	}
+	defer dec.Close()
+	out, err := io.ReadAll(dec)
+	if err != nil {
+		t.Fatalf("failed decompressing zstd stream: %v", err)
+	}
+	return out
+}
+
 func TestTarSSHPipeline_DataFlow(t *testing.T) {
 	mockFactory := NewMockCommandFactory()
 
 	mockFactory.CustomHandlers["tar"] = func(process *MockProcess) error {
 		_, err := process.Stdout.Write([]byte("original-data"))
-		return err
-	}
-
-	mockFactory.CustomHandlers["zstd"] = func(process *MockProcess) error {
-		data, err := io.ReadAll(process.Stdin)
-		if err != nil {
-			return err
-		}
-		_, err = process.Stdout.Write([]byte(string(data) + "-zstd"))
 		return err
 	}
 
@@ -64,11 +73,11 @@ func TestTarSSHPipeline_DataFlow(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		_, err = process.Stdout.Write([]byte(string(data) + "-encrypted"))
+		_, err = process.Stdout.Write(append(data, []byte("-encrypted")...))
 		return err
 	}
 
-	var sshInputData string
+	var sshInputData []byte
 	var sshInputMutex sync.Mutex
 	mockFactory.CustomHandlers["ssh"] = func(process *MockProcess) error {
 		data, err := io.ReadAll(process.Stdin)
@@ -76,7 +85,7 @@ func TestTarSSHPipeline_DataFlow(t *testing.T) {
 			return err
 		}
 		sshInputMutex.Lock()
-		sshInputData = string(data)
+		sshInputData = data
 		sshInputMutex.Unlock()
 		return nil
 	}
@@ -91,8 +100,8 @@ func TestTarSSHPipeline_DataFlow(t *testing.T) {
 		t.Fatalf("pipeline execution failed: %v", err)
 	}
 
-	if len(mockFactory.Processes) != 4 {
-		t.Fatalf("expected 4 processes, got %d", len(mockFactory.Processes))
+	if len(mockFactory.Processes) != 3 {
+		t.Fatalf("expected 3 processes (tar, openssl, ssh), got %d", len(mockFactory.Processes))
 	}
 
 	var opensslProcess *MockProcess
@@ -125,9 +134,12 @@ func TestTarSSHPipeline_DataFlow(t *testing.T) {
 	finalData := sshInputData
 	sshInputMutex.Unlock()
 
-	expectedData := "original-data-zstd-encrypted"
-	if finalData != expectedData {
-		t.Errorf("expected final streaming data %q, got %q", expectedData, finalData)
+	if !bytes.HasSuffix(finalData, []byte("-encrypted")) {
+		t.Fatalf("expected ssh input to carry openssl marker suffix, got %d bytes", len(finalData))
+	}
+	decompressed := decompressZstd(t, bytes.TrimSuffix(finalData, []byte("-encrypted")))
+	if string(decompressed) != "original-data" {
+		t.Errorf("expected decompressed streaming data %q, got %q", "original-data", string(decompressed))
 	}
 
 	if sshProcess == nil {
@@ -161,7 +173,6 @@ func TestTarSSHPipeline_ExitStatusPolicy(t *testing.T) {
 	}{
 		{name: "tar files changed while reading is a warning", failingCommand: "tar", exitCode: 1, expectFailure: false},
 		{name: "tar fatal error fails the pipeline", failingCommand: "tar", exitCode: 2, expectFailure: true},
-		{name: "zstd exit 1 fails the pipeline", failingCommand: "zstd", exitCode: 1, expectFailure: true},
 		{name: "openssl exit 1 fails the pipeline", failingCommand: "openssl", exitCode: 1, expectFailure: true},
 		{name: "ssh exit 1 fails the pipeline", failingCommand: "ssh", exitCode: 1, expectFailure: true},
 	}
@@ -283,11 +294,6 @@ func TestTarSSHPipeline_CustomTimestampFormatAndNewlineRejection(t *testing.T) {
 
 func TestMain(m *testing.M) {
 	switch os.Getenv("TAR_SSH_HELPER_MODE") {
-	case "passthrough":
-		if _, err := io.CopyBuffer(os.Stdout, os.Stdin, make([]byte, 4096)); err != nil {
-			os.Exit(1)
-		}
-		os.Exit(0)
 	case "sink":
 		if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
 			os.Exit(1)
@@ -334,7 +340,7 @@ func writeHelperStub(t *testing.T, dir, name, mode string, extraEnv ...string) {
 	}
 }
 
-func makeRandomSourceDir(t *testing.T, sizeBytes int) string {
+func makeRandomSourceDir(t *testing.T, sizeBytes int) (string, []byte) {
 	t.Helper()
 	dir := t.TempDir()
 	buf := make([]byte, sizeBytes)
@@ -344,7 +350,7 @@ func makeRandomSourceDir(t *testing.T, sizeBytes int) string {
 	if err := os.WriteFile(filepath.Join(dir, "payload.bin"), buf, 0o600); err != nil {
 		t.Fatalf("failed writing payload: %v", err)
 	}
-	return dir
+	return dir, buf
 }
 
 func TestTarSSHPipeline_DownstreamCleanEarlyExit_RealProcesses(t *testing.T) {
@@ -363,16 +369,13 @@ func TestTarSSHPipeline_DownstreamCleanEarlyExit_RealProcesses(t *testing.T) {
 		{name: "2MiB", bytes: 2 * 1024 * 1024},
 	}
 
-	stages := []string{"zstd", "openssl", "ssh"}
+	stages := []string{"openssl", "ssh"}
 
 	for _, sz := range sizes {
-		srcDir := makeRandomSourceDir(t, sz.bytes)
+		srcDir, _ := makeRandomSourceDir(t, sz.bytes)
 		for _, earlyStage := range stages {
 			t.Run(fmt.Sprintf("%s_%s_early_exit", sz.name, earlyStage), func(t *testing.T) {
 				fakeBin := t.TempDir()
-				// Use hermetic Go helper stubs rather than host coreutils (e.g., Ubuntu 26.04's
-				// uutils cat exits 0 on EPIPE, which would mask pipe-closure propagation).
-				writeHelperStub(t, fakeBin, "zstd", "passthrough")
 				writeHelperStub(t, fakeBin, "ssh", "sink")
 				writeHelperStub(t, fakeBin, earlyStage, "prefix_exit", "TAR_SSH_HELPER_EXIT=0")
 
@@ -405,9 +408,8 @@ func TestTarSSHPipeline_DownstreamNonZeroExitPreservesExitCode_RealProcesses(t *
 		t.Skip("openssl not available")
 	}
 
-	srcDir := makeRandomSourceDir(t, 2*1024*1024)
+	srcDir, _ := makeRandomSourceDir(t, 2*1024*1024)
 	fakeBin := t.TempDir()
-	writeHelperStub(t, fakeBin, "zstd", "passthrough")
 	writeHelperStub(t, fakeBin, "ssh", "prefix_exit", "TAR_SSH_HELPER_EXIT=255")
 	t.Setenv("PATH", fakeBin+":"+os.Getenv("PATH"))
 
@@ -437,11 +439,10 @@ func TestTarSSHPipeline_RealHappyPath_RoundTrip(t *testing.T) {
 		t.Skip("openssl not available")
 	}
 
-	srcDir := makeRandomSourceDir(t, 256*1024)
-	outFile := filepath.Join(t.TempDir(), "backup.tar.enc")
+	srcDir, wantPayload := makeRandomSourceDir(t, 256*1024)
+	outFile := filepath.Join(t.TempDir(), "backup.tar.zst.enc")
 
 	fakeBin := t.TempDir()
-	writeHelperStub(t, fakeBin, "zstd", "passthrough")
 	writeHelperStub(t, fakeBin, "ssh", "write_file", "TAR_SSH_HELPER_OUT="+outFile)
 	t.Setenv("PATH", fakeBin+":"+os.Getenv("PATH"))
 
@@ -456,15 +457,38 @@ func TestTarSSHPipeline_RealHappyPath_RoundTrip(t *testing.T) {
 		t.Fatalf("real happy-path pipeline failed: %v", err)
 	}
 
-	// Decrypt with openssl -pbkdf2 and inspect tar listing to prove archive integrity.
+	// Decrypt with openssl -pbkdf2, decompress real Zstd frame, and verify exact payload bytes.
 	decCmd := exec.Command("openssl", "enc", "-d", "-"+cfg.OpenSSLType, "-pbkdf2", "-salt", "-pass", "env:CATSTAR_SSL_PASS", "-in", outFile)
 	decCmd.Env = append(os.Environ(), "CATSTAR_SSL_PASS="+cfg.OpenSSLPassword)
-	tarBytes, err := decCmd.Output()
+	zstBytes, err := decCmd.Output()
 	if err != nil {
 		t.Fatalf("failed to decrypt output archive: %v", err)
 	}
-	if !strings.Contains(string(tarBytes), "payload.bin") {
-		t.Fatalf("decrypted tar stream missing payload.bin header")
+	tarBytes := decompressZstd(t, zstBytes)
+
+	tr := tar.NewReader(bytes.NewReader(tarBytes))
+	found := false
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("failed reading decrypted/decompressed tar stream: %v", err)
+		}
+		if filepath.Base(hdr.Name) == "payload.bin" {
+			gotPayload, err := io.ReadAll(tr)
+			if err != nil {
+				t.Fatalf("failed reading payload.bin from tar: %v", err)
+			}
+			if !bytes.Equal(gotPayload, wantPayload) {
+				t.Fatalf("restored payload.bin mismatch: got %d bytes, want %d bytes", len(gotPayload), len(wantPayload))
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("decrypted/decompressed tar stream missing payload.bin")
 	}
 }
 
@@ -486,5 +510,50 @@ func TestTarSSHPipeline_MockDownstreamEarlyExitFails(t *testing.T) {
 	engine := NewTarSSHEngine("tar_mock_early", getTarSSHJobConfig(), discardLogger(), mockFactory, clock.NewMockClock(time.Unix(0, 0)))
 	if err := engine.Execute(context.Background()); err == nil {
 		t.Fatal("expected pipeline failure when downstream mock exits 0 before reading stdin")
+	}
+}
+
+func TestTarSSHPipeline_MockOpenSSLFailsWithoutDrainingBackpressure(t *testing.T) {
+	mockFactory := NewMockCommandFactory()
+	payload := make([]byte, 256*1024)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatalf("failed generating random payload: %v", err)
+	}
+
+	mockFactory.CustomHandlers["tar"] = func(process *MockProcess) error {
+		_, err := process.Stdout.Write(payload)
+		return err
+	}
+	mockFactory.CustomHandlers["openssl"] = func(process *MockProcess) error {
+		// Exit non-zero immediately without reading stdin to exercise backpressure
+		// and cancellation unblocking through in-process zstd.
+		return processExitError{code: 1}
+	}
+
+	engine := NewTarSSHEngine("tar_mock_bp", getTarSSHJobConfig(), discardLogger(), mockFactory, clock.NewMockClock(time.Unix(0, 0)))
+	err := engine.Execute(context.Background())
+	if err == nil {
+		t.Fatal("expected failure when openssl exits 1 without draining stdin")
+	}
+	var exitStatus interface{ ExitCode() int }
+	if !errors.As(err, &exitStatus) || exitStatus.ExitCode() != 1 {
+		t.Fatalf("expected openssl exit code 1 to be preserved, got: %v", err)
+	}
+}
+
+func TestTarSSHPipeline_TarExit1DoesNotMaskZstdWriteError(t *testing.T) {
+	mockFactory := NewMockCommandFactory()
+	mockFactory.CustomHandlers["tar"] = func(process *MockProcess) error {
+		_, _ = process.Stdout.Write([]byte("live-file-changed-payload"))
+		return processExitError{code: tarExitCodeFilesChanged}
+	}
+	mockFactory.CustomHandlers["openssl"] = func(process *MockProcess) error {
+		// Exit 0 early without reading stdin so zstdEncoder.Close() fails writing to sslIn.
+		return nil
+	}
+
+	engine := NewTarSSHEngine("tar_warn_epipe", getTarSSHJobConfig(), discardLogger(), mockFactory, clock.NewMockClock(time.Unix(0, 0)))
+	if err := engine.Execute(context.Background()); err == nil {
+		t.Fatal("expected zstd write failure when openssl exited 0 early even though tar exited 1")
 	}
 }

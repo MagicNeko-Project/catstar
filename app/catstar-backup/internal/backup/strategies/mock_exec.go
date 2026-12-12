@@ -58,11 +58,6 @@ func (factory *MockCommandFactory) Create(ctx context.Context, commandName strin
 					_, _ = mockProcess.Stdout.Write([]byte("mock-tar-data"))
 				}
 			}
-			if mockProcess.Name == "zstd" {
-				if mockProcess.Stdout != nil {
-					_, _ = mockProcess.Stdout.Write([]byte("mock-tar-data-zstd"))
-				}
-			}
 			if mockProcess.Name == "openssl" {
 				if mockProcess.Stdout != nil {
 					_, _ = mockProcess.Stdout.Write([]byte("mock-tar-data-encrypted"))

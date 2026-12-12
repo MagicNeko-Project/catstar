@@ -4,6 +4,7 @@ go 1.27
 
 require (
 	github.com/go-playground/validator/v10 v10.30.3
+	github.com/klauspost/compress v1.20.5
 	gopkg.in/yaml.v3 v3.0.1
 )
 

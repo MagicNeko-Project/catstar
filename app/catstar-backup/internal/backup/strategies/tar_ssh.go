@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/klauspost/compress/zstd"
+
 	"github.com/MagicNeko-Project/catstar-backup/internal/clock"
 	"github.com/MagicNeko-Project/catstar-backup/internal/config"
 )
@@ -35,7 +37,7 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// TarSSHEngine runs a streaming backup pipeline: tar | zstd | openssl | ssh.
+// TarSSHEngine runs a streaming backup pipeline: tar | in-process zstd | openssl | ssh.
 type TarSSHEngine struct {
 	jobName        string
 	config         *config.TarSSHConfig
@@ -80,101 +82,158 @@ func (engine *TarSSHEngine) Execute(ctx context.Context) error {
 	defer cancelPipeline()
 
 	tarCommand := engine.commandFactory.Create(pipelineCtx, "tar", "-cp", "--one-file-system", "--", engine.config.Target)
-	zstdCommand := engine.commandFactory.Create(pipelineCtx, "zstd")
 	sslCommand := engine.commandFactory.Create(pipelineCtx, "openssl", "enc", "-"+engine.config.OpenSSLType, "-pbkdf2", "-salt", "-pass", "env:CATSTAR_SSL_PASS")
 	sshCommand := engine.commandFactory.Create(pipelineCtx, "ssh", "-T", "-o", "BatchMode=yes", "--", engine.config.SSHServer, "cat > "+shellQuote(targetFileName))
 
 	sslCommand.SetEnv(append(os.Environ(), "CATSTAR_SSL_PASS="+engine.config.OpenSSLPassword))
 
-	type stage struct {
-		name      string
-		process   Process
-		stderr    *slogWriter
-		isTarStep bool
+	sslIn, err := engine.commandFactory.CreatePipe()
+	if err != nil {
+		return fmt.Errorf("failed to create zstd -> openssl pipe: %w", err)
 	}
-	stages := []stage{
-		{name: "tar", process: tarCommand, isTarStep: true},
-		{name: "zstd", process: zstdCommand},
-		{name: "openssl", process: sslCommand},
-		{name: "ssh", process: sshCommand},
+	sshIn, err := engine.commandFactory.CreatePipe()
+	if err != nil {
+		_ = sslIn.Reader.Close()
+		_ = sslIn.Writer.Close()
+		return fmt.Errorf("failed to create openssl -> ssh pipe: %w", err)
 	}
 
-	linkCount := len(stages) - 1
-	pipes := make([]PipePair, linkCount)
 	closeRemainingPipes := func() {
-		for i := range pipes {
-			if pipes[i].Writer != nil {
-				_ = pipes[i].Writer.Close()
-				pipes[i].Writer = nil
+		for _, p := range []*PipePair{&sslIn, &sshIn} {
+			if p.Writer != nil {
+				_ = p.Writer.Close()
+				p.Writer = nil
 			}
-			if pipes[i].Reader != nil {
-				_ = pipes[i].Reader.Close()
-				pipes[i].Reader = nil
+			if p.Reader != nil {
+				_ = p.Reader.Close()
+				p.Reader = nil
 			}
 		}
 	}
 
-	for i := 0; i < linkCount; i++ {
-		pair, err := engine.commandFactory.CreatePipe()
-		if err != nil {
-			closeRemainingPipes()
-			return fmt.Errorf("failed to create %s -> %s pipe: %w", stages[i].name, stages[i+1].name, err)
-		}
-		pipes[i] = pair
-		stages[i].process.SetStdout(pair.Writer)
-		stages[i+1].process.SetStdin(pair.Reader)
+	// Synchronous single-threaded encoding avoids background encoder goroutines,
+	// keeping early-abort paths leak-free and RSS bounded regardless of host CPU count.
+	zstdEncoder, err := zstd.NewWriter(sslIn.Writer, zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		closeRemainingPipes()
+		return fmt.Errorf("failed to create zstd encoder: %w", err)
 	}
 
-	for i := range stages {
-		stages[i].stderr = newSlogWriter(engine.logger, slog.LevelWarn, stages[i].name)
-		stages[i].process.SetStderr(stages[i].stderr)
-	}
+	tarStderr := newSlogWriter(engine.logger, slog.LevelWarn, "tar")
+	sslStderr := newSlogWriter(engine.logger, slog.LevelWarn, "openssl")
+	sshStderr := newSlogWriter(engine.logger, slog.LevelWarn, "ssh")
 
-	// Start each stage and immediately close the parent's copies of inherited OS pipe
-	// ends so the parent holds zero pipe FDs while stages run. That guarantees EPIPE/SIGPIPE
-	// propagates immediately if any downstream stage exits early.
-	startedCount := 0
-	for i, s := range stages {
-		if err := s.process.Start(); err != nil {
-			cancelPipeline()
-			closeRemainingPipes()
-			for j := 0; j < startedCount; j++ {
-				_ = stages[j].process.Wait()
-				stages[j].stderr.Flush()
-			}
-			return fmt.Errorf("failed to start %s stage: %w", s.name, err)
-		}
-		startedCount++
-		if i < linkCount && pipes[i].CloseChildAfter {
-			_ = pipes[i].Writer.Close()
-			pipes[i].Writer = nil
-		}
-		if i > 0 && pipes[i-1].CloseChildAfter {
-			_ = pipes[i-1].Reader.Close()
-			pipes[i-1].Reader = nil
+	tarCommand.SetStdout(zstdEncoder)
+	tarCommand.SetStderr(tarStderr)
+	sslCommand.SetStdin(sslIn.Reader)
+	sslCommand.SetStdout(sshIn.Writer)
+	sslCommand.SetStderr(sslStderr)
+	sshCommand.SetStdin(sshIn.Reader)
+	sshCommand.SetStderr(sshStderr)
+
+	type startedStage struct {
+		process Process
+		stderr  *slogWriter
+	}
+	var started []startedStage
+	cleanupOnStartFailure := func() {
+		cancelPipeline()
+		closeRemainingPipes()
+		for _, s := range started {
+			_ = s.process.Wait()
+			s.stderr.Flush()
 		}
 	}
 
-	stageErrs := make([]error, len(stages))
+	if err := tarCommand.Start(); err != nil {
+		cleanupOnStartFailure()
+		return fmt.Errorf("failed to start tar stage: %w", err)
+	}
+	started = append(started, startedStage{process: tarCommand, stderr: tarStderr})
+
+	if err := sslCommand.Start(); err != nil {
+		cleanupOnStartFailure()
+		return fmt.Errorf("failed to start openssl stage: %w", err)
+	}
+	started = append(started, startedStage{process: sslCommand, stderr: sslStderr})
+	if sslIn.CloseChildAfter {
+		_ = sslIn.Reader.Close()
+		sslIn.Reader = nil
+	}
+	if sshIn.CloseChildAfter {
+		_ = sshIn.Writer.Close()
+		sshIn.Writer = nil
+	}
+
+	if err := sshCommand.Start(); err != nil {
+		cleanupOnStartFailure()
+		return fmt.Errorf("failed to start ssh stage: %w", err)
+	}
+	if sshIn.CloseChildAfter {
+		_ = sshIn.Reader.Close()
+		sshIn.Reader = nil
+	}
+
+	sslInWriter := sslIn.Writer
+	var (
+		closeSSLInOnce sync.Once
+		sslInCloseErr  error
+	)
+	closeSSLIn := func() error {
+		closeSSLInOnce.Do(func() {
+			sslInCloseErr = sslInWriter.Close()
+		})
+		return sslInCloseErr
+	}
+
+	stopCancelClose := context.AfterFunc(pipelineCtx, func() {
+		_ = closeSSLIn()
+	})
+	defer stopCancelClose()
+
+	// stageErrs slots: [0: tar, 1: zstd, 2: openssl, 3: ssh].
+	stageErrs := make([]error, 4)
 	var wg sync.WaitGroup
-	for i := range stages {
-		idx := i
-		stageItem := stages[idx]
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			err := stageItem.process.Wait()
-			stageItem.stderr.Flush()
-			if err != nil && stageItem.isTarStep && isTarFilesChangedWarning(err) {
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		err := tarCommand.Wait()
+		tarStderr.Flush()
+		if err != nil {
+			if isTarFilesChangedWarning(err) {
 				engine.logger.Warn("tar reported files changed while reading; archive is complete", "error", err)
+			} else {
+				cancelPipeline()
+				_ = closeSSLIn()
+				stageErrs[0] = fmt.Errorf("tar stage failed: %w", err)
 				return
 			}
-			if err != nil {
-				cancelPipeline()
-				stageErrs[idx] = fmt.Errorf("%s stage failed: %w", stageItem.name, err)
-			}
-		}()
+		}
+
+		closeErr := zstdEncoder.Close()
+		if err := closeSSLIn(); closeErr == nil {
+			closeErr = err
+		}
+		if closeErr != nil {
+			cancelPipeline()
+			stageErrs[1] = fmt.Errorf("zstd stage failed: %w", closeErr)
+		}
+	}()
+
+	waitSubprocess := func(idx int, name string, proc Process, stderr *slogWriter) {
+		defer wg.Done()
+		err := proc.Wait()
+		stderr.Flush()
+		if err != nil {
+			cancelPipeline()
+			stageErrs[idx] = fmt.Errorf("%s stage failed: %w", name, err)
+		}
 	}
+
+	wg.Add(2)
+	go waitSubprocess(2, "openssl", sslCommand, sslStderr)
+	go waitSubprocess(3, "ssh", sshCommand, sshStderr)
 	wg.Wait()
 
 	if rootErr := selectPipelineError(stageErrs); rootErr != nil {
@@ -188,8 +247,8 @@ func (engine *TarSSHEngine) Execute(ctx context.Context) error {
 
 // selectPipelineError chooses the primary stage failure deterministically from
 // downstream to upstream: a stage with a positive exit code (e.g., ssh exit 255)
-// outranks signal-terminated upstream stages (SIGPIPE/SIGKILL), falling back to
-// any stage error (e.g., upstream SIGPIPE when a downstream stage exited 0 early).
+// outranks signal-terminated upstream stages (SIGPIPE/SIGKILL) or in-process
+// zstd write errors, falling back to any stage error.
 func selectPipelineError(stageErrs []error) error {
 	for i := len(stageErrs) - 1; i >= 0; i-- {
 		if stageErrs[i] != nil && hasPositiveExitCode(stageErrs[i]) {
