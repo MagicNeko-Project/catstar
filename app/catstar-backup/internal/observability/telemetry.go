@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -73,14 +74,101 @@ func NewSecretRedactor(secrets []string) *SecretRedactor {
 	return &SecretRedactor{replacer: strings.NewReplacer(pairs...)}
 }
 
-func extractRepoPassword(repo string) string {
-	candidate := strings.TrimPrefix(repo, "rest:")
-	parsed, err := url.Parse(candidate)
-	if err != nil || parsed.User == nil {
-		return ""
+func addPercentEncodedVariants(dst *[]string, secret string) {
+	if secret == "" {
+		return
 	}
-	pw, _ := parsed.User.Password()
-	return pw
+	addWithHexCases := func(v string) {
+		if v == "" {
+			return
+		}
+		*dst = append(*dst, v)
+		if lower := normalizePercentHex(v, false); lower != v {
+			*dst = append(*dst, lower)
+		}
+		if upper := normalizePercentHex(v, true); upper != v {
+			*dst = append(*dst, upper)
+		}
+	}
+
+	addWithHexCases(secret)
+	if userInfo := url.UserPassword("u", secret).String(); strings.HasPrefix(userInfo, "u:") {
+		addWithHexCases(userInfo[2:])
+	}
+	queryEscaped := url.QueryEscape(secret)
+	addWithHexCases(queryEscaped)
+	if rfc3986 := strings.ReplaceAll(queryEscaped, "+", "%20"); rfc3986 != queryEscaped {
+		addWithHexCases(rfc3986)
+	}
+}
+
+func normalizePercentHex(s string, upper bool) string {
+	if !strings.ContainsRune(s, '%') {
+		return s
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) && isHexByte(s[i+1]) && isHexByte(s[i+2]) {
+			out.WriteByte('%')
+			out.WriteByte(caseHex(s[i+1], upper))
+			out.WriteByte(caseHex(s[i+2], upper))
+			i += 2
+			continue
+		}
+		out.WriteByte(s[i])
+	}
+	return out.String()
+}
+
+func isHexByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func caseHex(b byte, upper bool) byte {
+	if upper && b >= 'a' && b <= 'f' {
+		return b - ('a' - 'A')
+	}
+	if !upper && b >= 'A' && b <= 'F' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func extractRepoSecrets(repo string) []string {
+	var out []string
+	candidate := repo
+	if schemeIdx := strings.Index(repo, "://"); schemeIdx > 0 {
+		// Strip restic backend prefixes like "rest:" or "s3:" before parsing.
+		prefix := repo[:schemeIdx]
+		if colonIdx := strings.LastIndexByte(prefix, ':'); colonIdx >= 0 {
+			candidate = repo[colonIdx+1:]
+		}
+	}
+
+	if parsed, err := url.Parse(candidate); err == nil && parsed.User != nil {
+		if pw, ok := parsed.User.Password(); ok && pw != "" {
+			addPercentEncodedVariants(&out, pw)
+		}
+	}
+	if schemeIdx := strings.Index(candidate, "://"); schemeIdx >= 0 {
+		authority := candidate[schemeIdx+3:]
+		if slashIdx := strings.IndexAny(authority, "/?#"); slashIdx >= 0 {
+			authority = authority[:slashIdx]
+		}
+		if atIdx := strings.LastIndexByte(authority, '@'); atIdx >= 0 {
+			userinfo := authority[:atIdx]
+			if colonIdx := strings.IndexByte(userinfo, ':'); colonIdx >= 0 {
+				if rawPw := userinfo[colonIdx+1:]; rawPw != "" {
+					addPercentEncodedVariants(&out, rawPw)
+					if decoded, err := url.PathUnescape(rawPw); err == nil && decoded != "" && decoded != rawPw {
+						addPercentEncodedVariants(&out, decoded)
+					}
+				}
+			}
+		}
+	}
+	return out
 }
 
 // NewSecretRedactorFromConfig extracts all configured credentials and secret-bearing URLs.
@@ -98,10 +186,12 @@ func NewSecretRedactorFromConfig(cfg *config.Config) *SecretRedactor {
 	secrets = append(secrets, cfg.Telemetry.PingStartURL, cfg.Telemetry.PingEndURL, cfg.Telemetry.JournalUploadURL)
 	for _, job := range cfg.Jobs {
 		if job.Restic != nil {
-			secrets = append(secrets, job.Restic.Password, extractRepoPassword(job.Restic.Repository))
+			secrets = append(secrets, job.Restic.Password)
+			secrets = append(secrets, extractRepoSecrets(job.Restic.Repository)...)
 		}
 		if job.BtrfsRestic != nil {
-			secrets = append(secrets, job.BtrfsRestic.Password, extractRepoPassword(job.BtrfsRestic.Repository))
+			secrets = append(secrets, job.BtrfsRestic.Password)
+			secrets = append(secrets, extractRepoSecrets(job.BtrfsRestic.Repository)...)
 		}
 		if job.TarSSH != nil {
 			secrets = append(secrets, job.TarSSH.OpenSSLPassword)
@@ -337,7 +427,11 @@ func (telemetry *TelemetryClient) PingEnd(ctx context.Context, statusCode int, l
 
 	endpointURL := telemetry.config.Telemetry.PingEndURL
 	if telemetry.config.Telemetry.PingAppendStatus {
-		endpointURL = fmt.Sprintf("%s/%d", endpointURL, statusCode)
+		joinedURL, err := url.JoinPath(endpointURL, strconv.Itoa(statusCode))
+		if err != nil {
+			return fmt.Errorf("failed to construct end ping URL: %w", SanitizeRequestError(err))
+		}
+		endpointURL = joinedURL
 	}
 
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, strings.NewReader(telemetry.redactor.Redact(logText)))

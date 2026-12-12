@@ -270,3 +270,86 @@ func TestBoundedLogBuffer_RetainsHeadTailAndMarker(t *testing.T) {
 		t.Fatalf("expected explicit truncation marker for 500 omitted bytes, got: %q", got)
 	}
 }
+
+func TestSecretRedactor_RedactsURLEncodedRepoPasswords(t *testing.T) {
+	cfg := &config.Config{
+		Jobs: []config.JobConfig{
+			{
+				Name: "restic_encoded",
+				Type: "restic",
+				Restic: &config.ResticConfig{
+					Repository: "rest:https://backup:sec%20ret%2Fpass%2B1@backup.example.com/repo",
+					Password:   "plain-pw",
+				},
+			},
+			{
+				Name: "s3_encoded",
+				Type: "restic",
+				Restic: &config.ResticConfig{
+					Repository: "s3:https://backup:s3%20secret%2Fpw@s3.example.com/bucket",
+				},
+			},
+		},
+	}
+
+	redactor := NewSecretRedactorFromConfig(cfg)
+	cases := []struct {
+		input string
+		want  string
+	}{
+		{
+			input: "rest:https://backup:sec%20ret%2Fpass%2B1@backup.example.com/repo",
+			want:  "rest:https://backup:[REDACTED]@backup.example.com/repo",
+		},
+		{
+			input: "rest:https://backup:sec%20ret%2fpass%2b1@backup.example.com/repo",
+			want:  "rest:https://backup:[REDACTED]@backup.example.com/repo",
+		},
+		{
+			input: "canonical url.UserPassword: sec%20ret%2Fpass+1",
+			want:  "canonical url.UserPassword: [REDACTED]",
+		},
+		{
+			input: "decoded repo secret: sec ret/pass+1",
+			want:  "decoded repo secret: [REDACTED]",
+		},
+		{
+			input: "decoded s3 secret: s3 secret/pw",
+			want:  "decoded s3 secret: [REDACTED]",
+		},
+	}
+
+	for _, tc := range cases {
+		if got := redactor.Redact(tc.input); got != tc.want {
+			t.Errorf("Redact(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestTelemetryClient_PingEndJoinsPathBeforeQuery(t *testing.T) {
+	var gotPath, gotQuery string
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotQuery = r.URL.RawQuery
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer mockServer.Close()
+
+	cfg := &config.Config{
+		Telemetry: config.TelemetryConfig{
+			PingEndURL:       mockServer.URL + "/uuid-123/?rid=run-42",
+			PingAppendStatus: true,
+		},
+	}
+
+	client := NewTelemetryClient(cfg, mockServer.Client())
+	if err := client.PingEnd(context.Background(), 7, "done"); err != nil {
+		t.Fatalf("PingEnd failed: %v", err)
+	}
+	if gotPath != "/uuid-123/7" {
+		t.Errorf("expected path /uuid-123/7, got %q", gotPath)
+	}
+	if gotQuery != "rid=run-42" {
+		t.Errorf("expected query rid=run-42, got %q", gotQuery)
+	}
+}
