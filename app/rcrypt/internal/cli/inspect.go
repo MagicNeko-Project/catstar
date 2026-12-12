@@ -44,7 +44,7 @@ func (a *App) runInspect(_ context.Context, args []string) int {
 		return a.fail(errUsage("--keyfile must not be empty"))
 	}
 
-	var keyfileMagic []byte
+	var keyfileMagic crypt.Magic
 	if keyfile != "" {
 		kf, insecurePerms, err := rcloneconf.LoadKeyfile(keyfile)
 		if err != nil {
@@ -53,7 +53,7 @@ func (a *App) runInspect(_ context.Context, args []string) int {
 		if insecurePerms {
 			_, _ = fmt.Fprintf(a.Stderr, "warning: keyfile %q has group/other permissions set (recommended 0600)\n", keyfile)
 		}
-		keyfileMagic, err = kf.MagicBytes()
+		keyfileMagic, err = kf.Magic()
 		if err != nil {
 			return a.fail(err)
 		}

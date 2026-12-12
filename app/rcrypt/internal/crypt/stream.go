@@ -34,11 +34,12 @@ func (c *Cipher) NewEncryptReader(src io.Reader) (*EncryptReader, error) {
 }
 
 func (c *Cipher) newEncryptReaderWithNonce(src io.Reader, initialNonce Nonce) *EncryptReader {
+	magic := c.magic.Bytes()
 	headerLen := c.HeaderSize()
 	outBufSize := max(BlockSize, headerLen)
 	outBuf := make([]byte, outBufSize)
-	copy(outBuf, c.magic)
-	copy(outBuf[len(c.magic):], initialNonce[:])
+	copy(outBuf, magic)
+	copy(outBuf[len(magic):], initialNonce[:])
 
 	return &EncryptReader{
 		cipher: c,
@@ -200,7 +201,8 @@ func (c *Cipher) NewDecryptRangeReader(rs io.ReadSeeker, offset, length int64) (
 }
 
 func (c *Cipher) readAndVerifyHeader(r io.Reader) (Nonce, error) {
-	header := make([]byte, c.HeaderSize())
+	magic := c.magic.Bytes()
+	header := make([]byte, len(magic)+NonceSize)
 	_, err := io.ReadFull(r, header)
 	if err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
@@ -208,11 +210,11 @@ func (c *Cipher) readAndVerifyHeader(r io.Reader) (Nonce, error) {
 		}
 		return Nonce{}, fmt.Errorf("failed to read file header: %w", err)
 	}
-	if !bytes.Equal(header[:len(c.magic)], c.magic) {
+	if !bytes.Equal(header[:len(magic)], magic) {
 		return Nonce{}, ErrBadMagic
 	}
 	var n Nonce
-	copy(n[:], header[len(c.magic):])
+	copy(n[:], header[len(magic):])
 	return n, nil
 }
 

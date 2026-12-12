@@ -32,12 +32,42 @@ func TestNewCipherValidation(t *testing.T) {
 		t.Fatal("HasEmptyPassword() = true for non-empty password")
 	}
 
-	if _, err := NewCipher(Options{Password: "secret", Magic: []byte{}}); !errors.Is(err, ErrInvalidMagic) {
-		t.Fatalf("empty magic slice: got %v, want %v", err, ErrInvalidMagic)
+	// Zero value Magic selects DefaultMagic.
+	if cNonEmpty.Magic().IsCustom() || !bytes.Equal(cNonEmpty.Magic().Bytes(), DefaultMagic) || cNonEmpty.Magic().Len() != len(DefaultMagic) {
+		t.Fatalf("default magic unexpected: %+v", cNonEmpty.Magic())
 	}
-	if _, err := NewCipher(Options{Password: "secret", Magic: make([]byte, MaxMagicSize+1)}); !errors.Is(err, ErrInvalidMagic) {
+
+	// CustomMagic(nil) and CustomMagic([]byte{}) both produce NoMagic() (0-byte custom magic).
+	for name, b := range map[string][]byte{"nil": nil, "empty": {}} {
+		m, err := CustomMagic(b)
+		if err != nil {
+			t.Fatalf("CustomMagic(%s): %v", name, err)
+		}
+		if m != NoMagic() || !m.IsCustom() || m.Len() != 0 || m.Bytes() == nil || len(m.Bytes()) != 0 || m.Hex() != "" {
+			t.Fatalf("CustomMagic(%s) = %+v (bytes=%v), want NoMagic()", name, m, m.Bytes())
+		}
+	}
+	if _, err := CustomMagic(make([]byte, MaxMagicSize+1)); !errors.Is(err, ErrInvalidMagic) {
 		t.Fatalf("oversized magic: got %v, want %v", err, ErrInvalidMagic)
 	}
+
+	// ParseMagicHex handles empty string as NoMagic, valid hex, and rejects 0x prefix / invalid hex / oversized.
+	if m, err := ParseMagicHex(""); err != nil || m != NoMagic() {
+		t.Fatalf("ParseMagicHex(\"\") = (%+v, %v), want (NoMagic(), nil)", m, err)
+	}
+	if m, err := ParseMagicHex("DEADBEEF"); err != nil || !m.IsCustom() || m.Hex() != "deadbeef" {
+		t.Fatalf("ParseMagicHex(DEADBEEF) = (%+v, %v)", m, err)
+	}
+	if _, err := ParseMagicHex("0xdeadbeef"); err == nil {
+		t.Fatal("expected error for 0x-prefixed hex")
+	}
+	if _, err := ParseMagicHex("zz"); err == nil {
+		t.Fatal("expected error for invalid hex")
+	}
+	if _, err := ParseMagicHex(hex.EncodeToString(make([]byte, MaxMagicSize+1))); !errors.Is(err, ErrInvalidMagic) {
+		t.Fatalf("oversized ParseMagicHex: got %v, want %v", err, ErrInvalidMagic)
+	}
+
 	if _, err := NewCipher(Options{Password: "secret", NameMode: "bogus"}); err == nil {
 		t.Fatal("expected error for unknown name mode")
 	}
@@ -48,18 +78,22 @@ func TestNewCipherValidation(t *testing.T) {
 
 func TestMagicDefensiveCopy(t *testing.T) {
 	in := []byte("CUSTOM01")
-	c, err := NewCipher(Options{Password: "secret", Magic: in})
+	m, err := CustomMagic(in)
+	if err != nil {
+		t.Fatalf("CustomMagic failed: %v", err)
+	}
+	c, err := NewCipher(Options{Password: "secret", Magic: m})
 	if err != nil {
 		t.Fatalf("NewCipher failed: %v", err)
 	}
 	in[0] = 'X'
-	got := c.Magic()
+	got := c.Magic().Bytes()
 	if string(got) != "CUSTOM01" {
 		t.Fatalf("caller mutation leaked into cipher magic: got %q", got)
 	}
 	got[0] = 'Y'
-	if string(c.Magic()) != "CUSTOM01" {
-		t.Fatalf("returned magic mutation leaked into cipher: got %q", c.Magic())
+	if string(c.Magic().Bytes()) != "CUSTOM01" {
+		t.Fatalf("returned magic mutation leaked into cipher: got %q", c.Magic().Bytes())
 	}
 	c.Zero()
 	for i, b := range c.dataKey {
@@ -208,8 +242,26 @@ func TestSizeCalculations(t *testing.T) {
 	if _, err := EncryptedSizeForMagic(math.MaxInt64, 8); err == nil {
 		t.Fatal("expected overflow error for MaxInt64 plaintext size")
 	}
-	if _, err := EncryptedSizeForMagic(10, 0); !errors.Is(err, ErrInvalidMagic) {
-		t.Fatalf("expected ErrInvalidMagic for magicLen=0, got %v", err)
+	if got, err := EncryptedSizeForMagic(0, 0); err != nil || got != NonceSize {
+		t.Fatalf("EncryptedSizeForMagic(0, 0) = (%d, %v), want (%d, nil)", got, err, NonceSize)
+	}
+	if got, err := EncryptedSizeForMagic(10, 0); err != nil || got != NonceSize+BlockOverhead+10 {
+		t.Fatalf("EncryptedSizeForMagic(10, 0) = (%d, %v), want (%d, nil)", got, err, NonceSize+BlockOverhead+10)
+	}
+	if got, err := DecryptedSizeForMagic(NonceSize, 0); err != nil || got != 0 {
+		t.Fatalf("DecryptedSizeForMagic(24, 0) = (%d, %v), want (0, nil)", got, err)
+	}
+	if _, err := DecryptedSizeForMagic(NonceSize-1, 0); !errors.Is(err, ErrFileTooShort) {
+		t.Fatalf("DecryptedSizeForMagic(23, 0) err = %v, want ErrFileTooShort", err)
+	}
+	if _, err := DecryptedSizeForMagic(NonceSize+BlockOverhead, 0); !errors.Is(err, ErrTruncatedBlock) {
+		t.Fatalf("DecryptedSizeForMagic(40, 0) err = %v, want ErrTruncatedBlock", err)
+	}
+	if _, err := EncryptedSizeForMagic(10, -1); !errors.Is(err, ErrInvalidMagic) {
+		t.Fatalf("expected ErrInvalidMagic for magicLen=-1, got %v", err)
+	}
+	if _, err := DecryptedSizeForMagic(100, -1); !errors.Is(err, ErrInvalidMagic) {
+		t.Fatalf("expected ErrInvalidMagic for magicLen=-1, got %v", err)
 	}
 	if _, err := DecryptedSizeForMagic(100, MaxMagicSize+1); !errors.Is(err, ErrInvalidMagic) {
 		t.Fatalf("expected ErrInvalidMagic for magicLen=MaxMagicSize+1, got %v", err)
@@ -366,6 +418,7 @@ func TestStreamFixedNonceKnownAnswer(t *testing.T) {
 
 func TestStreamCustomMagicLengths(t *testing.T) {
 	magics := [][]byte{
+		{},
 		{0x42},
 		[]byte("CAT!"),
 		DefaultMagic,
@@ -374,10 +427,18 @@ func TestStreamCustomMagicLengths(t *testing.T) {
 	}
 
 	plain := makePattern(BlockDataSize + 500)
-	for _, magic := range magics {
-		c, err := NewCipher(Options{Password: "pw", Salt: "s", Magic: magic})
+	defC, _ := NewCipher(Options{Password: "pw", Salt: "s"})
+	for _, rawMagic := range magics {
+		m, err := CustomMagic(rawMagic)
 		if err != nil {
-			t.Fatalf("magic len=%d NewCipher: %v", len(magic), err)
+			t.Fatalf("CustomMagic(len=%d): %v", len(rawMagic), err)
+		}
+		c, err := NewCipher(Options{Password: "pw", Salt: "s", Magic: m})
+		if err != nil {
+			t.Fatalf("magic len=%d NewCipher: %v", len(rawMagic), err)
+		}
+		if c.HeaderSize() != len(rawMagic)+NonceSize {
+			t.Fatalf("magic len=%d HeaderSize() = %d, want %d", len(rawMagic), c.HeaderSize(), len(rawMagic)+NonceSize)
 		}
 		er, err := c.NewEncryptReader(bytes.NewReader(plain))
 		if err != nil {
@@ -387,8 +448,8 @@ func TestStreamCustomMagicLengths(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ReadAll enc: %v", err)
 		}
-		if !bytes.HasPrefix(ct, magic) {
-			t.Fatalf("ciphertext missing custom magic prefix (len=%d)", len(magic))
+		if !bytes.HasPrefix(ct, rawMagic) {
+			t.Fatalf("ciphertext missing custom magic prefix (len=%d)", len(rawMagic))
 		}
 		wantLen, err := c.EncryptedSize(int64(len(plain)))
 		if err != nil || int64(len(ct)) != wantLen {
@@ -404,16 +465,59 @@ func TestStreamCustomMagicLengths(t *testing.T) {
 			t.Fatalf("ReadAll dec: %v", err)
 		}
 		if !bytes.Equal(got, plain) {
-			t.Fatalf("magic len=%d round-trip mismatch", len(magic))
+			t.Fatalf("magic len=%d round-trip mismatch", len(rawMagic))
 		}
 
 		// Default-magic cipher must reject non-default magic.
-		if !bytes.Equal(magic, DefaultMagic) {
-			defC, _ := NewCipher(Options{Password: "pw", Salt: "s"})
+		if !bytes.Equal(rawMagic, DefaultMagic) {
 			if _, err := defC.NewDecryptReader(bytes.NewReader(ct)); !errors.Is(err, ErrBadMagic) {
-				t.Fatalf("magic len=%d default cipher err = %v, want ErrBadMagic", len(magic), err)
+				t.Fatalf("magic len=%d default cipher err = %v, want ErrBadMagic", len(rawMagic), err)
 			}
 		}
+	}
+
+	// 0-byte magic cipher: empty plaintext produces exact 24-byte nonce-only stream;
+	// decrypting default-magic ciphertext fails authentication (not ErrBadMagic).
+	zeroC, err := NewCipher(Options{Password: "pw", Salt: "s", Magic: NoMagic()})
+	if err != nil {
+		t.Fatalf("NewCipher NoMagic: %v", err)
+	}
+	erEmpty, _ := zeroC.NewEncryptReader(bytes.NewReader(nil))
+	ctEmpty, _ := io.ReadAll(erEmpty)
+	if len(ctEmpty) != NonceSize {
+		t.Fatalf("0-byte magic empty ciphertext len = %d, want %d", len(ctEmpty), NonceSize)
+	}
+	drEmpty, err := zeroC.NewDecryptReader(bytes.NewReader(ctEmpty))
+	if err != nil {
+		t.Fatalf("0-byte magic empty NewDecryptReader: %v", err)
+	}
+	if got, err := io.ReadAll(drEmpty); err != nil || len(got) != 0 {
+		t.Fatalf("0-byte magic empty decrypt = (%d, %v), want (0, nil)", len(got), err)
+	}
+	if _, err := zeroC.NewDecryptReader(bytes.NewReader(ctEmpty[:NonceSize-1])); !errors.Is(err, ErrFileTooShort) {
+		t.Fatalf("0-byte magic 23-byte stream err = %v, want ErrFileTooShort", err)
+	}
+
+	// Default-magic ciphertext decrypted with 0-byte magic fails Poly1305 authentication.
+	erDef, _ := defC.NewEncryptReader(bytes.NewReader(plain))
+	ctDef, _ := io.ReadAll(erDef)
+	drCross, err := zeroC.NewDecryptReader(bytes.NewReader(ctDef))
+	if err != nil {
+		t.Fatalf("0-byte magic cross-header read failed unexpectedly: %v", err)
+	}
+	if _, err := io.ReadAll(drCross); !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("0-byte magic decrypting default ciphertext err = %v, want ErrAuthFailed", err)
+	}
+
+	// Default-magic empty file (32 bytes) decrypted with 0-byte magic leaves 8-byte truncated tail.
+	erDefEmpty, _ := defC.NewEncryptReader(bytes.NewReader(nil))
+	ctDefEmpty, _ := io.ReadAll(erDefEmpty)
+	drCrossEmpty, err := zeroC.NewDecryptReader(bytes.NewReader(ctDefEmpty))
+	if err != nil {
+		t.Fatalf("0-byte magic cross-empty header read: %v", err)
+	}
+	if _, err := io.ReadAll(drCrossEmpty); !errors.Is(err, ErrTruncatedBlock) {
+		t.Fatalf("0-byte magic decrypting default empty ciphertext err = %v, want ErrTruncatedBlock", err)
 	}
 }
 
@@ -513,7 +617,10 @@ func TestStreamErrorHandling(t *testing.T) {
 }
 
 func TestDecryptRangeReader(t *testing.T) {
-	customMagic := []byte("MAGIC-CUSTOM-123")
+	customMagic, err := CustomMagic([]byte("MAGIC-CUSTOM-123"))
+	if err != nil {
+		t.Fatalf("CustomMagic: %v", err)
+	}
 	c, err := NewCipher(Options{Password: "range-pw", Magic: customMagic})
 	if err != nil {
 		t.Fatalf("NewCipher: %v", err)
@@ -559,6 +666,22 @@ func TestDecryptRangeReader(t *testing.T) {
 				t.Fatalf("got %d bytes, want %d bytes", len(got), len(tc.want))
 			}
 		})
+	}
+
+	// Range decryption with 0-byte magic (24-byte header) across block boundaries.
+	zeroC, err := NewCipher(Options{Password: "range-pw", Magic: NoMagic()})
+	if err != nil {
+		t.Fatalf("NewCipher NoMagic: %v", err)
+	}
+	erZero, _ := zeroC.NewEncryptReader(bytes.NewReader(plain))
+	ctZero, _ := io.ReadAll(erZero)
+	drZero, err := zeroC.NewDecryptRangeReader(bytes.NewReader(ctZero), BlockDataSize-50, 120)
+	if err != nil {
+		t.Fatalf("0-byte magic NewDecryptRangeReader: %v", err)
+	}
+	gotZero, err := io.ReadAll(drZero)
+	if err != nil || !bytes.Equal(gotZero, plain[BlockDataSize-50:BlockDataSize+70]) {
+		t.Fatalf("0-byte magic range decrypt mismatch: len=%d err=%v", len(gotZero), err)
 	}
 
 	// Error cases, including out-of-range offset when length == 0.
@@ -671,7 +794,7 @@ func TestInspect(t *testing.T) {
 	ct, _ := io.ReadAll(er)
 
 	// Valid default magic file.
-	res, err := Inspect(bytes.NewReader(ct), int64(len(ct)), nil)
+	res, err := Inspect(bytes.NewReader(ct), int64(len(ct)), Magic{})
 	if err != nil {
 		t.Fatalf("Inspect valid: %v", err)
 	}
@@ -688,7 +811,7 @@ func TestInspect(t *testing.T) {
 	// Valid 0-byte encrypted file preserves explicit 0 sizes in JSON.
 	er0, _ := c.NewEncryptReader(bytes.NewReader(nil))
 	ct0, _ := io.ReadAll(er0)
-	res0, err := Inspect(bytes.NewReader(ct0), int64(len(ct0)), nil)
+	res0, err := Inspect(bytes.NewReader(ct0), int64(len(ct0)), Magic{})
 	if err != nil || !res0.Valid || res0.DecryptedSize == nil || *res0.DecryptedSize != 0 || res0.BlockCount == nil || *res0.BlockCount != 0 {
 		t.Fatalf("0-byte InspectResult = %+v, err=%v", res0, err)
 	}
@@ -701,42 +824,71 @@ func TestInspect(t *testing.T) {
 	}
 
 	// Unknown size stream (e.g. stdin).
-	resStream, err := Inspect(bytes.NewReader(ct), -1, nil)
+	resStream, err := Inspect(bytes.NewReader(ct), -1, Magic{})
 	if err != nil || !resStream.Valid || resStream.SizeKnown || resStream.DecryptedSize != nil || resStream.EncryptedSize != nil {
 		t.Fatalf("stream InspectResult = %+v, err=%v", resStream, err)
 	}
 
 	// Custom magic match and mismatch.
-	customMagic := []byte{0xDE, 0xAD, 0xBE, 0xEF}
+	customMagic, _ := CustomMagic([]byte{0xDE, 0xAD, 0xBE, 0xEF})
 	cc, _ := NewCipher(Options{Password: "inspect-pw", Magic: customMagic})
 	erc, _ := cc.NewEncryptReader(bytes.NewReader([]byte("abc")))
 	ctc, _ := io.ReadAll(erc)
 
 	resC, err := Inspect(bytes.NewReader(ctc), int64(len(ctc)), customMagic)
-	if err != nil || !resC.Valid || !resC.MagicMatch || resC.DecryptedSize == nil || *resC.DecryptedSize != 3 || resC.ExpectedMagicHex != hex.EncodeToString(customMagic) {
+	if err != nil || !resC.Valid || !resC.MagicMatch || resC.DecryptedSize == nil || *resC.DecryptedSize != 3 || resC.ExpectedMagicHex != customMagic.Hex() {
 		t.Fatalf("custom magic InspectResult = %+v, err=%v", resC, err)
 	}
 
-	resBad, err := Inspect(bytes.NewReader(ctc), int64(len(ctc)), nil)
+	resBad, err := Inspect(bytes.NewReader(ctc), int64(len(ctc)), Magic{})
 	if err != nil || resBad.Valid || resBad.MagicMatch || resBad.Issue == "" {
 		t.Fatalf("bad magic InspectResult = %+v, err=%v", resBad, err)
 	}
 
+	// 0-byte magic inspection: valid 24-byte empty file, valid multi-block file, short (<24B) and truncated block.
+	zc, _ := NewCipher(Options{Password: "inspect-pw", Magic: NoMagic()})
+	erz0, _ := zc.NewEncryptReader(bytes.NewReader(nil))
+	ctz0, _ := io.ReadAll(erz0)
+	resZ0, err := Inspect(bytes.NewReader(ctz0), int64(len(ctz0)), NoMagic())
+	if err != nil || !resZ0.Valid || !resZ0.MagicMatch || resZ0.MagicLength != 0 || resZ0.HeaderSize != NonceSize || resZ0.ExpectedMagicHex != "" || resZ0.ActualMagicHex != "" || len(resZ0.NonceHex) != NonceSize*2 || resZ0.DecryptedSize == nil || *resZ0.DecryptedSize != 0 {
+		t.Fatalf("0-byte magic empty InspectResult = %+v, err=%v", resZ0, err)
+	}
+
+	erz, _ := zc.NewEncryptReader(bytes.NewReader([]byte("hello")))
+	ctz, _ := io.ReadAll(erz)
+	resZ, err := Inspect(bytes.NewReader(ctz), int64(len(ctz)), NoMagic())
+	if err != nil || !resZ.Valid || resZ.HeaderSize != NonceSize || resZ.DecryptedSize == nil || *resZ.DecryptedSize != 5 || resZ.BlockCount == nil || *resZ.BlockCount != 1 {
+		t.Fatalf("0-byte magic InspectResult = %+v, err=%v", resZ, err)
+	}
+
+	resZEmptyInput, err := Inspect(bytes.NewReader(nil), 0, NoMagic())
+	if err != nil || resZEmptyInput.Valid || resZEmptyInput.Issue == "" {
+		t.Fatalf("0-byte magic 0-byte input InspectResult = %+v, err=%v", resZEmptyInput, err)
+	}
+	resZShort, err := Inspect(bytes.NewReader(ctz[:23]), 23, NoMagic())
+	if err != nil || resZShort.Valid || resZShort.Issue == "" {
+		t.Fatalf("0-byte magic 23-byte input InspectResult = %+v, err=%v", resZShort, err)
+	}
+	resZTrunc, err := Inspect(bytes.NewReader(ctz[:32]), 32, NoMagic())
+	if err != nil || resZTrunc.Valid || resZTrunc.Issue == "" {
+		t.Fatalf("0-byte magic truncated block InspectResult = %+v, err=%v", resZTrunc, err)
+	}
+
 	// Truncated header.
-	resShort, err := Inspect(bytes.NewReader(ct[:12]), 12, nil)
+	resShort, err := Inspect(bytes.NewReader(ct[:12]), 12, Magic{})
 	if err != nil || resShort.Valid || !resShort.MagicMatch || resShort.Issue == "" {
 		t.Fatalf("short header InspectResult = %+v, err=%v", resShort, err)
 	}
 
 	// Truncated block tail.
-	resTrunc, err := Inspect(bytes.NewReader(ct[:40]), 40, nil)
+	resTrunc, err := Inspect(bytes.NewReader(ct[:40]), 40, Magic{})
 	if err != nil || resTrunc.Valid || !resTrunc.MagicMatch || resTrunc.Issue == "" {
 		t.Fatalf("truncated block InspectResult = %+v, err=%v", resTrunc, err)
 	}
 
 	// Underlying read error.
 	boom := errors.New("read error")
-	if _, err := Inspect(&failingReader{err: boom}, 100, nil); !errors.Is(err, boom) {
+	if _, err := Inspect(&failingReader{err: boom}, 100, Magic{}); !errors.Is(err, boom) {
 		t.Fatalf("expected boom error, got %v", err)
 	}
 }

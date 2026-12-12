@@ -2,48 +2,31 @@ package rcloneconf
 
 import (
 	"bytes"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/MagicNeko-Project/rcrypt/internal/crypt"
 )
 
 // Keyfile is the standalone JSON credential and cipher configuration format.
 type Keyfile struct {
-	Password          string `json:"password"`
-	Salt              string `json:"salt,omitempty"`
-	MagicHex          string `json:"magic_hex,omitempty"`
-	NameMode          string `json:"name_encryption,omitempty"`
-	NameEncoding      string `json:"name_encoding,omitempty"`
-	DirNameEncryption *bool  `json:"dir_name_encryption,omitempty"`
-	Suffix            string `json:"suffix,omitempty"`
-}
-
-// DecodeMagicHex decodes a strict hex string (no 0x prefix) and validates its length.
-func DecodeMagicHex(s string) ([]byte, error) {
-	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
-		return nil, fmt.Errorf("invalid magic hex %q: omit 0x prefix", s)
-	}
-	b, err := hex.DecodeString(s)
-	if err != nil {
-		return nil, fmt.Errorf("invalid magic hex: %w", err)
-	}
-	if err := crypt.ValidateMagic(b); err != nil {
-		return nil, err
-	}
-	return b, nil
+	Password          string  `json:"password"`
+	Salt              string  `json:"salt,omitempty"`
+	MagicHex          *string `json:"magic_hex,omitempty"`
+	NameMode          string  `json:"name_encryption,omitempty"`
+	NameEncoding      string  `json:"name_encoding,omitempty"`
+	DirNameEncryption *bool   `json:"dir_name_encryption,omitempty"`
+	Suffix            string  `json:"suffix,omitempty"`
 }
 
 // Validate checks that all optional fields in Keyfile are well-formed.
 func (k *Keyfile) Validate() error {
-	if k.MagicHex != "" {
-		if _, err := DecodeMagicHex(k.MagicHex); err != nil {
+	if k.MagicHex != nil {
+		if _, err := crypt.ParseMagicHex(*k.MagicHex); err != nil {
 			return err
 		}
 	}
@@ -65,12 +48,14 @@ func (k *Keyfile) Validate() error {
 	return nil
 }
 
-// MagicBytes returns the decoded magic bytes, or nil if MagicHex is empty.
-func (k *Keyfile) MagicBytes() ([]byte, error) {
-	if k.MagicHex == "" {
-		return nil, nil
+// Magic returns the configured header magic, or the zero-value crypt.Magic
+// (DefaultMagic) when MagicHex is omitted/nil. An explicit empty string ("")
+// returns crypt.NoMagic() (0-byte header magic).
+func (k *Keyfile) Magic() (crypt.Magic, error) {
+	if k.MagicHex == nil {
+		return crypt.Magic{}, nil
 	}
-	return DecodeMagicHex(k.MagicHex)
+	return crypt.ParseMagicHex(*k.MagicHex)
 }
 
 const maxKeyfileSize = 1 << 20 // 1 MiB

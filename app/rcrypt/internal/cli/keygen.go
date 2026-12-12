@@ -2,12 +2,12 @@ package cli
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/MagicNeko-Project/rcrypt/internal/crypt"
 	"github.com/MagicNeko-Project/rcrypt/internal/obscure"
 	"github.com/MagicNeko-Project/rcrypt/internal/rcloneconf"
 )
@@ -63,15 +63,16 @@ func (a *App) runKeygen(_ context.Context, args []string) int {
 		}
 	}
 
-	customMagic, err := mf.resolve(fs, a, nil)
+	customMagic, err := mf.resolve(fs, a, crypt.Magic{})
 	if err != nil {
 		return a.fail(err)
 	}
-	magicHex := ""
-	if len(customMagic) > 0 {
-		magicHex = hex.EncodeToString(customMagic)
+	var magicHexPtr *string
+	if customMagic.IsCustom() {
+		h := customMagic.Hex()
+		magicHexPtr = &h
 	}
-	if outputPath == "" && normFormat == "rclone" && magicHex != "" {
+	if outputPath == "" && normFormat == "rclone" && customMagic.IsCustom() {
 		_, _ = fmt.Fprintln(a.Stderr, "warning: custom magic from environment is not representable in rclone.conf INI format and will be omitted")
 	}
 
@@ -96,7 +97,7 @@ func (a *App) runKeygen(_ context.Context, args []string) int {
 	kf := &rcloneconf.Keyfile{
 		Password: password,
 		Salt:     salt,
-		MagicHex: magicHex,
+		MagicHex: magicHexPtr,
 	}
 
 	if outputPath != "" {
@@ -127,8 +128,8 @@ func (a *App) runKeygen(_ context.Context, args []string) int {
 		if !noSalt {
 			_, _ = fmt.Fprintf(a.Stdout, "Obscured Salt:      %s\n", obsSalt)
 		}
-		if magicHex != "" {
-			_, _ = fmt.Fprintf(a.Stdout, "\nMagic (hex):        %s (%s)\n", magicHex, formatMagicDisplay(customMagic))
+		if customMagic.IsCustom() {
+			_, _ = fmt.Fprintf(a.Stdout, "\nMagic (hex):        %s (%s)\n", *magicHexPtr, formatMagicDisplay(customMagic.Bytes()))
 		}
 
 	case "rclone":
@@ -159,8 +160,8 @@ func (a *App) runKeygen(_ context.Context, args []string) int {
 		if !noSalt {
 			_, _ = fmt.Fprintf(a.Stdout, "RCRYPT_SALT=%q\n", salt)
 		}
-		if magicHex != "" {
-			_, _ = fmt.Fprintf(a.Stdout, "RCRYPT_MAGIC_HEX=%q\n", magicHex)
+		if customMagic.IsCustom() {
+			_, _ = fmt.Fprintf(a.Stdout, "RCRYPT_MAGIC_HEX=%q\n", *magicHexPtr)
 		}
 
 	case "json":

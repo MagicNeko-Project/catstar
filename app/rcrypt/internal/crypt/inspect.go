@@ -26,17 +26,14 @@ type InspectResult struct {
 }
 
 // Inspect reads the header from r without needing any keys, validates the
-// expected magic (defaulting to DefaultMagic if nil), and computes exact
+// expected magic (zero value defaults to DefaultMagic), and computes exact
 // plaintext size and block count when totalSize >= 0.
-func Inspect(r io.Reader, totalSize int64, expectedMagic []byte) (*InspectResult, error) {
-	magic, err := EffectiveMagic(expectedMagic)
-	if err != nil {
-		return nil, err
-	}
+func Inspect(r io.Reader, totalSize int64, expectedMagic Magic) (*InspectResult, error) {
+	magic := expectedMagic.Bytes()
 	headerSize := len(magic) + NonceSize
 
 	res := &InspectResult{
-		ExpectedMagicHex: hex.EncodeToString(magic),
+		ExpectedMagicHex: expectedMagic.Hex(),
 		MagicLength:      len(magic),
 		HeaderSize:       headerSize,
 		SizeKnown:        totalSize >= 0,

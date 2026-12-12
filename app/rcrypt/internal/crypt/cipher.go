@@ -5,6 +5,7 @@ import (
 	"crypto/aes"
 	gocipher "crypto/cipher"
 	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -40,7 +41,7 @@ var (
 		0xA7, 0xCA, 0xB8, 0x3E, 0x58, 0x1F, 0x86, 0xB1,
 	}
 
-	ErrInvalidMagic        = errors.New("magic must be between 1 and 1024 bytes")
+	ErrInvalidMagic        = errors.New("magic must be between 0 and 1024 bytes")
 	ErrBadMagic            = errors.New("file header magic mismatch")
 	ErrFileTooShort        = errors.New("encrypted stream is shorter than header")
 	ErrTruncatedBlock      = errors.New("encrypted block header is truncated")
@@ -54,11 +55,83 @@ var (
 	ErrUnsafeDecryptedName = errors.New("unsafe output filename")
 )
 
+// Magic configures the file header magic prefix (0..MaxMagicSize bytes).
+// Its zero value selects DefaultMagic ("RCLONE\x00\x00").
+type Magic struct {
+	raw    string
+	custom bool
+}
+
+// CustomMagic validates and returns an explicit header magic prefix of 0..MaxMagicSize bytes.
+// Unlike the zero value of Magic, CustomMagic(nil) and CustomMagic([]byte{}) explicitly
+// configure a 0-byte (nonce-only) header rather than DefaultMagic.
+func CustomMagic(b []byte) (Magic, error) {
+	if len(b) > MaxMagicSize {
+		return Magic{}, fmt.Errorf("%w: got %d bytes", ErrInvalidMagic, len(b))
+	}
+	return Magic{
+		raw:    string(b),
+		custom: true,
+	}, nil
+}
+
+// NoMagic returns a Magic configured for 0 bytes (24-byte nonce-only header).
+func NoMagic() Magic {
+	return Magic{custom: true}
+}
+
+// ParseMagicHex decodes a strict hex string (no 0x prefix) into an explicit Magic.
+// An empty string returns NoMagic() (0-byte header magic).
+func ParseMagicHex(s string) (Magic, error) {
+	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+		return Magic{}, fmt.Errorf("invalid magic hex %q: omit 0x prefix", s)
+	}
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		return Magic{}, fmt.Errorf("invalid magic hex: %w", err)
+	}
+	return CustomMagic(b)
+}
+
+// IsCustom reports whether this Magic was explicitly configured (including 0-byte NoMagic
+// or an explicit copy of DefaultMagic) rather than left at the zero value.
+func (m Magic) IsCustom() bool {
+	return m.custom
+}
+
+// Len returns the byte length of the effective header magic prefix.
+func (m Magic) Len() int {
+	if !m.custom {
+		return len(DefaultMagic)
+	}
+	return len(m.raw)
+}
+
+// Bytes returns a defensive copy of the effective magic bytes.
+// For 0-byte magic it returns a non-nil empty slice ([]byte{}).
+func (m Magic) Bytes() []byte {
+	if !m.custom {
+		return bytes.Clone(DefaultMagic)
+	}
+	if len(m.raw) == 0 {
+		return []byte{}
+	}
+	return []byte(m.raw)
+}
+
+// Hex returns the lowercase hex encoding of the effective magic bytes.
+func (m Magic) Hex() string {
+	if !m.custom {
+		return hex.EncodeToString(DefaultMagic)
+	}
+	return hex.EncodeToString([]byte(m.raw))
+}
+
 // Options configures a Cipher instance.
 type Options struct {
 	Password          string
 	Salt              string
-	Magic             []byte       // nil uses DefaultMagic ("RCLONE\x00\x00")
+	Magic             Magic        // zero value uses DefaultMagic ("RCLONE\x00\x00")
 	NameMode          NameMode     // defaults to NameModeStandard when empty
 	NameEncoding      NameEncoding // defaults to NameEncodingBase32 when empty
 	DirNameEncryption *bool        // defaults to true when nil
@@ -71,7 +144,7 @@ type Cipher struct {
 	nameKey        [32]byte
 	nameTweak      [aes.BlockSize]byte
 	nameBlock      gocipher.Block
-	magic          []byte
+	magic          Magic
 	nameMode       NameMode
 	nameEncoding   NameEncoding
 	dirNameEncrypt bool
@@ -80,39 +153,15 @@ type Cipher struct {
 	rng            io.Reader
 }
 
-// ValidateMagic checks that magic is a valid custom file magic byte sequence.
-func ValidateMagic(magic []byte) error {
-	if len(magic) == 0 || len(magic) > MaxMagicSize {
-		return fmt.Errorf("%w: got %d bytes", ErrInvalidMagic, len(magic))
-	}
-	return nil
-}
-
-// EffectiveMagic returns a defensive copy of magic, or DefaultMagic if magic is nil.
-func EffectiveMagic(magic []byte) ([]byte, error) {
-	if magic == nil {
-		return bytes.Clone(DefaultMagic), nil
-	}
-	if err := ValidateMagic(magic); err != nil {
-		return nil, err
-	}
-	return bytes.Clone(magic), nil
-}
-
 // NewCipher derives keys via scrypt and initializes a Cipher.
 // Matching rclone crypt, an empty password derives all-zero keys (callers
 // should check HasEmptyPassword and warn visibly).
 func NewCipher(opts Options) (*Cipher, error) {
-	magic, err := EffectiveMagic(opts.Magic)
-	if err != nil {
-		return nil, err
-	}
-
 	nameMode := opts.NameMode
 	if nameMode == "" {
 		nameMode = NameModeStandard
 	}
-	nameMode, err = ParseNameMode(string(nameMode))
+	nameMode, err := ParseNameMode(string(nameMode))
 	if err != nil {
 		return nil, err
 	}
@@ -152,7 +201,7 @@ func NewCipher(opts Options) (*Cipher, error) {
 	}
 
 	c := &Cipher{
-		magic:          magic,
+		magic:          opts.Magic,
 		nameMode:       nameMode,
 		nameEncoding:   nameEnc,
 		dirNameEncrypt: dirNameEncrypt,
@@ -212,29 +261,29 @@ func (c *Cipher) Zero() {
 	c.nameBlock = nil
 }
 
-// Magic returns a defensive copy of the configured header magic bytes.
-func (c *Cipher) Magic() []byte {
-	return bytes.Clone(c.magic)
+// Magic returns the configured header magic.
+func (c *Cipher) Magic() Magic {
+	return c.magic
 }
 
-// HeaderSize returns len(Magic) + NonceSize.
+// HeaderSize returns Magic().Len() + NonceSize.
 func (c *Cipher) HeaderSize() int {
-	return len(c.magic) + NonceSize
+	return c.magic.Len() + NonceSize
 }
 
 // EncryptedSize returns the exact ciphertext byte length for a plaintext of size bytes.
 func (c *Cipher) EncryptedSize(plainSize int64) (int64, error) {
-	return EncryptedSizeForMagic(plainSize, len(c.magic))
+	return EncryptedSizeForMagic(plainSize, c.magic.Len())
 }
 
 // DecryptedSize returns the exact plaintext byte length for a ciphertext of size bytes.
 func (c *Cipher) DecryptedSize(encSize int64) (int64, error) {
-	return DecryptedSizeForMagic(encSize, len(c.magic))
+	return DecryptedSizeForMagic(encSize, c.magic.Len())
 }
 
 // EncryptedSizeForMagic computes ciphertext size given plaintext size and magic length.
 func EncryptedSizeForMagic(plainSize int64, magicLen int) (int64, error) {
-	if magicLen <= 0 || magicLen > MaxMagicSize {
+	if magicLen < 0 || magicLen > MaxMagicSize {
 		return 0, fmt.Errorf("%w: got %d bytes", ErrInvalidMagic, magicLen)
 	}
 	if plainSize < 0 {
@@ -259,7 +308,7 @@ func EncryptedSizeForMagic(plainSize int64, magicLen int) (int64, error) {
 
 // DecryptedSizeForMagic computes exact plaintext size given ciphertext size and magic length.
 func DecryptedSizeForMagic(encSize int64, magicLen int) (int64, error) {
-	if magicLen <= 0 || magicLen > MaxMagicSize {
+	if magicLen < 0 || magicLen > MaxMagicSize {
 		return 0, fmt.Errorf("%w: got %d bytes", ErrInvalidMagic, magicLen)
 	}
 	headerSize := int64(magicLen + NonceSize)

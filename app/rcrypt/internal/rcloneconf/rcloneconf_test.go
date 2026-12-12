@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/MagicNeko-Project/rcrypt/internal/crypt"
@@ -174,10 +175,11 @@ func TestKeyfileSaveLoadAndPermissions(t *testing.T) {
 	path := filepath.Join(dir, "backup.key")
 	dirEnc := false
 
+	magicHex := "deadbeef"
 	in := &Keyfile{
 		Password:          "top-secret",
 		Salt:              "extra-salt",
-		MagicHex:          "deadbeef",
+		MagicHex:          &magicHex,
 		NameMode:          "standard",
 		NameEncoding:      "base64",
 		DirNameEncryption: &dirEnc,
@@ -213,12 +215,66 @@ func TestKeyfileSaveLoadAndPermissions(t *testing.T) {
 	if insecure {
 		t.Fatal("expected insecurePerms=false for 0600 file")
 	}
-	if loaded.Password != in.Password || loaded.Salt != "updated-salt" || loaded.MagicHex != "deadbeef" || loaded.DirNameEncryption == nil || *loaded.DirNameEncryption {
+	if loaded.Password != in.Password || loaded.Salt != "updated-salt" || loaded.MagicHex == nil || *loaded.MagicHex != "deadbeef" || loaded.DirNameEncryption == nil || *loaded.DirNameEncryption {
 		t.Fatalf("loaded keyfile mismatch: %+v", loaded)
 	}
-	magic, err := loaded.MagicBytes()
-	if err != nil || string(magic) != "\xde\xad\xbe\xef" {
-		t.Fatalf("MagicBytes = (%x, %v)", magic, err)
+	magic, err := loaded.Magic()
+	if err != nil || !magic.IsCustom() || string(magic.Bytes()) != "\xde\xad\xbe\xef" {
+		t.Fatalf("Magic = (%+v, %v)", magic, err)
+	}
+
+	// 0-byte magic ("magic_hex": "") round-trips explicitly and is NOT omitted on save.
+	zeroHex := ""
+	zeroPath := filepath.Join(dir, "zero-magic.key")
+	if err := SaveKeyfile(zeroPath, &Keyfile{Password: "pw", MagicHex: &zeroHex}, false); err != nil {
+		t.Fatalf("SaveKeyfile zero magic: %v", err)
+	}
+	rawZero, err := os.ReadFile(zeroPath)
+	if err != nil {
+		t.Fatalf("ReadFile zero magic: %v", err)
+	}
+	if !strings.Contains(string(rawZero), `"magic_hex": ""`) {
+		t.Fatalf("zero-magic keyfile omitted empty magic_hex: %s", rawZero)
+	}
+	loadedZero, _, err := LoadKeyfile(zeroPath)
+	if err != nil {
+		t.Fatalf("LoadKeyfile zero magic: %v", err)
+	}
+	if loadedZero.MagicHex == nil || *loadedZero.MagicHex != "" {
+		t.Fatalf("loaded zero magic_hex = %v, want pointer to empty string", loadedZero.MagicHex)
+	}
+	zm, err := loadedZero.Magic()
+	if err != nil || zm != crypt.NoMagic() {
+		t.Fatalf("loadedZero.Magic() = (%+v, %v), want NoMagic()", zm, err)
+	}
+
+	// Omitted magic_hex and JSON null magic_hex both resolve to default magic (IsCustom() == false).
+	defaultPath := filepath.Join(dir, "default-magic.key")
+	if err := SaveKeyfile(defaultPath, &Keyfile{Password: "pw"}, false); err != nil {
+		t.Fatalf("SaveKeyfile default magic: %v", err)
+	}
+	rawDef, _ := os.ReadFile(defaultPath)
+	if strings.Contains(string(rawDef), "magic_hex") {
+		t.Fatalf("default keyfile unexpectedly serialized magic_hex: %s", rawDef)
+	}
+	loadedDef, _, err := LoadKeyfile(defaultPath)
+	if err != nil {
+		t.Fatalf("LoadKeyfile default magic: %v", err)
+	}
+	if dm, err := loadedDef.Magic(); err != nil || dm.IsCustom() {
+		t.Fatalf("omitted magic_hex resolved to (%+v, %v), want default", dm, err)
+	}
+
+	nullMagicPath := filepath.Join(dir, "null-magic.key")
+	if err := os.WriteFile(nullMagicPath, []byte(`{"password":"pw","magic_hex":null}`), 0o600); err != nil {
+		t.Fatalf("WriteFile null-magic: %v", err)
+	}
+	loadedNullMagic, _, err := LoadKeyfile(nullMagicPath)
+	if err != nil {
+		t.Fatalf("LoadKeyfile null-magic: %v", err)
+	}
+	if nm, err := loadedNullMagic.Magic(); err != nil || nm.IsCustom() {
+		t.Fatalf("null magic_hex resolved to (%+v, %v), want default", nm, err)
 	}
 
 	// Broad permissions trigger insecurePerms=true.

@@ -505,10 +505,10 @@ func TestCLIHardeningRegressions(t *testing.T) {
 		t.Fatalf("bad suffix exit = %d, want %d", code, exitUsage)
 	}
 
-	// name subcommand does not break on invalid RCRYPT_MAGIC env var.
-	hName := newHarness(map[string]string{"RCRYPT_PASSWORD": "pw", "RCRYPT_MAGIC": ""})
+	// name subcommand does not break on invalid RCRYPT_MAGIC_HEX env var.
+	hName := newHarness(map[string]string{"RCRYPT_PASSWORD": "pw", "RCRYPT_MAGIC_HEX": "zzzz"})
 	if code := hName.app.Run(context.Background(), []string{"name", "enc", "hello.txt"}); code != exitOK {
-		t.Fatalf("name enc with empty RCRYPT_MAGIC failed: %s", hName.stderr.String())
+		t.Fatalf("name enc with invalid RCRYPT_MAGIC_HEX failed: %s", hName.stderr.String())
 	}
 
 	// Canceled context aborts cleanly before prompting.

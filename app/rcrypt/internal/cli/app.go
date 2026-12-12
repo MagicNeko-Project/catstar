@@ -215,52 +215,49 @@ func (m *magicFlags) register(fs *pflag.FlagSet) {
 	fs.StringVar(&m.magicHex, "magic-hex", "", "Custom file header magic as hex bytes without 0x prefix (1..1024 bytes)")
 }
 
-// resolve resolves magic bytes with precedence: CLI flag > env > keyfile > default (nil).
-func (m *magicFlags) resolve(fs *pflag.FlagSet, a *App, keyfileMagic []byte) ([]byte, error) {
+// resolve resolves magic with precedence: CLI flag > env > keyfile > default (zero crypt.Magic).
+func (m *magicFlags) resolve(fs *pflag.FlagSet, a *App, keyfileMagic crypt.Magic) (crypt.Magic, error) {
 	cliMagicSet := fs.Changed("magic")
 	cliHexSet := fs.Changed("magic-hex")
 	if cliMagicSet && cliHexSet {
-		return nil, errUsage("--magic and --magic-hex are mutually exclusive")
+		return crypt.Magic{}, errUsage("--magic and --magic-hex are mutually exclusive")
 	}
 	if cliMagicSet {
-		b := []byte(m.magic)
-		if err := crypt.ValidateMagic(b); err != nil {
-			return nil, errUsagef("--magic: %w", err)
+		magic, err := crypt.CustomMagic([]byte(m.magic))
+		if err != nil {
+			return crypt.Magic{}, errUsagef("--magic: %w", err)
 		}
-		return b, nil
+		return magic, nil
 	}
 	if cliHexSet {
-		b, err := rcloneconf.DecodeMagicHex(m.magicHex)
+		magic, err := crypt.ParseMagicHex(m.magicHex)
 		if err != nil {
-			return nil, errUsagef("--magic-hex: %w", err)
+			return crypt.Magic{}, errUsagef("--magic-hex: %w", err)
 		}
-		return b, nil
+		return magic, nil
 	}
 
 	envMagic, envMagicSet := a.lookupEnv("RCRYPT_MAGIC")
 	envHex, envHexSet := a.lookupEnv("RCRYPT_MAGIC_HEX")
 	if envMagicSet && envHexSet {
-		return nil, errUsage("RCRYPT_MAGIC and RCRYPT_MAGIC_HEX are mutually exclusive")
+		return crypt.Magic{}, errUsage("RCRYPT_MAGIC and RCRYPT_MAGIC_HEX are mutually exclusive")
 	}
 	if envMagicSet {
-		b := []byte(envMagic)
-		if err := crypt.ValidateMagic(b); err != nil {
-			return nil, errUsagef("RCRYPT_MAGIC: %w", err)
+		magic, err := crypt.CustomMagic([]byte(envMagic))
+		if err != nil {
+			return crypt.Magic{}, errUsagef("RCRYPT_MAGIC: %w", err)
 		}
-		return b, nil
+		return magic, nil
 	}
 	if envHexSet {
-		b, err := rcloneconf.DecodeMagicHex(envHex)
+		magic, err := crypt.ParseMagicHex(envHex)
 		if err != nil {
-			return nil, errUsagef("RCRYPT_MAGIC_HEX: %w", err)
+			return crypt.Magic{}, errUsagef("RCRYPT_MAGIC_HEX: %w", err)
 		}
-		return b, nil
+		return magic, nil
 	}
 
-	if len(keyfileMagic) > 0 {
-		return keyfileMagic, nil
-	}
-	return nil, nil
+	return keyfileMagic, nil
 }
 
 type cipherFlags struct {
@@ -318,7 +315,7 @@ func (cf *cipherFlags) buildCipher(ctx context.Context, fs *pflag.FlagSet, a *Ap
 		NameMode:     crypt.NameModeStandard,
 		NameEncoding: crypt.NameEncodingBase32,
 	}
-	var keyfileMagic []byte
+	var keyfileMagic crypt.Magic
 
 	switch {
 	case cf.remote != "":
@@ -375,7 +372,7 @@ func (cf *cipherFlags) buildCipher(ctx context.Context, fs *pflag.FlagSet, a *Ap
 			opts.Suffix = kf.Suffix
 		}
 		if withMagic {
-			keyfileMagic, err = kf.MagicBytes()
+			keyfileMagic, err = kf.Magic()
 			if err != nil {
 				return nil, err
 			}
