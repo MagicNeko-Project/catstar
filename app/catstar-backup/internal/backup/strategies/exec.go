@@ -16,20 +16,29 @@ import (
 
 const defaultProcessWaitDelay = 5 * time.Second
 
+// PipePair holds both ends of an inter-process pipe.
+// When CloseChildAfter is true (OS pipes), the parent closes each end once the
+// child process inheriting it has started so EOF and EPIPE propagate cleanly.
+type PipePair struct {
+	Reader          io.ReadCloser
+	Writer          io.WriteCloser
+	CloseChildAfter bool
+}
+
 // Process abstracts command execution capabilities.
 type Process interface {
 	Start() error
 	Wait() error
-	StdoutPipe() (io.ReadCloser, error)
 	SetStdin(io.Reader)
 	SetStdout(io.Writer)
 	SetStderr(io.Writer)
 	SetEnv([]string)
 }
 
-// CommandFactory creates Process instances for command execution.
+// CommandFactory creates Process instances and inter-process pipes.
 type CommandFactory interface {
 	Create(ctx context.Context, commandName string, arguments ...string) Process
+	CreatePipe() (PipePair, error)
 }
 
 type DefaultCommandFactory struct {
@@ -42,6 +51,18 @@ func NewDefaultCommandFactory(logger *slog.Logger) *DefaultCommandFactory {
 		logger:    logger,
 		waitDelay: defaultProcessWaitDelay,
 	}
+}
+
+func (factory *DefaultCommandFactory) CreatePipe() (PipePair, error) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return PipePair{}, err
+	}
+	return PipePair{
+		Reader:          reader,
+		Writer:          writer,
+		CloseChildAfter: true,
+	}, nil
 }
 
 func (factory *DefaultCommandFactory) Create(ctx context.Context, commandName string, arguments ...string) Process {
@@ -87,10 +108,6 @@ func (process *DefaultProcess) Wait() error {
 		process.logger.Debug("Process exited cleanly", "command", process.command.Path)
 	}
 	return err
-}
-
-func (process *DefaultProcess) StdoutPipe() (io.ReadCloser, error) {
-	return process.command.StdoutPipe()
 }
 
 func (process *DefaultProcess) SetStdin(reader io.Reader) {

@@ -23,17 +23,21 @@ func TestDefaultCommandFactory_KillsProcessGroupOnCancel(t *testing.T) {
 	// Spawn a child that forks a long-lived grandchild inheriting stdout/stderr,
 	// reproducing the F-B7/F-B4 orphaned-grandchild pipe-holding scenario.
 	process := factory.Create(ctx, "sh", "-c", "sleep 60 & echo $!; wait")
-	stdout, err := process.StdoutPipe()
+	stdoutPipe, err := factory.CreatePipe()
 	if err != nil {
-		t.Fatalf("StdoutPipe failed: %v", err)
+		t.Fatalf("CreatePipe failed: %v", err)
 	}
+	defer stdoutPipe.Reader.Close()
+	process.SetStdout(stdoutPipe.Writer)
 	process.SetStderr(newSlogWriter(logger, slog.LevelError, "sh"))
 
 	if err := process.Start(); err != nil {
+		_ = stdoutPipe.Writer.Close()
 		t.Fatalf("Start failed: %v", err)
 	}
+	_ = stdoutPipe.Writer.Close()
 
-	line, err := bufio.NewReader(stdout).ReadString('\n')
+	line, err := bufio.NewReader(stdoutPipe.Reader).ReadString('\n')
 	if err != nil {
 		t.Fatalf("failed reading grandchild PID: %v", err)
 	}
@@ -91,17 +95,21 @@ func TestDefaultCommandFactory_WaitDelayBoundsEscapedGrandchild(t *testing.T) {
 	// Grandchild calls setsid to escape the process group while keeping stderr open.
 	// WaitDelay must still bound Wait() instead of wedging until sleep finishes.
 	process := factory.Create(ctx, "sh", "-c", "setsid sleep 5 >/dev/null & echo ready; sleep 5")
-	stdout, err := process.StdoutPipe()
+	stdoutPipe, err := factory.CreatePipe()
 	if err != nil {
-		t.Fatalf("StdoutPipe failed: %v", err)
+		t.Fatalf("CreatePipe failed: %v", err)
 	}
+	defer stdoutPipe.Reader.Close()
+	process.SetStdout(stdoutPipe.Writer)
 	process.SetStderr(newSlogWriter(logger, slog.LevelError, "sh"))
 
 	if err := process.Start(); err != nil {
+		_ = stdoutPipe.Writer.Close()
 		t.Fatalf("Start failed: %v", err)
 	}
+	_ = stdoutPipe.Writer.Close()
 
-	if _, err := bufio.NewReader(stdout).ReadString('\n'); err != nil {
+	if _, err := bufio.NewReader(stdoutPipe.Reader).ReadString('\n'); err != nil {
 		t.Fatalf("failed reading ready marker: %v", err)
 	}
 

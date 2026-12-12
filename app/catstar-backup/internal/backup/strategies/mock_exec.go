@@ -80,6 +80,15 @@ func (factory *MockCommandFactory) Create(ctx context.Context, commandName strin
 	return process
 }
 
+func (factory *MockCommandFactory) CreatePipe() (PipePair, error) {
+	reader, writer := io.Pipe()
+	return PipePair{
+		Reader:          reader,
+		Writer:          writer,
+		CloseChildAfter: false,
+	}, nil
+}
+
 type MockProcess struct {
 	mutex       sync.Mutex
 	Name        string
@@ -123,7 +132,10 @@ func (process *MockProcess) Start() error {
 		}
 
 		if pipeWriter, ok := process.Stdout.(*io.PipeWriter); ok {
-			_ = pipeWriter.CloseWithError(err)
+			_ = pipeWriter.Close()
+		}
+		if pipeReader, ok := process.Stdin.(*io.PipeReader); ok {
+			_ = pipeReader.Close()
 		}
 
 		process.errorChannel <- err
@@ -150,21 +162,6 @@ func (process *MockProcess) Wait() error {
 		return fmt.Errorf("mock Wait() failure for %s", process.Name)
 	}
 	return err
-}
-
-func (process *MockProcess) StdoutPipe() (io.ReadCloser, error) {
-	process.mutex.Lock()
-	defer process.mutex.Unlock()
-
-	if process.started {
-		return nil, fmt.Errorf("StdoutPipe called after process %s started", process.Name)
-	}
-	if process.Stdout != nil {
-		return nil, fmt.Errorf("stdout already set for process %s", process.Name)
-	}
-	pipeReader, pipeWriter := io.Pipe()
-	process.Stdout = pipeWriter
-	return pipeReader, nil
 }
 
 func (process *MockProcess) SetStdin(reader io.Reader) {

@@ -4,12 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"strings"
-
-	"golang.org/x/sync/errgroup"
+	"sync"
 
 	"github.com/MagicNeko-Project/catstar-backup/internal/clock"
 	"github.com/MagicNeko-Project/catstar-backup/internal/config"
@@ -25,6 +23,11 @@ const (
 func isTarFilesChangedWarning(err error) bool {
 	var exitStatus interface{ ExitCode() int }
 	return errors.As(err, &exitStatus) && exitStatus.ExitCode() == tarExitCodeFilesChanged
+}
+
+func hasPositiveExitCode(err error) bool {
+	var exitStatus interface{ ExitCode() int }
+	return errors.As(err, &exitStatus) && exitStatus.ExitCode() > 0
 }
 
 // shellQuote wraps s in POSIX single quotes, escaping embedded single quotes.
@@ -96,22 +99,30 @@ func (engine *TarSSHEngine) Execute(ctx context.Context) error {
 		{name: "ssh", process: sshCommand},
 	}
 
-	var pipesToClose []io.Closer
-	closeUnstartedPipes := func() {
-		for _, p := range pipesToClose {
-			_ = p.Close()
+	linkCount := len(stages) - 1
+	pipes := make([]PipePair, linkCount)
+	closeRemainingPipes := func() {
+		for i := range pipes {
+			if pipes[i].Writer != nil {
+				_ = pipes[i].Writer.Close()
+				pipes[i].Writer = nil
+			}
+			if pipes[i].Reader != nil {
+				_ = pipes[i].Reader.Close()
+				pipes[i].Reader = nil
+			}
 		}
-		pipesToClose = nil
 	}
 
-	for i := 0; i < len(stages)-1; i++ {
-		stdoutPipe, err := stages[i].process.StdoutPipe()
+	for i := 0; i < linkCount; i++ {
+		pair, err := engine.commandFactory.CreatePipe()
 		if err != nil {
-			closeUnstartedPipes()
-			return fmt.Errorf("failed to create %s stdout pipe: %w", stages[i].name, err)
+			closeRemainingPipes()
+			return fmt.Errorf("failed to create %s -> %s pipe: %w", stages[i].name, stages[i+1].name, err)
 		}
-		pipesToClose = append(pipesToClose, stdoutPipe)
-		stages[i+1].process.SetStdin(stdoutPipe)
+		pipes[i] = pair
+		stages[i].process.SetStdout(pair.Writer)
+		stages[i+1].process.SetStdin(pair.Reader)
 	}
 
 	for i := range stages {
@@ -119,13 +130,14 @@ func (engine *TarSSHEngine) Execute(ctx context.Context) error {
 		stages[i].process.SetStderr(stages[i].stderr)
 	}
 
-	// Start all stages synchronously in order before waiting so no upstream
-	// Wait() can close a StdoutPipe read end before the downstream stage starts.
+	// Start each stage and immediately close the parent's copies of inherited OS pipe
+	// ends so the parent holds zero pipe FDs while stages run. That guarantees EPIPE/SIGPIPE
+	// propagates immediately if any downstream stage exits early.
 	startedCount := 0
-	for _, s := range stages {
+	for i, s := range stages {
 		if err := s.process.Start(); err != nil {
 			cancelPipeline()
-			closeUnstartedPipes()
+			closeRemainingPipes()
 			for j := 0; j < startedCount; j++ {
 				_ = stages[j].process.Wait()
 				stages[j].stderr.Flush()
@@ -133,32 +145,61 @@ func (engine *TarSSHEngine) Execute(ctx context.Context) error {
 			return fmt.Errorf("failed to start %s stage: %w", s.name, err)
 		}
 		startedCount++
+		if i < linkCount && pipes[i].CloseChildAfter {
+			_ = pipes[i].Writer.Close()
+			pipes[i].Writer = nil
+		}
+		if i > 0 && pipes[i-1].CloseChildAfter {
+			_ = pipes[i-1].Reader.Close()
+			pipes[i-1].Reader = nil
+		}
 	}
-	pipesToClose = nil
 
-	var pipelineGroup errgroup.Group
-	for _, s := range stages {
-		stageItem := s
-		pipelineGroup.Go(func() error {
+	stageErrs := make([]error, len(stages))
+	var wg sync.WaitGroup
+	for i := range stages {
+		idx := i
+		stageItem := stages[idx]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
 			err := stageItem.process.Wait()
 			stageItem.stderr.Flush()
 			if err != nil && stageItem.isTarStep && isTarFilesChangedWarning(err) {
 				engine.logger.Warn("tar reported files changed while reading; archive is complete", "error", err)
-				return nil
+				return
 			}
 			if err != nil {
 				cancelPipeline()
-				return fmt.Errorf("%s stage failed: %w", stageItem.name, err)
+				stageErrs[idx] = fmt.Errorf("%s stage failed: %w", stageItem.name, err)
 			}
-			return nil
-		})
+		}()
 	}
+	wg.Wait()
 
-	if err := pipelineGroup.Wait(); err != nil {
-		engine.logger.Error("Tar SSH Pipeline failed", "error", err)
-		return fmt.Errorf("pipeline execution failure: %w", err)
+	if rootErr := selectPipelineError(stageErrs); rootErr != nil {
+		engine.logger.Error("Tar SSH Pipeline failed", "error", rootErr)
+		return fmt.Errorf("pipeline execution failure: %w", rootErr)
 	}
 
 	engine.logger.Info("Tar SSH Pipeline completed successfully")
+	return nil
+}
+
+// selectPipelineError chooses the primary stage failure deterministically from
+// downstream to upstream: a stage with a positive exit code (e.g., ssh exit 255)
+// outranks signal-terminated upstream stages (SIGPIPE/SIGKILL), falling back to
+// any stage error (e.g., upstream SIGPIPE when a downstream stage exited 0 early).
+func selectPipelineError(stageErrs []error) error {
+	for i := len(stageErrs) - 1; i >= 0; i-- {
+		if stageErrs[i] != nil && hasPositiveExitCode(stageErrs[i]) {
+			return stageErrs[i]
+		}
+	}
+	for i := len(stageErrs) - 1; i >= 0; i-- {
+		if stageErrs[i] != nil {
+			return stageErrs[i]
+		}
+	}
 	return nil
 }
