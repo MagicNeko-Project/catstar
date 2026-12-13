@@ -98,7 +98,7 @@ func (a *App) readPasswordFromTTY(ctx context.Context, prompt string) (string, e
 	}
 	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
 	if err != nil {
-		return "", fmt.Errorf("cannot prompt for password (no controlling terminal; set RCRYPT_PASSWORD, --keyfile, or --remote): %w", err)
+		return "", fmt.Errorf("cannot prompt for password (no controlling terminal; set RCRYPT_PASSWORD, RCLONE_CONFIG_PASS, --keyfile, or --remote): %w", err)
 	}
 
 	fd := int(tty.Fd())

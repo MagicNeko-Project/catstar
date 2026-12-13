@@ -410,7 +410,7 @@ func TestNameInspectKeygenAndRcloneConfEndToEnd(t *testing.T) {
 	if code := hKgINI.app.Run(context.Background(), []string{"keygen", "--format", "rclone", "--name", "gdrive-crypt"}); code != exitOK {
 		t.Fatalf("keygen --format rclone failed: %s", hKgINI.stderr.String())
 	}
-	encConf, err := rcloneconf.EncryptConfig(hKgINI.stdout.Bytes(), "master-conf-pass")
+	encConf, err := rcloneconf.EncryptConfig(hKgINI.stdout.Bytes(), "  master-conf-pass  ")
 	if err != nil {
 		t.Fatalf("EncryptConfig: %v", err)
 	}
@@ -419,20 +419,40 @@ func TestNameInspectKeygenAndRcloneConfEndToEnd(t *testing.T) {
 		t.Fatalf("WriteFile rclone.conf: %v", err)
 	}
 
-	hRemoteEnc := newHarness(map[string]string{"RCLONE_CONFIG_PASS": "master-conf-pass"})
+	// Trimmed config password must fail; exact whitespace-padded RCLONE_CONFIG_PASS succeeds.
+	hRemoteTrim := newHarness(map[string]string{"RCLONE_CONFIG_PASS": "master-conf-pass"})
+	if code := hRemoteTrim.app.Run(context.Background(), []string{"enc", "-r", "gdrive-crypt:", "-c", confPath}); code == exitOK {
+		t.Fatal("expected trimmed RCLONE_CONFIG_PASS to fail decryption")
+	}
+
+	hRemoteEnc := newHarness(map[string]string{"RCLONE_CONFIG_PASS": "  master-conf-pass  "})
 	hRemoteEnc.stdin.WriteString("from encrypted rclone.conf")
 	if code := hRemoteEnc.app.Run(context.Background(), []string{"enc", "-r", "gdrive-crypt:", "-c", confPath}); code != exitOK {
 		t.Fatalf("enc --remote failed: exit=%d stderr=%s", code, hRemoteEnc.stderr.String())
 	}
 
 	// Decrypt prompting for config password (RCLONE_CONFIG_PASS unset).
-	hRemoteDec := newHarness(nil, "master-conf-pass")
+	hRemoteDec := newHarness(nil, "  master-conf-pass  ")
 	hRemoteDec.stdin.Write(hRemoteEnc.stdout.Bytes())
 	if code := hRemoteDec.app.Run(context.Background(), []string{"dec", "-r", "gdrive-crypt", "-c", confPath}); code != exitOK {
 		t.Fatalf("dec --remote failed: exit=%d stderr=%s", code, hRemoteDec.stderr.String())
 	}
 	if hRemoteDec.stdout.String() != "from encrypted rclone.conf" {
 		t.Fatalf("remote decrypt got %q", hRemoteDec.stdout.String())
+	}
+
+	// Crypt remote missing password in rclone.conf must fail closed without writing output.
+	noPassConf := filepath.Join(dir, "nopass.conf")
+	if err := os.WriteFile(noPassConf, []byte("[nopass]\ntype = crypt\nremote = /tmp\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile nopass.conf: %v", err)
+	}
+	hNoPass := newHarness(nil)
+	hNoPass.stdin.WriteString("secret")
+	if code := hNoPass.app.Run(context.Background(), []string{"enc", "-r", "nopass", "-c", noPassConf}); code == exitOK {
+		t.Fatal("expected enc --remote with omitted password to fail")
+	}
+	if hNoPass.stdout.Len() != 0 {
+		t.Fatalf("omitted-password remote unexpectedly wrote %d bytes to stdout", hNoPass.stdout.Len())
 	}
 
 	// 6. Keygen text / env / json formats.
