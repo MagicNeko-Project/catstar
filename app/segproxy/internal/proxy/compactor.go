@@ -155,14 +155,37 @@ func (c *Compactor) Run(ctx context.Context) {
 	}
 }
 
+// CompactReport summarizes work performed and segments held back by safety gates during one compaction cycle.
+type CompactReport struct {
+	CandidatesFound       int `json:"candidates_found"`
+	SegmentsRepacked      int `json:"segments_repacked"`
+	NewSegments           int `json:"new_segments"`
+	TombstonesPurged      int `json:"tombstones_purged"`
+	DrainingDeleted       int `json:"draining_deleted"`
+	OrphansDeleted        int `json:"orphans_deleted"`
+	SkippedMinSegmentAge  int `json:"skipped_min_segment_age"`
+	SkippedTombstoneGrace int `json:"skipped_tombstone_grace"`
+	SkippedDrainDelay     int `json:"skipped_drain_delay"`
+	SkippedPinnedDraining int `json:"skipped_pinned_draining"`
+	SkippedOrphanMinAge   int `json:"skipped_orphan_min_age"`
+}
+
 // CompactOnce runs one full compaction, draining cleanup, and orphan .seg sweep cycle.
 func (c *Compactor) CompactOnce(ctx context.Context) error {
+	_, err := c.CompactOnceReport(ctx)
+	return err
+}
+
+// CompactOnceReport runs one full compaction, draining cleanup, and orphan .seg sweep cycle and returns a structured report.
+func (c *Compactor) CompactOnceReport(ctx context.Context) (CompactReport, error) {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 
+	var report CompactReport
+
 	// Enforce single-writer fence before repacking or uploading any new segments.
 	if err := c.flusher.CheckFence(ctx); err != nil {
-		return fmt.Errorf("fence check before compaction: %w", err)
+		return report, fmt.Errorf("fence check before compaction: %w", err)
 	}
 
 	now := time.Now()
@@ -171,8 +194,9 @@ func (c *Compactor) CompactOnce(ctx context.Context) error {
 
 	candidates, err := c.store.CompactCandidates(ctx, minSegCreatedAt, graceCutoff, c.compactThreshold)
 	if err != nil {
-		return fmt.Errorf("query compact candidates: %w", err)
+		return report, fmt.Errorf("query compact candidates: %w", err)
 	}
+	report.CandidatesFound = len(candidates)
 
 	var (
 		newSegments  []store.SegmentRecord
@@ -183,7 +207,7 @@ func (c *Compactor) CompactOnce(ctx context.Context) error {
 	if len(candidates) > 0 {
 		newSegments, moves, sourceSegIDs, err = c.repackCandidates(ctx, candidates, graceCutoff, now.Unix())
 		if err != nil {
-			return err
+			return report, err
 		}
 	}
 
@@ -191,8 +215,11 @@ func (c *Compactor) CompactOnce(ctx context.Context) error {
 	purged, err := c.store.CommitCompaction(commitCtx, newSegments, moves, sourceSegIDs, graceCutoff, now.Add(c.drainDelay).Unix())
 	cancel()
 	if err != nil {
-		return fmt.Errorf("commit compaction: %w", err)
+		return report, fmt.Errorf("commit compaction: %w", err)
 	}
+	report.SegmentsRepacked = len(sourceSegIDs)
+	report.NewSegments = len(newSegments)
+	report.TombstonesPurged = len(purged)
 
 	for _, ref := range purged {
 		if ref.PinnedLocal {
@@ -211,17 +238,45 @@ func (c *Compactor) CompactOnce(ctx context.Context) error {
 	}
 	// Always flush any pending persisted/in-memory meta snapshot BEFORE deleting DRAINING remote segments.
 	if err := c.flusher.PublishMetaIfDirty(ctx); err != nil {
-		return fmt.Errorf("publish meta before drain delete: %w", err)
+		return report, fmt.Errorf("publish meta before drain delete: %w", err)
 	}
 
-	if err := c.deleteReadyDrainingSegments(ctx); err != nil {
-		return err
+	drainingDeleted, pinnedSkipped, err := c.deleteReadyDrainingSegments(ctx)
+	if err != nil {
+		return report, err
 	}
-	if err := c.sweepOrphanSegments(ctx, now); err != nil {
-		return err
+	report.DrainingDeleted = drainingDeleted
+	report.SkippedPinnedDraining = pinnedSkipped
+
+	orphansDeleted, orphansSkippedAge, err := c.sweepOrphanSegments(ctx, now)
+	if err != nil {
+		return report, err
+	}
+	report.OrphansDeleted = orphansDeleted
+	report.SkippedOrphanMinAge = orphansSkippedAge
+
+	if err := c.flusher.PublishMetaIfDirty(ctx); err != nil {
+		return report, err
 	}
 
-	return c.flusher.PublishMetaIfDirty(ctx)
+	if skipped, err := c.store.CountCompactSkipped(ctx, minSegCreatedAt, graceCutoff, c.compactThreshold, now.Unix()); err == nil {
+		report.SkippedMinSegmentAge = skipped.MinSegmentAge
+		report.SkippedTombstoneGrace = skipped.TombstoneGrace
+		report.SkippedDrainDelay = skipped.DrainDelay
+	}
+
+	c.logger.Info(
+		"compaction sweep complete",
+		"candidates", report.CandidatesFound,
+		"repacked", report.SegmentsRepacked,
+		"draining_deleted", report.DrainingDeleted,
+		"orphans_deleted", report.OrphansDeleted,
+		"skipped_min_age", report.SkippedMinSegmentAge,
+		"skipped_tombstone_grace", report.SkippedTombstoneGrace,
+		"skipped_drain_delay", report.SkippedDrainDelay,
+		"skipped_orphan_age", report.SkippedOrphanMinAge,
+	)
+	return report, nil
 }
 
 type compactOutSegment struct {
@@ -424,13 +479,14 @@ func copyAndVerifyPayload(dst io.Writer, src io.Reader, length uint64, expected 
 	return nil
 }
 
-func (c *Compactor) deleteReadyDrainingSegments(ctx context.Context) error {
+func (c *Compactor) deleteReadyDrainingSegments(ctx context.Context) (deleted int, pinnedSkipped int, err error) {
 	ready, err := c.store.DrainingSegmentsReady(ctx, time.Now().Unix())
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
 	for _, segID := range ready {
 		if !c.pins.TryMarkDeleting(segID) {
+			pinnedSkipped++
 			continue
 		}
 		if err := c.dataRemote.Delete(ctx, "/segments/"+segID+".seg"); err != nil {
@@ -443,25 +499,26 @@ func (c *Compactor) deleteReadyDrainingSegments(ctx context.Context) error {
 		cancel()
 		c.pins.UnmarkDeleting(segID)
 		if merr != nil {
-			return merr
+			return deleted, pinnedSkipped, merr
 		}
 		c.flusher.MarkMetaDirty()
+		deleted++
 		c.logger.Info("deleted drained segment", "seg_id", segID)
 	}
-	return nil
+	return deleted, pinnedSkipped, nil
 }
 
-func (c *Compactor) sweepOrphanSegments(ctx context.Context, now time.Time) error {
+func (c *Compactor) sweepOrphanSegments(ctx context.Context, now time.Time) (deleted int, skippedAge int, err error) {
 	entries, err := c.dataRemote.List(ctx, "/segments")
 	if errors.Is(err, remote.ErrNotFound) {
-		return nil
+		return 0, 0, nil
 	}
 	if err != nil {
-		return fmt.Errorf("list remote segments for orphan sweep: %w", err)
+		return 0, 0, fmt.Errorf("list remote segments for orphan sweep: %w", err)
 	}
 	known, err := c.store.KnownSegmentIDs(ctx)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
 
 	for _, ent := range entries {
@@ -477,13 +534,15 @@ func (c *Compactor) sweepOrphanSegments(ctx context.Context, now time.Time) erro
 			continue
 		}
 		if now.Sub(ts) < c.orphanMinAge {
+			skippedAge++
 			continue
 		}
 		if err := c.dataRemote.Delete(ctx, "/segments/"+ent.Name); err != nil {
 			c.logger.Warn("failed to delete orphan segment", "file", ent.Name, "err", err)
 			continue
 		}
+		deleted++
 		c.logger.Info("deleted crash-orphan segment", "file", ent.Name)
 	}
-	return nil
+	return deleted, skippedAge, nil
 }

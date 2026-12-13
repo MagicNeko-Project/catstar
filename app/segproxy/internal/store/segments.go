@@ -344,6 +344,54 @@ func (s *Store) CompactCandidates(ctx context.Context, maxCreatedAt int64, grace
 	return out, rows.Err()
 }
 
+// CompactSkipCounts summarizes segments held back from reclamation by safety windows.
+type CompactSkipCounts struct {
+	MinSegmentAge  int
+	TombstoneGrace int
+	DrainDelay     int
+}
+
+// CountCompactSkipped reports how many segments were held back by min_segment_age, tombstone_grace, or drain_delay.
+func (s *Store) CountCompactSkipped(ctx context.Context, maxCreatedAt int64, graceCutoff int64, threshold float64, nowUnix int64) (CompactSkipCounts, error) {
+	var counts CompactSkipCounts
+	if err := s.reader.QueryRowContext(ctx, `
+		SELECT
+			COALESCE(SUM(CASE WHEN created_at >= ? AND CAST(retained_bytes AS REAL) / total_bytes < ? THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN created_at < ? AND CAST(retained_bytes AS REAL) / total_bytes >= ? AND CAST(active_bytes AS REAL) / total_bytes < ? THEN 1 ELSE 0 END), 0)
+		FROM (
+			SELECT
+				s.created_at,
+				s.total_bytes,
+				COALESCE(SUM(
+					CASE
+						WHEN o.live_state = 'ACTIVE'
+						  OR (o.live_state = 'TOMBSTONED' AND o.tombstoned_at > ?)
+						THEN o.size + 48 + CASE WHEN o.repo != '' THEN 2 + LENGTH(o.repo) ELSE 0 END
+						ELSE 0
+					END
+				), 0) AS retained_bytes,
+				COALESCE(SUM(
+					CASE
+						WHEN o.live_state = 'ACTIVE'
+						THEN o.size + 48 + CASE WHEN o.repo != '' THEN 2 + LENGTH(o.repo) ELSE 0 END
+						ELSE 0
+					END
+				), 0) AS active_bytes
+			FROM segments s
+			LEFT JOIN objects o ON o.seg_id = s.seg_id
+			WHERE s.state = 'ACTIVE'
+			  AND s.total_bytes > 0
+			GROUP BY s.seg_id
+		)`, maxCreatedAt, threshold, maxCreatedAt, threshold, threshold, graceCutoff).Scan(&counts.MinSegmentAge, &counts.TombstoneGrace); err != nil {
+		return CompactSkipCounts{}, err
+	}
+	if err := s.reader.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM segments WHERE state = 'DRAINING' AND drain_until > ?`, nowUnix).Scan(&counts.DrainDelay); err != nil {
+		return CompactSkipCounts{}, err
+	}
+	return counts, nil
+}
+
 // SegmentRetainedObjects returns all objects in segID that are ACTIVE or within tombstone grace.
 func (s *Store) SegmentRetainedObjects(ctx context.Context, segID string, graceCutoff int64) (map[string]ObjectRecord, error) {
 	rows, err := s.reader.QueryContext(ctx, `

@@ -1765,3 +1765,87 @@ func TestPublishMetaReadBackDetectsWriterMismatchAndTruncation(t *testing.T) {
 		}
 	})
 }
+
+func TestCompactOnceReportTracksSkippedSafetyGates(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := newFullMemRemote()
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+	pins := NewReaderPins()
+	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+
+	// Flush one segment with 2000B object, then delete it with expired tombstone so retained=0.
+	delName := stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("D"), 2000))
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DeleteObject(ctx, "", format.TypeData, delName, time.Now().Add(-200*time.Second).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	// Plant a fresh crash-orphan segment (< 24h old).
+	freshOrphan := format.NewULID() + ".seg"
+	if err := rem.Put(ctx, "/segments/"+freshOrphan, 4, func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader([]byte("orpn"))), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) With 24h MinSegmentAge, the segment is skipped due to min_segment_age and the orphan due to orphan_min_age.
+	compStrict, err := NewCompactor(CompactorConfig{
+		Store:            st,
+		DataRemote:       rem,
+		Flusher:          fl,
+		Pins:             pins,
+		Staging:          sb,
+		SegmentMaxSize:   1 << 20,
+		TombstoneGrace:   100 * time.Second,
+		CompactThreshold: 0.50,
+		MinSegmentAge:    24 * time.Hour,
+		DrainDelay:       1 * time.Hour,
+		OrphanMinAge:     24 * time.Hour,
+		MinFreeDisk:      1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := compStrict.CompactOnceReport(ctx)
+	if err != nil {
+		t.Fatalf("CompactOnceReport (strict) failed: %v", err)
+	}
+	if rep.CandidatesFound != 0 || rep.SkippedMinSegmentAge != 1 || rep.SkippedOrphanMinAge != 1 {
+		t.Fatalf("strict report = %+v, want CandidatesFound=0 SkippedMinSegmentAge=1 SkippedOrphanMinAge=1", rep)
+	}
+
+	// 2) With short MinSegmentAge but long DrainDelay, segment repacks and enters DRAINING (held by drain_delay).
+	time.Sleep(1100 * time.Millisecond)
+	compRepack, err := NewCompactor(CompactorConfig{
+		Store:            st,
+		DataRemote:       rem,
+		Flusher:          fl,
+		Pins:             pins,
+		Staging:          sb,
+		SegmentMaxSize:   1 << 20,
+		TombstoneGrace:   100 * time.Second,
+		CompactThreshold: 0.50,
+		MinSegmentAge:    time.Millisecond,
+		DrainDelay:       1 * time.Hour,
+		OrphanMinAge:     24 * time.Hour,
+		MinFreeDisk:      1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err = compRepack.CompactOnceReport(ctx)
+	if err != nil {
+		t.Fatalf("CompactOnceReport (repack) failed: %v", err)
+	}
+	if rep.CandidatesFound != 1 || rep.SegmentsRepacked != 1 || rep.DrainingDeleted != 0 || rep.SkippedDrainDelay != 1 {
+		t.Fatalf("repack report = %+v, want CandidatesFound=1 SegmentsRepacked=1 DrainingDeleted=0 SkippedDrainDelay=1", rep)
+	}
+}

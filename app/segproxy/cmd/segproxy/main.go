@@ -115,42 +115,46 @@ Subcommands:
 }
 
 type commonConfig struct {
-	dataDir          string
-	adminSock        string
-	dataRemoteURL    string
-	metaRemoteURL    string
-	metaKeyFile      string
-	segmentSize      string
-	segmentMaxSize   string
-	flushMaxAge      time.Duration
-	flushConcurrency int
-	flushOnSnapshot  bool
-	diskCap          string
-	stagingCap       string
-	cacheMaxPackSize string
-	tombstoneGrace   time.Duration
-	compactThreshold float64
-	compactInterval  time.Duration
-	listenAddr       string
-	htpasswdPath     string
-	privateRepos     bool
+	dataDir              string
+	adminSock            string
+	dataRemoteURL        string
+	metaRemoteURL        string
+	metaKeyFile          string
+	segmentSize          string
+	segmentMaxSize       string
+	flushMaxAge          time.Duration
+	flushConcurrency     int
+	flushOnSnapshot      bool
+	diskCap              string
+	stagingCap           string
+	cacheMaxPackSize     string
+	tombstoneGrace       time.Duration
+	compactThreshold     float64
+	compactInterval      time.Duration
+	compactMinSegmentAge time.Duration
+	compactDrainDelay    time.Duration
+	listenAddr           string
+	htpasswdPath         string
+	privateRepos         bool
 }
 
 func defaultCommonConfig() commonConfig {
 	return commonConfig{
-		listenAddr:       "127.0.0.1:8000",
-		adminSock:        "/run/segproxy/admin.sock",
-		dataDir:          "/var/lib/segproxy",
-		segmentSize:      "256MiB",
-		segmentMaxSize:   "512MiB",
-		flushMaxAge:      2 * time.Hour,
-		flushConcurrency: 2,
-		diskCap:          "13.5GiB",
-		stagingCap:       "3.5GiB",
-		cacheMaxPackSize: "32MiB",
-		tombstoneGrace:   336 * time.Hour,
-		compactThreshold: 0.35,
-		compactInterval:  24 * time.Hour,
+		listenAddr:           "127.0.0.1:8000",
+		adminSock:            "/run/segproxy/admin.sock",
+		dataDir:              "/var/lib/segproxy",
+		segmentSize:          "256MiB",
+		segmentMaxSize:       "512MiB",
+		flushMaxAge:          2 * time.Hour,
+		flushConcurrency:     2,
+		diskCap:              "13.5GiB",
+		stagingCap:           "3.5GiB",
+		cacheMaxPackSize:     "32MiB",
+		tombstoneGrace:       336 * time.Hour,
+		compactThreshold:     0.35,
+		compactInterval:      24 * time.Hour,
+		compactMinSegmentAge: 24 * time.Hour,
+		compactDrainDelay:    1 * time.Hour,
 	}
 }
 
@@ -178,6 +182,8 @@ func runServe(args []string) int {
 	fs.DurationVar(&cfg.tombstoneGrace, "tombstone-grace", cfg.tombstoneGrace, "Grace window after DELETE before compaction reclaims bytes")
 	fs.Float64Var(&cfg.compactThreshold, "compact-threshold", cfg.compactThreshold, "Compact ACTIVE segments below retained ratio")
 	fs.DurationVar(&cfg.compactInterval, "compact-interval", cfg.compactInterval, "Interval between compaction sweeps")
+	fs.DurationVar(&cfg.compactMinSegmentAge, "compact-min-segment-age", cfg.compactMinSegmentAge, "Minimum age of an ACTIVE segment before compaction considers repacking it")
+	fs.DurationVar(&cfg.compactDrainDelay, "compact-drain-delay", cfg.compactDrainDelay, "Delay after repacking before deleting DRAINING source segments remotely")
 	fs.StringVar(&cfg.htpasswdPath, "htpasswd", cfg.htpasswdPath, "Optional htpasswd file for Basic Auth")
 	fs.BoolVar(&cfg.privateRepos, "private-repos", cfg.privateRepos, "Restrict each authenticated user to /<user> and /<user>/* repos (requires --htpasswd)")
 	if err := fs.Parse(args); err != nil {
@@ -247,6 +253,14 @@ func runServe(args []string) int {
 	}
 	if cfg.compactInterval <= 0 {
 		fmt.Fprintln(os.Stderr, "invalid --compact-interval: must be positive")
+		return 2
+	}
+	if cfg.compactMinSegmentAge <= 0 {
+		fmt.Fprintln(os.Stderr, "invalid --compact-min-segment-age: must be positive")
+		return 2
+	}
+	if cfg.compactDrainDelay <= 0 {
+		fmt.Fprintln(os.Stderr, "invalid --compact-drain-delay: must be positive")
 		return 2
 	}
 	if cfg.privateRepos && cfg.htpasswdPath == "" {
@@ -338,6 +352,8 @@ func runServe(args []string) int {
 		TombstoneGrace:   cfg.tombstoneGrace,
 		CompactThreshold: cfg.compactThreshold,
 		CompactInterval:  cfg.compactInterval,
+		MinSegmentAge:    cfg.compactMinSegmentAge,
+		DrainDelay:       cfg.compactDrainDelay,
 		Logger:           logger,
 	})
 	if err != nil {
@@ -477,11 +493,12 @@ func buildAdminMux(
 		w.WriteHeader(http.StatusOK)
 	})
 	mux.HandleFunc("POST /compact", func(w http.ResponseWriter, r *http.Request) {
-		if err := compactor.CompactOnce(r.Context()); err != nil {
+		report, err := compactor.CompactOnceReport(r.Context())
+		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		w.WriteHeader(http.StatusOK)
+		writeJSON(w, report)
 	})
 	mux.HandleFunc("POST /undelete", func(w http.ResponseWriter, r *http.Request) {
 		sinceUnix, err := parseSinceParam(r.URL.Query().Get("since"))
@@ -1024,10 +1041,13 @@ func runAdminTrigger(args []string, endpoint string) int {
 		return 1
 	}
 	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
 		fmt.Fprintf(os.Stderr, "admin %s HTTP %d: %s\n", endpoint, resp.StatusCode, strings.TrimSpace(string(body)))
 		return 1
+	}
+	if trimmed := strings.TrimSpace(string(body)); trimmed != "" {
+		fmt.Println(trimmed)
 	}
 	return 0
 }
