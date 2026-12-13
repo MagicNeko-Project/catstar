@@ -476,6 +476,9 @@ func exportFromRawSegments(
 	}
 	sort.Strings(segIDs)
 
+	_, destStatErr := os.Stat(destDir)
+	destPreExisted := destStatErr == nil
+
 	var (
 		report            ExportReport
 		exported          = make(map[string]int64)
@@ -594,6 +597,9 @@ func exportFromRawSegments(
 	}
 
 	if !repoSpecified && hasNonRootRepo {
+		if layoutInitialized {
+			cleanupExportDest(destDir, destPreExisted)
+		}
 		repos := make([]string, 0, len(seenRepos))
 		for r := range seenRepos {
 			repos = append(repos, r)
@@ -616,6 +622,20 @@ func exportFromRawSegments(
 	}
 
 	return report, nil
+}
+
+func cleanupExportDest(destDir string, preExisted bool) {
+	if !preExisted {
+		_ = os.RemoveAll(destDir)
+		return
+	}
+	entries, err := os.ReadDir(destDir)
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		_ = os.RemoveAll(filepath.Join(destDir, ent.Name()))
+	}
 }
 
 func writeVerifiedExportFile(dstPath string, r io.Reader, expectedLen uint64, expectedSHA [32]byte) error {

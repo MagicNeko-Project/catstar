@@ -1359,12 +1359,17 @@ func TestExportFromSegmentsRejectsAmbiguousMultiRepo(t *testing.T) {
 	cm, _ := NewCacheManager(st, 64<<20, sb)
 	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
 
+	// Put root-repo object in Segment 1 and named-repo object in Segment 2 so root files are written before named repo is seen.
+	stageTestObjectForRepo(t, st, sb, "", format.TypeConfig, []byte(`{"id":"root"}`))
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
 	stageTestObjectForRepo(t, st, sb, "laptop", format.TypeConfig, []byte(`{"id":"laptop"}`))
 	if err := fl.FlushAndPublish(ctx); err != nil {
 		t.Fatal(err)
 	}
 
-	destAmbiguous := filepath.Join(t.TempDir(), "ambiguous")
+	destAmbiguous := t.TempDir()
 	if _, err := Export(ctx, ExportConfig{
 		DestDir:      destAmbiguous,
 		DataRemote:   rem,
@@ -1372,13 +1377,13 @@ func TestExportFromSegmentsRejectsAmbiguousMultiRepo(t *testing.T) {
 	}); err == nil || !strings.Contains(err.Error(), "laptop") {
 		t.Fatalf("Export(FromSegments, unspecified repo) err = %v, want error listing laptop", err)
 	}
-	if _, err := os.Stat(filepath.Join(destAmbiguous, "data")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected destination dir untouched on ambiguous export error, stat err=%v", err)
+	if entries, rerr := os.ReadDir(destAmbiguous); rerr != nil || len(entries) != 0 {
+		t.Fatalf("expected destination dir cleaned up on ambiguous export error, entries=%v err=%v", entries, rerr)
 	}
 
-	destExplicit := filepath.Join(t.TempDir(), "laptop")
+	// Immediate retry into the same destination dir with explicit --repo succeeds.
 	rep, err := Export(ctx, ExportConfig{
-		DestDir:       destExplicit,
+		DestDir:       destAmbiguous,
 		Repo:          "laptop",
 		RepoSpecified: true,
 		DataRemote:    rem,
