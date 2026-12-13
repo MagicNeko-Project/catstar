@@ -22,6 +22,7 @@ import (
 var ErrNotFound = errors.New("remote resource not found")
 
 // RemoteEntry describes an object returned by a WebDAV directory listing.
+// Size is -1 when the server omits or fails to report getcontentlength.
 type RemoteEntry struct {
 	Name    string
 	Size    int64
@@ -456,6 +457,7 @@ func (c *WebDAVClient) List(ctx context.Context, dir string) ([]RemoteEntry, err
 }
 
 func extractEntryProps(propstats []propfindPropstat) (isCollection bool, size int64, modTime time.Time, ok bool) {
+	size = -1
 	for _, ps := range propstats {
 		if ps.Status != "" {
 			fields := strings.Fields(ps.Status)
@@ -468,7 +470,7 @@ func extractEntryProps(propstats []propfindPropstat) (isCollection bool, size in
 			isCollection = true
 		}
 		if ps.Prop.ContentLength != "" {
-			if n, err := strconv.ParseInt(strings.TrimSpace(ps.Prop.ContentLength), 10, 64); err == nil {
+			if n, err := strconv.ParseInt(strings.TrimSpace(ps.Prop.ContentLength), 10, 64); err == nil && n >= 0 {
 				size = n
 			}
 		}

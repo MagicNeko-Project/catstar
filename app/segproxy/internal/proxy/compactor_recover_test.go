@@ -1151,6 +1151,39 @@ func TestInflightPartialMetaSelfHealing(t *testing.T) {
 			t.Fatalf("StartupRecover err = %v, want ErrSplitBrainFence", err)
 		}
 	})
+
+	// Valid RMETMagic with a newer version must trigger ErrSplitBrainFence and NOT be deleted.
+	t.Run("newer-version-rmet-fences", func(t *testing.T) {
+		ctx := context.Background()
+		rem := newFullMemRemote()
+		st, err := store.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+		if err := st.BeginMetaPublish(ctx, 2); err != nil {
+			t.Fatal(err)
+		}
+		var raw [format.RMETHeaderSize]byte
+		copy(raw[0:8], format.RMETMagic)
+		raw[9] = 2 // unsupported future RMET version 2
+		snapPath := "/meta/" + MetaSnapshotFilename(2, false)
+		if err := rem.Put(ctx, snapPath, int64(len(raw)), func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(raw[:])), nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		sb := NewStagingBudget(64<<20, 0)
+		cm, _ := NewCacheManager(st, 64<<20, sb)
+		if err := StartupRecover(ctx, st, rem, rem, cm, sb, nil); !errors.Is(err, ErrSplitBrainFence) {
+			t.Fatalf("StartupRecover err = %v, want ErrSplitBrainFence", err)
+		}
+		if rc, _, gerr := rem.GetStream(ctx, snapPath); gerr != nil {
+			t.Fatalf("newer-version snapshot %s was deleted (get err=%v)", snapPath, gerr)
+		} else {
+			_ = rc.Close()
+		}
+	})
 }
 
 func TestMutableConfigPinIntegrity(t *testing.T) {
@@ -1428,5 +1461,133 @@ func TestVerifyAcquiresReaderPinsDuringSampling(t *testing.T) {
 	}
 	if !pins.TryMarkDeleting(segID) {
 		t.Fatal("TryMarkDeleting failed after Verify released reader pin")
+	}
+}
+
+type unknownSizeListRemote struct {
+	*fullMemRemote
+}
+
+func (u *unknownSizeListRemote) List(ctx context.Context, dir string) ([]remote.RemoteEntry, error) {
+	entries, err := u.fullMemRemote.List(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	for i := range entries {
+		entries[i].Size = -1
+	}
+	return entries, nil
+}
+
+func TestUnknownRemoteSizeFencesAndVerifies(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := &unknownSizeListRemote{fullMemRemote: newFullMemRemote()}
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+
+	stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("U"), 128))
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify must not report SizeMismatches when PROPFIND omits getcontentlength (Size == -1).
+	rep, err := Verify(ctx, VerifyConfig{Store: st, DataRemote: rem, MetaRemote: rem})
+	if err != nil {
+		t.Fatalf("Verify failed: %v", err)
+	}
+	if len(rep.SizeMismatches) != 0 {
+		t.Fatalf("SizeMismatches = %+v, want empty when remote omits size", rep.SizeMismatches)
+	}
+
+	// Inflight fence recovery with Size == -1 must inspect header via GetRange and fence on foreign writer.
+	if err := st.BeginMetaPublish(ctx, 2); err != nil {
+		t.Fatal(err)
+	}
+	hdr, err := (format.RMETHeader{Version: 1, MetaSeq: 2, WriterID: format.NewULID()}).Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapPath := "/meta/" + MetaSnapshotFilename(2, false)
+	if err := rem.Put(ctx, snapPath, int64(len(hdr)), func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(hdr[:])), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := StartupRecover(ctx, st, rem, rem, cm, sb, nil); !errors.Is(err, ErrSplitBrainFence) {
+		t.Fatalf("StartupRecover err = %v, want ErrSplitBrainFence", err)
+	}
+	if rc, _, gerr := rem.GetStream(ctx, snapPath); gerr != nil {
+		t.Fatalf("foreign snapshot %s was deleted despite Size == -1 (err=%v)", snapPath, gerr)
+	} else {
+		_ = rc.Close()
+	}
+}
+
+func TestCompactorFencesBeforeRepackUpload(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := newFullMemRemote()
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+	pins := NewReaderPins()
+	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+	comp, err := NewCompactor(CompactorConfig{
+		Store:            st,
+		DataRemote:       rem,
+		Flusher:          fl,
+		Pins:             pins,
+		Staging:          sb,
+		SegmentMaxSize:   1 << 20,
+		TombstoneGrace:   100 * time.Second,
+		CompactThreshold: 0.50,
+		MinSegmentAge:    time.Millisecond,
+		DrainDelay:       time.Millisecond,
+		OrphanMinAge:     24 * time.Hour,
+		MinFreeDisk:      1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("K"), 100))
+	expName := stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("E"), 2000))
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DeleteObject(ctx, "", format.TypeData, expName, time.Now().Unix()-500); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1100 * time.Millisecond)
+
+	// Another writer advances remote meta_seq to 2.
+	hdr, err := (format.RMETHeader{Version: 1, MetaSeq: 2, WriterID: format.NewULID()}).Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rem.Put(ctx, "/meta/"+MetaSnapshotFilename(2, false), int64(len(hdr)), func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(hdr[:])), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	segsBefore, _ := rem.List(ctx, "/segments")
+	if err := comp.CompactOnce(ctx); !errors.Is(err, ErrSplitBrainFence) {
+		t.Fatalf("CompactOnce err = %v, want ErrSplitBrainFence", err)
+	}
+	segsAfter, _ := rem.List(ctx, "/segments")
+	if len(segsAfter) != len(segsBefore) {
+		t.Fatalf("CompactOnce uploaded %d zombie segments before fencing", len(segsAfter)-len(segsBefore))
 	}
 }

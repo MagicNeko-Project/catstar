@@ -23,10 +23,11 @@ const (
 	rsegMagic              = "RSEG"
 	rsegVersion            = byte(0x01)
 
-	// RMETHeaderSize is the fixed header size for encrypted metadata snapshots.
+	// RMETHeaderSize is the fixed header size for metadata snapshots.
 	RMETHeaderSize = 64
-	rmetMagic      = "RMET\x00\x00\x00\x00"
-	rmetVersion    = uint16(1)
+	// RMETMagic is the 8-byte file header magic for metadata snapshots.
+	RMETMagic     = "RMET\x00\x00\x00\x00"
+	rmetVersion   = uint16(1)
 	RMETChunkSize  = 64 * 1024
 	RMETNonceSize  = 24
 )
@@ -306,7 +307,7 @@ func (h RMETHeader) Encode() ([RMETHeaderSize]byte, error) {
 	if chunkSize > 16*1024*1024 {
 		return buf, fmt.Errorf("RMET chunk size %d exceeds 16 MiB", chunkSize)
 	}
-	copy(buf[0:8], rmetMagic)
+	copy(buf[0:8], RMETMagic)
 	binary.BigEndian.PutUint16(buf[8:10], rmetVersion)
 	if h.Encrypted {
 		buf[10] = 1
@@ -322,7 +323,7 @@ func DecodeRMETHeader(raw []byte) (RMETHeader, error) {
 	if len(raw) != RMETHeaderSize {
 		return RMETHeader{}, fmt.Errorf("invalid RMET header length %d", len(raw))
 	}
-	if string(raw[0:8]) != rmetMagic {
+	if string(raw[0:8]) != RMETMagic {
 		return RMETHeader{}, fmt.Errorf("invalid RMET magic")
 	}
 	ver := binary.BigEndian.Uint16(raw[8:10])

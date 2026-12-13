@@ -343,7 +343,7 @@ func checkRemoteMetaFenceWithOpts(ctx context.Context, st *store.Store, metaRemo
 		if herr != nil {
 			// Invalid RMET magic indicates a corrupt/partial upload from our interrupted PUT;
 			// valid magic with an unsupported version or flags may belong to a newer writer.
-			if string(raw[0:8]) != "RMET0001" {
+			if string(raw[0:8]) != format.RMETMagic {
 				brokenNames = append(brokenNames, e.Name)
 				continue
 			}
@@ -999,7 +999,7 @@ func Verify(ctx context.Context, cfg VerifyConfig) (VerifyReport, error) {
 			report.MissingSegments = append(report.MissingSegments, seg.SegID)
 			continue
 		}
-		if ent.Size != seg.TotalBytes {
+		if ent.Size >= 0 && ent.Size != seg.TotalBytes {
 			report.SizeMismatches = append(report.SizeMismatches, fmt.Sprintf("%s (local=%d remote=%d)", seg.SegID, seg.TotalBytes, ent.Size))
 		}
 	}

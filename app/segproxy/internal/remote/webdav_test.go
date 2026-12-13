@@ -260,6 +260,23 @@ func TestWebDAVClientPropfindParsingAndDrainCap(t *testing.T) {
     </D:propstat>
   </D:response>
   <D:response>
+    <D:href>/meta/meta-000000000002.db.zst</D:href>
+    <D:propstat>
+      <D:prop><D:resourcetype/></D:prop>
+      <D:status>HTTP/1.1 200</D:status>
+    </D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/meta/meta-000000000003.db.zst</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:getcontentlength>0</D:getcontentlength>
+        <D:resourcetype/>
+      </D:prop>
+      <D:status>HTTP/1.1 200</D:status>
+    </D:propstat>
+  </D:response>
+  <D:response>
     <D:href>/meta/ignored.db.zst</D:href>
     <D:propstat>
       <D:prop><D:resourcetype/></D:prop>
@@ -286,8 +303,11 @@ func TestWebDAVClientPropfindParsingAndDrainCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("List failed: %v", err)
 	}
-	if len(entries) != 1 || entries[0].Name != "meta-000000000001.db.zst" || entries[0].Size != 42 {
-		t.Fatalf("List = %+v, want single meta-000000000001.db.zst (42B)", entries)
+	if len(entries) != 3 ||
+		entries[0].Name != "meta-000000000001.db.zst" || entries[0].Size != 42 ||
+		entries[1].Name != "meta-000000000002.db.zst" || entries[1].Size != -1 ||
+		entries[2].Name != "meta-000000000003.db.zst" || entries[2].Size != 0 {
+		t.Fatalf("List = %+v, want [42, -1, 0]", entries)
 	}
 
 	if _, err := client.GetRange(ctx, "/huge200", 10, 20); err == nil {

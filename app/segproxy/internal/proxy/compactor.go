@@ -160,6 +160,11 @@ func (c *Compactor) CompactOnce(ctx context.Context) error {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 
+	// Enforce single-writer fence before repacking or uploading any new segments.
+	if err := c.flusher.CheckFence(ctx); err != nil {
+		return fmt.Errorf("fence check before compaction: %w", err)
+	}
+
 	now := time.Now()
 	graceCutoff := now.Add(-c.tombstoneGrace).Unix()
 	minSegCreatedAt := now.Add(-c.minSegmentAge).Unix()
