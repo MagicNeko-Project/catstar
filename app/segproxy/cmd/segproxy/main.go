@@ -82,6 +82,8 @@ func run(args []string) int {
 		return runBootstrap(args[1:], false)
 	case "rebuild-from-segments":
 		return runBootstrap(args[1:], true)
+	case "export":
+		return runExport(args[1:])
 	case "undelete":
 		return runUndelete(args[1:])
 	case "verify":
@@ -104,6 +106,7 @@ Subcommands:
   serve                   Run restic REST proxy and background workers
   bootstrap               Rebuild local data-dir from latest remote meta-{seq}
   rebuild-from-segments   Catastrophic rebuild by scanning raw 48-byte .seg headers
+  export                  Export repository into a standard local restic directory
   undelete                Revive tombstoned objects within tombstone_grace
   verify                  Verify remote segment inventory and optional SHA-256 sampling
   flush                   Trigger immediate flush and meta-{seq} publish
@@ -546,6 +549,74 @@ func runBootstrap(args []string, rebuild bool) int {
 		fmt.Fprintf(os.Stderr, "%s failed: %v\n", name, err)
 		return 1
 	}
+	return 0
+}
+
+func runExport(args []string) int {
+	var (
+		destDir       string
+		dataDir       string
+		dataRemoteURL string
+		metaRemoteURL string
+		metaKeyFile   string
+		fromSegments  bool
+	)
+	fs := flag.NewFlagSet("export", flag.ContinueOnError)
+	fs.StringVar(&destDir, "dest", "", "Empty destination directory for the exported standard restic repository")
+	fs.StringVar(&dataRemoteURL, "data-remote", "", "WebDAV URL for .seg files")
+	fs.StringVar(&metaRemoteURL, "meta-remote", "", "Optional WebDAV URL for meta-{seq} snapshots")
+	fs.StringVar(&metaKeyFile, "meta-key-file", "", "Path to 32-byte key file for XChaCha20-Poly1305 snapshots")
+	fs.StringVar(&dataDir, "data-dir", "", "Optional local segproxy state directory to accelerate export from meta/, staging/, and cache/")
+	fs.BoolVar(&fromSegments, "from-segments", false, "Ignore meta-{seq} snapshots and extract directly from all remote .seg files")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if destDir == "" {
+		fmt.Fprintln(os.Stderr, "--dest is required")
+		return 2
+	}
+	if fromSegments && dataDir != "" {
+		fmt.Fprintln(os.Stderr, "--from-segments cannot be combined with --data-dir")
+		return 2
+	}
+	if dataRemoteURL == "" && dataDir == "" {
+		fmt.Fprintln(os.Stderr, "--data-remote is required")
+		return 2
+	}
+
+	metaKey, err := store.ReadMetaKeyFile(metaKeyFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
+	}
+
+	var dataRemote, metaRemote remote.RemoteStore
+	if dataRemoteURL != "" {
+		dataRemote, metaRemote, err = buildRemotes(dataRemoteURL, metaRemoteURL)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	report, err := proxy.Export(ctx, proxy.ExportConfig{
+		DestDir:      destDir,
+		DataRemote:   dataRemote,
+		MetaRemote:   metaRemote,
+		MetaKey:      metaKey,
+		DataDir:      dataDir,
+		FromSegments: fromSegments,
+		Logger:       slog.New(slog.NewTextHandler(os.Stderr, nil)),
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "export failed: %v\n", err)
+		return 1
+	}
+	enc, _ := json.MarshalIndent(report, "", "  ")
+	fmt.Println(string(enc))
 	return 0
 }
 

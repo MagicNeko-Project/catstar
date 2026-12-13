@@ -402,6 +402,28 @@ func (s *Store) ActiveRemoteObjects(ctx context.Context) ([]ObjectRecord, error)
 	return out, rows.Err()
 }
 
+// ActiveAllObjects returns all ACTIVE objects regardless of sync_state.
+func (s *Store) ActiveAllObjects(ctx context.Context) ([]ObjectRecord, error) {
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT type, name, size, sha256, live_state, sync_state, gen, staging_name, seg_id, payload_offset, pinned_local, created_at, tombstoned_at
+		FROM objects
+		WHERE live_state = 'ACTIVE'`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []ObjectRecord
+	for rows.Next() {
+		rec, err := scanObjectRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
 // Undelete revives TOMBSTONED objects tombstoned at or after sinceUnix whose backing segment (if any) is ACTIVE.
 // If types is empty, all object types are eligible.
 func (s *Store) Undelete(ctx context.Context, sinceUnix int64, types []format.ObjectType) (int64, error) {

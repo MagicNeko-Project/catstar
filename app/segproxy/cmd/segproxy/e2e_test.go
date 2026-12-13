@@ -699,4 +699,15 @@ func TestE2ERcloneServeWebDAVSmoke(t *testing.T) {
 	if out, err := exec.Command(binPath, "verify", "--admin-sock", proc.adminSock, "--sample", "100%").CombinedOutput(); err != nil {
 		t.Fatalf("verify against rclone failed: %v\n%s", err, out)
 	}
+
+	// Escape-hatch export: extract standard restic local repository from remote segments
+	// and verify restic check --read-data + restore directly with zero segproxy involvement.
+	exportDest := filepath.Join(t.TempDir(), "exported-restic-repo")
+	if out, err := exec.Command(binPath, "export", "--dest", exportDest, "--data-remote", webdavURL).CombinedOutput(); err != nil {
+		t.Fatalf("export against rclone failed: %v\n%s", err, out)
+	}
+	runRestic(t, exportDest, passFile, filepath.Join(t.TempDir(), "rc-exp"), "check", "--read-data")
+	exportRestore := filepath.Join(t.TempDir(), "restored-from-export")
+	runRestic(t, exportDest, passFile, filepath.Join(t.TempDir(), "rc-exp2"), "restore", "latest", "--target", exportRestore)
+	verifyRestoredTree(t, exportRestore, srcDir, sample)
 }
