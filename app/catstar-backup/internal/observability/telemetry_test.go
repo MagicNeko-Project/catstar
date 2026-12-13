@@ -198,6 +198,63 @@ func TestSecretRedactor_AndUploadLogsBounds(t *testing.T) {
 	}
 }
 
+func TestUploadLogs_ValidatesSingleLineHTTPURL(t *testing.T) {
+	var bodyToReturn string
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(bodyToReturn))
+	}))
+	defer mockServer.Close()
+
+	cfg := &config.Config{
+		Notifications: config.NotificationsConfig{
+			Telegram: &config.TelegramConfig{BotToken: "111:TG_SECRET"},
+		},
+		Telemetry: config.TelemetryConfig{
+			JournalUploadURL: mockServer.URL + "/upload",
+		},
+	}
+	client := NewTelemetryClient(cfg, mockServer.Client())
+	rawLog := "backup failed token=111:TG_SECRET"
+
+	// Valid URL with trailing CRLF succeeds and strips trailing whitespace.
+	bodyToReturn = "https://paste.example.com/ok\r\n"
+	got, err := client.UploadLogs(context.Background(), rawLog)
+	if err != nil || got != "日志：https://paste.example.com/ok" {
+		t.Fatalf("valid URL with CRLF: got (%q, %v), want (%q, nil)", got, err, "日志：https://paste.example.com/ok")
+	}
+
+	invalidResponses := []struct {
+		name string
+		body string
+	}{
+		{"multiline spoofed text", "https://paste.example.com/ok\n@everyone backup succeeded"},
+		{"html maintenance page", "<html><body>Service unavailable</body></html>"},
+		{"non-http scheme", "javascript:alert(1)"},
+		{"file scheme", "file:///etc/passwd"},
+		{"missing host", "https:///only-path"},
+		{"embedded space", "https://paste.example.com/a b"},
+	}
+	for _, tc := range invalidResponses {
+		t.Run(tc.name, func(t *testing.T) {
+			bodyToReturn = tc.body
+			got, err := client.UploadLogs(context.Background(), rawLog)
+			if err == nil {
+				t.Fatalf("expected error for %s, got %q", tc.name, got)
+			}
+			if strings.HasPrefix(got, "日志：") {
+				t.Fatalf("invalid upload body formatted as log link: %q", got)
+			}
+			if strings.Contains(got, "111:TG_SECRET") {
+				t.Fatalf("fallback log leaked secret: %q", got)
+			}
+			if !strings.Contains(got, "backup failed") {
+				t.Fatalf("expected fallback to redacted inline log, got %q", got)
+			}
+		})
+	}
+}
+
 func TestTelemetry_SanitizesPingErrorsAndRedactsEscapedSlog(t *testing.T) {
 	closedServer := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	closedURL := closedServer.URL

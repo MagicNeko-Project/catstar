@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/MagicNeko-Project/catstar-backup/internal/config"
 )
@@ -500,10 +501,27 @@ func (telemetry *TelemetryClient) UploadLogs(ctx context.Context, logText string
 		return redactedLog, fmt.Errorf("log upload response exceeded %d bytes", maxUploadResponseBytes)
 	}
 
-	trimmed := strings.TrimSpace(string(bodyBytes))
-	if trimmed == "" {
-		return redactedLog, fmt.Errorf("log upload returned empty response body")
+	uploadURL, err := validateUploadResponseURL(string(bodyBytes))
+	if err != nil {
+		return redactedLog, err
 	}
 
-	return fmt.Sprintf("日志：%s", trimmed), nil
+	return fmt.Sprintf("日志：%s", uploadURL), nil
+}
+
+func validateUploadResponseURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("log upload returned empty response body")
+	}
+	for _, r := range trimmed {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return "", errors.New("log upload returned non-URL response body")
+		}
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
+		return "", errors.New("log upload returned invalid HTTP(S) URL")
+	}
+	return trimmed, nil
 }
