@@ -830,6 +830,19 @@ func TestHandlerPostEvictsCacheUnderStagingGrowth(t *testing.T) {
 	if cm.CacheBytes() > 100 {
 		t.Fatalf("expected cache eviction on staged growth, CacheBytes = %d, want <= 100", cm.CacheBytes())
 	}
+
+	// Uncapped StagingBudget (cap == 0) must still track Used() so CacheManager eviction works.
+	uncapped := NewStagingBudget(0, 0)
+	if err := uncapped.Reserve(context.Background(), 128, nil); err != nil {
+		t.Fatalf("uncapped Reserve failed: %v", err)
+	}
+	if uncapped.Used() != 128 {
+		t.Fatalf("uncapped StagingBudget.Used() = %d, want 128", uncapped.Used())
+	}
+	uncapped.Release(128)
+	if uncapped.Used() != 0 {
+		t.Fatalf("uncapped StagingBudget.Used() after release = %d, want 0", uncapped.Used())
+	}
 }
 
 func TestHandlerGetReturns503OnRetryExhaustionForActiveObject(t *testing.T) {

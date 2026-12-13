@@ -199,15 +199,6 @@ func encryptSnapshotStream(dst io.Writer, src io.Reader, hdrBytes [format.RMETHe
 	return nil
 }
 
-// InspectSnapshotHeader reads and decodes the 64-byte RMET header from r.
-func InspectSnapshotHeader(r io.Reader) (format.RMETHeader, error) {
-	var raw [format.RMETHeaderSize]byte
-	if _, err := io.ReadFull(r, raw[:]); err != nil {
-		return format.RMETHeader{}, err
-	}
-	return format.DecodeRMETHeader(raw[:])
-}
-
 // ImportSnapshot decrypts (if encrypted), decompresses, and integrity-checks a snapshot file into destDBPath.
 func ImportSnapshot(ctx context.Context, srcMetaPath, remoteFilename, destDBPath string, key []byte) (format.RMETHeader, error) {
 	if len(key) != 0 && len(key) != MetaKeySize {
