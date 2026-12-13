@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -413,5 +414,244 @@ func TestCompactorCrashBeforePublishAndFatalRecoveryError(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "network outage") {
 		t.Fatalf("expected fatal GetStream error to fail RebuildFromSegments, got %v", err)
+	}
+}
+
+type strictMetaDirRemote struct {
+	*fullMemRemote
+	metaDirExists atomic.Bool
+}
+
+func (r *strictMetaDirRemote) EnsureDirs(_ context.Context, dirs ...string) error {
+	for _, d := range dirs {
+		if strings.Trim(d, "/") == "meta" {
+			r.metaDirExists.Store(true)
+		}
+	}
+	return nil
+}
+
+func (r *strictMetaDirRemote) List(ctx context.Context, dir string) ([]remote.RemoteEntry, error) {
+	if strings.Trim(dir, "/") == "meta" && !r.metaDirExists.Load() {
+		return nil, remote.ErrNotFound
+	}
+	return r.fullMemRemote.List(ctx, dir)
+}
+
+func (r *strictMetaDirRemote) Put(ctx context.Context, path string, size int64, getBody func() (io.ReadCloser, error)) error {
+	if strings.HasPrefix(path, "/meta/") && !r.metaDirExists.Load() {
+		return errors.New("HTTP 409 Conflict: missing /meta parent collection")
+	}
+	return r.fullMemRemote.Put(ctx, path, size, getBody)
+}
+
+func TestRebuildFromSegmentsEnsuresMetaDirOnStrictWebDAV(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	st, err := store.Open(srcDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rem := &strictMetaDirRemote{fullMemRemote: newFullMemRemote()}
+	rem.metaDirExists.Store(true)
+	cm, _ := NewCacheManager(st, 16<<20)
+	sb := NewStagingBudget(16<<20, 0)
+	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+
+	stageTestObject(t, st, sb, format.TypeConfig, []byte(`{"id":"strict-dav"}`))
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	// Wipe /meta collection completely (simulating missing WebDAV parent directory).
+	metas, _ := rem.fullMemRemote.List(ctx, "/meta")
+	for _, m := range metas {
+		_ = rem.Delete(ctx, "/meta/"+m.Name)
+	}
+	rem.metaDirExists.Store(false)
+
+	rebuildDir := t.TempDir()
+	if err := RebuildFromSegments(ctx, BootstrapConfig{
+		DataDir:    rebuildDir,
+		DataRemote: rem,
+		DiskCap:    16 << 20,
+		StagingCap: 16 << 20,
+	}); err != nil {
+		t.Fatalf("RebuildFromSegments on strict WebDAV with missing /meta failed: %v", err)
+	}
+	if !rem.metaDirExists.Load() {
+		t.Fatal("expected EnsureDirs(meta) to be called")
+	}
+
+	// Direct Flusher.PublishMetaIfDirty also recreates missing /meta collection before PUT.
+	st2, err := store.Open(rebuildDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st2.Close() }()
+	rem.metaDirExists.Store(false)
+	cm2, _ := NewCacheManager(st2, 16<<20)
+	sb2 := NewStagingBudget(16<<20, 0)
+	fl2, _ := NewFlusher(FlusherConfig{Store: st2, DataRemote: rem, Cache: cm2, Staging: sb2})
+	fl2.MarkMetaDirty()
+	if err := fl2.PublishMetaIfDirty(ctx); err != nil {
+		t.Fatalf("Flusher.PublishMetaIfDirty with missing /meta failed: %v", err)
+	}
+	if !rem.metaDirExists.Load() {
+		t.Fatal("expected Flusher.PublishMetaIfDirty to call EnsureDirs(meta)")
+	}
+}
+
+func TestBootstrapAndExportFailFastOnKeyMismatchAndPreserveLocalState(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	st, err := store.Open(srcDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rem := newFullMemRemote()
+	cm, _ := NewCacheManager(st, 16<<20)
+	sb := NewStagingBudget(16<<20, 0)
+
+	// Publish seq=1 unencrypted, then seq=2 encrypted.
+	flPlain, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+	stageTestObject(t, st, sb, format.TypeConfig, []byte(`{"id":"key-test"}`))
+	if err := flPlain.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var metaKey [32]byte
+	_, _ = rand.Read(metaKey[:])
+	flEnc, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb, MetaKey: metaKey[:]})
+	stageTestObject(t, st, sb, format.TypeSnapshots, []byte(`{"snap":"enc"}`))
+	if err := flEnc.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	// Populate an existing dataDir with sentinel files to verify failed Bootstrap does not wipe them.
+	targetDir := t.TempDir()
+	if err := store.EnsureLayout(targetDir); err != nil {
+		t.Fatal(err)
+	}
+	sentinelStaging := filepath.Join(targetDir, "staging", "keep-me")
+	sentinelMeta := filepath.Join(targetDir, "meta", "config")
+	sentinelDB := filepath.Join(targetDir, "meta.db")
+	_ = os.WriteFile(sentinelStaging, []byte("unflushed"), 0o600)
+	_ = os.WriteFile(sentinelMeta, []byte("old-meta"), 0o600)
+	_ = os.WriteFile(sentinelDB, []byte("old-db"), 0o600)
+
+	// Missing key must fail fast with ErrKeyRequired, preserve local sentinels, and NOT delete seq=2!
+	err = Bootstrap(ctx, BootstrapConfig{
+		DataDir:    targetDir,
+		DataRemote: rem,
+		MetaKey:    nil,
+		DiskCap:    16 << 20,
+		StagingCap: 16 << 20,
+	})
+	if !errors.Is(err, store.ErrKeyRequired) {
+		t.Fatalf("Bootstrap without key got %v, want ErrKeyRequired", err)
+	}
+	for _, p := range []string{sentinelStaging, sentinelMeta, sentinelDB} {
+		if _, serr := os.Stat(p); serr != nil {
+			t.Fatalf("failed Bootstrap wiped existing local file %s: %v", p, serr)
+		}
+	}
+	if _, _, gerr := rem.GetStream(ctx, "/meta/meta-000000000002.db.zst.enc"); gerr != nil {
+		t.Fatalf("Bootstrap deleted valid encrypted snapshot seq=2: %v", gerr)
+	}
+
+	// Export without key must also fail fast with ErrKeyRequired.
+	_, err = Export(ctx, ExportConfig{
+		DestDir:    filepath.Join(t.TempDir(), "exp-nokey"),
+		DataRemote: rem,
+		MetaKey:    nil,
+	})
+	if !errors.Is(err, store.ErrKeyRequired) {
+		t.Fatalf("Export without key got %v, want ErrKeyRequired", err)
+	}
+
+	// Unencrypted latest with key configured must fail fast with ErrUnencryptedSnapshot.
+	_ = rem.Delete(ctx, "/meta/meta-000000000002.db.zst.enc")
+	err = Bootstrap(ctx, BootstrapConfig{
+		DataDir:    targetDir,
+		DataRemote: rem,
+		MetaKey:    metaKey[:],
+		DiskCap:    16 << 20,
+		StagingCap: 16 << 20,
+	})
+	if !errors.Is(err, store.ErrUnencryptedSnapshot) {
+		t.Fatalf("Bootstrap on plaintext with key got %v, want ErrUnencryptedSnapshot", err)
+	}
+}
+
+type failGetRangeOnceRemote struct {
+	*fullMemRemote
+	failOnce atomic.Bool
+}
+
+func (r *failGetRangeOnceRemote) GetRange(ctx context.Context, path string, start, end int64) (io.ReadCloser, error) {
+	if r.failOnce.Swap(false) {
+		return nil, errors.New("temporary 503 during GetRange")
+	}
+	return r.fullMemRemote.GetRange(ctx, path, start, end)
+}
+
+func TestTransientGetRangeDuringInflightRecoveryDoesNotTriggerFence(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := &failGetRangeOnceRemote{fullMemRemote: newFullMemRemote()}
+	cm, _ := NewCacheManager(st, 16<<20)
+	sb := NewStagingBudget(16<<20, 0)
+
+	var fenceFired atomic.Bool
+	fl, _ := NewFlusher(FlusherConfig{
+		Store:      st,
+		DataRemote: rem,
+		Cache:      cm,
+		Staging:    sb,
+		OnFatalFence: func(error) {
+			fenceFired.Store(true)
+		},
+	})
+
+	// Simulate interrupted publish: seq=1 uploaded by THIS writer, inflight_meta_seq=1, local meta_seq=0.
+	if err := st.BeginMetaPublish(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	tmpSnap := filepath.Join(st.TmpDir(), "own-inflight.meta")
+	if err := st.ExportSnapshot(ctx, tmpSnap, "meta-000000000001.db.zst", 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(tmpSnap)
+	_ = rem.Put(ctx, "/meta/meta-000000000001.db.zst", int64(len(raw)), func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(raw)), nil
+	})
+
+	// Transient GetRange error must NOT trigger ErrSplitBrainFence or fire OnFatalFence.
+	rem.failOnce.Store(true)
+	fl.MarkMetaDirty()
+	err = fl.PublishMetaIfDirty(ctx)
+	if err == nil {
+		t.Fatal("expected transient GetRange error")
+	}
+	if errors.Is(err, ErrSplitBrainFence) || fenceFired.Load() {
+		t.Fatalf("transient GetRange falsely triggered split-brain fence: err=%v fenceFired=%v", err, fenceFired.Load())
+	}
+
+	// Next retry succeeds, recovers inflight seq=1, and publishes seq=2!
+	if err := fl.PublishMetaIfDirty(ctx); err != nil {
+		t.Fatalf("retry after transient GetRange failed: %v", err)
+	}
+	seq, _ := st.MetaSeq(ctx)
+	if seq != 2 {
+		t.Fatalf("meta_seq after recovery publish = %d, want 2", seq)
 	}
 }

@@ -323,8 +323,8 @@ func TestStoreSnapshotExportImportEncryptedAndPlain(t *testing.T) {
 		t.Fatalf("ExportSnapshot(plain) failed: %v", err)
 	}
 	// Downgrade rejection: key configured but snapshot unencrypted.
-	if _, err := ImportSnapshot(ctx, plainPath, "meta-000000000002.db.zst", destWrongAAD, key[:]); err == nil {
-		t.Fatal("expected error when importing unencrypted snapshot with key configured")
+	if _, err := ImportSnapshot(ctx, plainPath, "meta-000000000002.db.zst", destWrongAAD, key[:]); !errors.Is(err, ErrUnencryptedSnapshot) {
+		t.Fatalf("expected ErrUnencryptedSnapshot when importing unencrypted snapshot with key configured, got %v", err)
 	}
 
 	destPlain := filepath.Join(t.TempDir(), "restored_plain.db")

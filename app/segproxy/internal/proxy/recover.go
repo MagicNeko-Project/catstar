@@ -61,7 +61,7 @@ func StartupRecover(
 	}
 	staging.SetUsed(stagedBytes)
 
-	if err := checkStartupFence(ctx, st, metaRemote); err != nil {
+	if _, err := checkRemoteMetaFence(ctx, st, metaRemote); err != nil {
 		return err
 	}
 
@@ -180,54 +180,149 @@ func parseStagingFilename(stagingName string) (format.ObjectType, string, bool) 
 	return objType, rest[:dot], true
 }
 
-func checkStartupFence(ctx context.Context, st *store.Store, metaRemote remote.RemoteStore) error {
-	entries, err := metaRemote.List(ctx, "/meta")
-	if errors.Is(err, remote.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("startup fence check list /meta/: %w", err)
-	}
-	parsed := ParseMetaEntries(entries)
-	if len(parsed) == 0 {
-		return nil
-	}
+type fenceCheckResult struct {
+	parsedMeta     []MetaSnapshotEntry
+	localSeq       uint64
+	remoteMaxSeq   uint64
+	metaDirMissing bool
+}
 
+// checkRemoteMetaFence lists /meta, enforces single-writer sequence fencing, and recovers an
+// interrupted in-flight publish owned by this writer. Transport/context errors are returned
+// without wrapping ErrSplitBrainFence so callers can retry safely.
+func checkRemoteMetaFence(ctx context.Context, st *store.Store, metaRemote remote.RemoteStore) (fenceCheckResult, error) {
 	localSeq, err := st.MetaSeq(ctx)
 	if err != nil {
-		return err
+		return fenceCheckResult{}, err
 	}
 	inflightSeq, err := st.InflightMetaSeq(ctx)
 	if err != nil {
-		return err
+		return fenceCheckResult{}, err
 	}
 	writerID, err := st.WriterID(ctx)
 	if err != nil {
-		return err
+		return fenceCheckResult{}, err
+	}
+
+	entries, err := metaRemote.List(ctx, "/meta")
+	if errors.Is(err, remote.ErrNotFound) {
+		return fenceCheckResult{localSeq: localSeq, metaDirMissing: true}, nil
+	}
+	if err != nil {
+		return fenceCheckResult{}, fmt.Errorf("fence check list /meta/: %w", err)
+	}
+	parsed := ParseMetaEntries(entries)
+	if len(parsed) == 0 {
+		return fenceCheckResult{localSeq: localSeq}, nil
 	}
 
 	remoteMaxSeq := parsed[len(parsed)-1].Seq
 	if remoteMaxSeq <= localSeq {
-		return nil
+		return fenceCheckResult{
+			parsedMeta:   parsed,
+			localSeq:     localSeq,
+			remoteMaxSeq: remoteMaxSeq,
+		}, nil
 	}
-	if inflightSeq == remoteMaxSeq {
-		for _, e := range parsed {
-			if e.Seq != remoteMaxSeq {
-				continue
-			}
-			rc, err := metaRemote.GetRange(ctx, "/meta/"+e.Name, 0, int64(format.RMETHeaderSize-1))
-			if err != nil {
-				return fmt.Errorf("%w: remote=%d > local=%d", ErrSplitBrainFence, remoteMaxSeq, localSeq)
-			}
-			hdr, herr := store.InspectSnapshotHeader(rc)
-			_ = rc.Close()
-			if herr != nil || hdr.WriterID != writerID || hdr.MetaSeq != remoteMaxSeq {
-				return fmt.Errorf("%w: remote=%d > local=%d", ErrSplitBrainFence, remoteMaxSeq, localSeq)
-			}
+
+	if inflightSeq != remoteMaxSeq {
+		return fenceCheckResult{}, fmt.Errorf("%w: remote=%d > local=%d", ErrSplitBrainFence, remoteMaxSeq, localSeq)
+	}
+
+	matched := 0
+	for _, e := range parsed {
+		if e.Seq != remoteMaxSeq {
+			continue
 		}
-		return st.AdvanceMetaSeq(ctx, remoteMaxSeq)
+		rc, err := metaRemote.GetRange(ctx, "/meta/"+e.Name, 0, int64(format.RMETHeaderSize-1))
+		if err != nil {
+			return fenceCheckResult{}, fmt.Errorf("verify inflight snapshot %s: %w", e.Name, err)
+		}
+		var raw [format.RMETHeaderSize]byte
+		_, rerr := io.ReadFull(rc, raw[:])
+		_ = rc.Close()
+		if rerr != nil {
+			if ctx.Err() != nil {
+				return fenceCheckResult{}, ctx.Err()
+			}
+			return fenceCheckResult{}, fmt.Errorf("read inflight snapshot header %s: %w", e.Name, rerr)
+		}
+		hdr, herr := format.DecodeRMETHeader(raw[:])
+		if herr != nil || hdr.WriterID != writerID || hdr.MetaSeq != remoteMaxSeq {
+			return fenceCheckResult{}, fmt.Errorf("%w: remote=%d > local=%d", ErrSplitBrainFence, remoteMaxSeq, localSeq)
+		}
+		matched++
 	}
-	return fmt.Errorf("%w: remote=%d > local=%d", ErrSplitBrainFence, remoteMaxSeq, localSeq)
+	if matched == 0 {
+		return fenceCheckResult{}, fmt.Errorf("%w: remote=%d > local=%d", ErrSplitBrainFence, remoteMaxSeq, localSeq)
+	}
+
+	if err := st.AdvanceMetaSeq(ctx, remoteMaxSeq); err != nil {
+		return fenceCheckResult{}, err
+	}
+	return fenceCheckResult{
+		parsedMeta:   parsed,
+		localSeq:     remoteMaxSeq,
+		remoteMaxSeq: remoteMaxSeq,
+	}, nil
+}
+
+type restoredMetaSnapshot struct {
+	MaxSeenSeq uint64
+	BadNames   []string
+}
+
+func restoreLatestMetaSnapshot(
+	ctx context.Context,
+	metaRemote remote.RemoteStore,
+	tmpDir string,
+	destDBPath string,
+	metaKey []byte,
+	logger *slog.Logger,
+) (restoredMetaSnapshot, error) {
+	entries, err := metaRemote.List(ctx, "/meta")
+	if err != nil {
+		return restoredMetaSnapshot{}, fmt.Errorf("list remote /meta/: %w", err)
+	}
+	parsed := ParseMetaEntries(entries)
+	if len(parsed) == 0 {
+		return restoredMetaSnapshot{}, errors.New("no remote meta snapshots found")
+	}
+
+	res := restoredMetaSnapshot{
+		MaxSeenSeq: parsed[len(parsed)-1].Seq,
+	}
+	for i := len(parsed) - 1; i >= 0; i-- {
+		if ctx.Err() != nil {
+			return restoredMetaSnapshot{}, ctx.Err()
+		}
+		cand := parsed[i]
+		tmpMeta := filepath.Join(tmpDir, "restore-"+format.NewULID()+"-"+cand.Name)
+		if err := downloadToFile(ctx, metaRemote, "/meta/"+cand.Name, tmpMeta); err != nil {
+			_ = os.Remove(tmpMeta)
+			if ctx.Err() != nil {
+				return restoredMetaSnapshot{}, ctx.Err()
+			}
+			logger.Warn("failed to download meta snapshot candidate", "file", cand.Name, "err", err)
+			continue
+		}
+		_, err := store.ImportSnapshot(ctx, tmpMeta, cand.Name, destDBPath, metaKey)
+		_ = os.Remove(tmpMeta)
+		if err != nil {
+			if ctx.Err() != nil {
+				return restoredMetaSnapshot{}, ctx.Err()
+			}
+			if errors.Is(err, store.ErrKeyRequired) || errors.Is(err, store.ErrUnencryptedSnapshot) {
+				return restoredMetaSnapshot{}, fmt.Errorf("snapshot %s: %w", cand.Name, err)
+			}
+			logger.Warn("corrupt or unreadable meta snapshot; falling back", "file", cand.Name, "err", err)
+			res.BadNames = append(res.BadNames, cand.Name)
+			continue
+		}
+		logger.Info("restored meta.db from snapshot", "file", cand.Name, "seq", cand.Seq)
+		return res, nil
+	}
+	return restoredMetaSnapshot{}, errors.New("no valid meta snapshot could be restored")
 }
 
 func hydrateMissingPinnedMeta(ctx context.Context, st *store.Store, dataRemote remote.RemoteStore, logger *slog.Logger) error {
@@ -309,6 +404,9 @@ func Bootstrap(ctx context.Context, cfg BootstrapConfig) error {
 	if cfg.DataDir == "" || cfg.DataRemote == nil {
 		return errors.New("BootstrapConfig missing DataDir or DataRemote")
 	}
+	if len(cfg.MetaKey) != 0 && len(cfg.MetaKey) != store.MetaKeySize {
+		return fmt.Errorf("meta key must be %d bytes, got %d", store.MetaKeySize, len(cfg.MetaKey))
+	}
 	metaRemote := cfg.MetaRemote
 	if metaRemote == nil {
 		metaRemote = cfg.DataRemote
@@ -327,50 +425,36 @@ func Bootstrap(ctx context.Context, cfg BootstrapConfig) error {
 	if err := store.EnsureLayout(cfg.DataDir); err != nil {
 		return err
 	}
-	purgeTempFiles(filepath.Join(cfg.DataDir, "tmp"), false)
+
+	tmpDir := filepath.Join(cfg.DataDir, "tmp")
+	stagedDB := filepath.Join(tmpDir, "boot-restore-"+format.NewULID()+".db")
+	defer func() { _ = os.Remove(stagedDB) }()
+
+	// Download and verify a valid snapshot and pre-flight both remotes BEFORE wiping local state.
+	restoredMeta, err := restoreLatestMetaSnapshot(ctx, metaRemote, tmpDir, stagedDB, cfg.MetaKey, logger)
+	if err != nil {
+		return err
+	}
+	if _, err := cfg.DataRemote.List(ctx, "/segments"); err != nil && !errors.Is(err, remote.ErrNotFound) {
+		return fmt.Errorf("list remote /segments/: %w", err)
+	}
+	if err := metaRemote.EnsureDirs(ctx, "meta"); err != nil {
+		return fmt.Errorf("ensure remote /meta/: %w", err)
+	}
+
 	clearDirFiles(filepath.Join(cfg.DataDir, "meta"))
 	clearDirFiles(filepath.Join(cfg.DataDir, "staging"))
 	clearDirFiles(filepath.Join(cfg.DataDir, "cache"))
 
-	entries, err := metaRemote.List(ctx, "/meta")
-	if err != nil {
-		return fmt.Errorf("list remote /meta/: %w", err)
-	}
-	parsed := ParseMetaEntries(entries)
-	if len(parsed) == 0 {
-		return errors.New("no remote meta snapshots found")
-	}
-
-	tmpDir := filepath.Join(cfg.DataDir, "tmp")
 	dbPath := filepath.Join(cfg.DataDir, "meta.db")
-
-	var (
-		restored    bool
-		maxSeenSeq  = parsed[len(parsed)-1].Seq
-		badMetaName []string
-	)
-	for i := len(parsed) - 1; i >= 0; i-- {
-		cand := parsed[i]
-		tmpMeta := filepath.Join(tmpDir, "boot-"+format.NewULID()+"-"+cand.Name)
-		if err := downloadToFile(ctx, metaRemote, "/meta/"+cand.Name, tmpMeta); err != nil {
-			_ = os.Remove(tmpMeta)
-			logger.Warn("failed to download meta snapshot candidate", "file", cand.Name, "err", err)
-			continue
-		}
-		_, err := store.ImportSnapshot(ctx, tmpMeta, cand.Name, dbPath, cfg.MetaKey)
-		_ = os.Remove(tmpMeta)
-		if err != nil {
-			logger.Warn("corrupt or unreadable meta snapshot; falling back", "file", cand.Name, "err", err)
-			badMetaName = append(badMetaName, cand.Name)
-			continue
-		}
-		restored = true
-		logger.Info("restored meta.db from snapshot", "file", cand.Name, "seq", cand.Seq)
-		break
+	_ = os.Remove(dbPath + "-wal")
+	_ = os.Remove(dbPath + "-shm")
+	if err := os.Rename(stagedDB, dbPath); err != nil {
+		return fmt.Errorf("install restored meta.db: %w", err)
 	}
-	if !restored {
-		return errors.New("no valid meta snapshot could be restored; run rebuild-from-segments")
-	}
+	purgeTempFiles(tmpDir, false)
+	maxSeenSeq := restoredMeta.MaxSeenSeq
+	badMetaName := restoredMeta.BadNames
 
 	st, err := store.Open(cfg.DataDir)
 	if err != nil {
@@ -507,6 +591,9 @@ func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) error {
 	if cfg.DataDir == "" || cfg.DataRemote == nil {
 		return errors.New("RebuildFromSegments missing DataDir or DataRemote")
 	}
+	if len(cfg.MetaKey) != 0 && len(cfg.MetaKey) != store.MetaKeySize {
+		return fmt.Errorf("meta key must be %d bytes, got %d", store.MetaKeySize, len(cfg.MetaKey))
+	}
 	metaRemote := cfg.MetaRemote
 	if metaRemote == nil {
 		metaRemote = cfg.DataRemote
@@ -521,6 +608,19 @@ func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) error {
 		return err
 	}
 	defer func() { _ = lock.Release() }()
+
+	// Pre-flight remote endpoints before wiping any existing local state.
+	entries, err := cfg.DataRemote.List(ctx, "/segments")
+	if err != nil && !errors.Is(err, remote.ErrNotFound) {
+		return fmt.Errorf("list remote /segments/: %w", err)
+	}
+	if err := metaRemote.EnsureDirs(ctx, "meta"); err != nil {
+		return fmt.Errorf("ensure remote /meta/: %w", err)
+	}
+	metaEntries, err := metaRemote.List(ctx, "/meta")
+	if err != nil && !errors.Is(err, remote.ErrNotFound) {
+		return fmt.Errorf("list remote /meta/: %w", err)
+	}
 
 	if err := store.EnsureLayout(cfg.DataDir); err != nil {
 		return err
@@ -540,10 +640,6 @@ func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) error {
 	}
 	defer func() { _ = st.Close() }()
 
-	entries, err := cfg.DataRemote.List(ctx, "/segments")
-	if err != nil && !errors.Is(err, remote.ErrNotFound) {
-		return fmt.Errorf("list remote /segments/: %w", err)
-	}
 	var segIDs []string
 	for _, ent := range entries {
 		if !strings.HasSuffix(ent.Name, ".seg") {
@@ -574,10 +670,6 @@ func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) error {
 
 	// Ensure meta_seq stays ahead of any surviving remote meta-* entries.
 	var maxRemoteSeq uint64
-	metaEntries, err := metaRemote.List(ctx, "/meta")
-	if err != nil && !errors.Is(err, remote.ErrNotFound) {
-		return fmt.Errorf("list remote /meta/: %w", err)
-	}
 	if parsed := ParseMetaEntries(metaEntries); len(parsed) > 0 {
 		maxRemoteSeq = parsed[len(parsed)-1].Seq
 	}

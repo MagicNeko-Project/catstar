@@ -231,7 +231,7 @@ func ImportSnapshot(ctx context.Context, srcMetaPath, remoteFilename, destDBPath
 		return hdr, ErrKeyRequired
 	}
 	if !hdr.Encrypted && len(key) == MetaKeySize {
-		return hdr, errors.New("refusing unencrypted snapshot when meta key is configured")
+		return hdr, ErrUnencryptedSnapshot
 	}
 
 	tmpZstPath := destDBPath + ".zst-" + format.NewULID()

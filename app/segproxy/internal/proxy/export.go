@@ -74,6 +74,9 @@ func Export(ctx context.Context, cfg ExportConfig) (ExportReport, error) {
 	if cfg.DataRemote == nil && cfg.DataDir == "" {
 		return ExportReport{}, errors.New("ExportConfig requires DataRemote")
 	}
+	if len(cfg.MetaKey) != 0 && len(cfg.MetaKey) != store.MetaKeySize {
+		return ExportReport{}, fmt.Errorf("meta key must be %d bytes, got %d", store.MetaKeySize, len(cfg.MetaKey))
+	}
 	metaRemote := cfg.MetaRemote
 	if metaRemote == nil {
 		metaRemote = cfg.DataRemote
@@ -163,47 +166,10 @@ func exportFromRemoteMeta(
 		return ExportReport{}, err
 	}
 
-	entries, err := metaRemote.List(ctx, "/meta")
-	if err != nil {
-		return ExportReport{}, fmt.Errorf("list remote /meta/: %w", err)
-	}
-	parsed := ParseMetaEntries(entries)
-	if len(parsed) == 0 {
-		return ExportReport{}, errors.New("no remote meta snapshots found; retry with --from-segments")
-	}
-
 	tmpDir := filepath.Join(workDir, "tmp")
 	dbPath := filepath.Join(workDir, "meta.db")
-	var restored bool
-	for i := len(parsed) - 1; i >= 0; i-- {
-		if ctx.Err() != nil {
-			return ExportReport{}, ctx.Err()
-		}
-		cand := parsed[i]
-		tmpMeta := filepath.Join(tmpDir, "export-"+format.NewULID()+"-"+cand.Name)
-		if err := downloadToFile(ctx, metaRemote, "/meta/"+cand.Name, tmpMeta); err != nil {
-			_ = os.Remove(tmpMeta)
-			if ctx.Err() != nil {
-				return ExportReport{}, ctx.Err()
-			}
-			logger.Warn("failed to download meta snapshot candidate", "file", cand.Name, "err", err)
-			continue
-		}
-		_, err := store.ImportSnapshot(ctx, tmpMeta, cand.Name, dbPath, metaKey)
-		_ = os.Remove(tmpMeta)
-		if err != nil {
-			if ctx.Err() != nil {
-				return ExportReport{}, ctx.Err()
-			}
-			logger.Warn("corrupt or unreadable meta snapshot; falling back", "file", cand.Name, "err", err)
-			continue
-		}
-		restored = true
-		logger.Info("loaded remote metadata snapshot for export", "file", cand.Name, "seq", cand.Seq)
-		break
-	}
-	if !restored {
-		return ExportReport{}, errors.New("no valid meta snapshot could be restored; retry with --from-segments")
+	if _, err := restoreLatestMetaSnapshot(ctx, metaRemote, tmpDir, dbPath, metaKey, logger); err != nil {
+		return ExportReport{}, err
 	}
 
 	st, err := store.Open(workDir)

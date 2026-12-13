@@ -562,41 +562,17 @@ func (f *Flusher) uploadAndCommitBatch(ctx context.Context, batch []store.Object
 }
 
 func (f *Flusher) publishMetaLocked(ctx context.Context) error {
-	localSeq, err := f.store.MetaSeq(ctx)
+	fc, err := checkRemoteMetaFence(ctx, f.store, f.metaRemote)
 	if err != nil {
+		if errors.Is(err, ErrSplitBrainFence) {
+			f.fenceErr = err
+			f.logger.Error("split-brain fence triggered", "err", err)
+		}
 		return err
 	}
-	inflightSeq, err := f.store.InflightMetaSeq(ctx)
-	if err != nil {
-		return err
-	}
-	writerID, err := f.store.WriterID(ctx)
-	if err != nil {
-		return err
-	}
-
-	remoteEntries, err := f.listMetaDir(ctx)
-	if err != nil {
-		return fmt.Errorf("fence check list /meta/: %w", err)
-	}
-	parsedMeta := ParseMetaEntries(remoteEntries)
-
-	var remoteMaxSeq uint64
-	if len(parsedMeta) > 0 {
-		remoteMaxSeq = parsedMeta[len(parsedMeta)-1].Seq
-		if remoteMaxSeq > localSeq {
-			ownInflight := inflightSeq == remoteMaxSeq && f.allSeqEntriesMatchWriter(ctx, parsedMeta, remoteMaxSeq, writerID)
-			if !ownInflight {
-				fenceErr := fmt.Errorf("%w: remote=%d > local=%d", ErrSplitBrainFence, remoteMaxSeq, localSeq)
-				f.fenceErr = fenceErr
-				f.logger.Error("split-brain fence triggered", "err", fenceErr)
-				return fenceErr
-			}
-			// Persist recovered meta_seq before overwriting inflight_meta_seq for the next publish.
-			if err := f.store.AdvanceMetaSeq(ctx, remoteMaxSeq); err != nil {
-				return err
-			}
-			localSeq = remoteMaxSeq
+	if fc.metaDirMissing {
+		if err := f.metaRemote.EnsureDirs(ctx, "meta"); err != nil {
+			return fmt.Errorf("ensure remote /meta/: %w", err)
 		}
 	}
 
@@ -610,7 +586,7 @@ func (f *Flusher) publishMetaLocked(ctx context.Context) error {
 	segsAtSnapshot := f.segsSincePublish
 	f.stateMu.Unlock()
 
-	newSeq := max(localSeq, remoteMaxSeq) + 1
+	newSeq := max(fc.localSeq, fc.remoteMaxSeq) + 1
 	remoteFilename := MetaSnapshotFilename(newSeq, len(f.metaKey) == store.MetaKeySize)
 	tmpSnapPath := f.store.TmpDir() + "/pub-" + format.NewULID() + ".meta"
 	defer func() { _ = os.Remove(tmpSnapPath) }()
@@ -648,48 +624,13 @@ func (f *Flusher) publishMetaLocked(ctx context.Context) error {
 	f.segsSincePublish = max(0, f.segsSincePublish-segsAtSnapshot)
 	f.stateMu.Unlock()
 
-	f.pruneOldRemoteMeta(commitCtx, parsedMeta, newSeq, remoteFilename)
+	f.pruneOldRemoteMeta(commitCtx, fc.parsedMeta, newSeq, remoteFilename)
 
 	if err := f.store.CheckpointWAL(commitCtx); err != nil {
 		f.logger.Warn("wal_checkpoint after meta publish failed", "err", err)
 	}
 	f.logger.Info("published metadata snapshot", "seq", newSeq, "file", remoteFilename, "bytes", info.Size())
 	return nil
-}
-
-func (f *Flusher) listMetaDir(ctx context.Context) ([]remote.RemoteEntry, error) {
-	entries, err := f.metaRemote.List(ctx, "/meta")
-	if errors.Is(err, remote.ErrNotFound) {
-		return nil, nil
-	}
-	return entries, err
-}
-
-func (f *Flusher) allSeqEntriesMatchWriter(ctx context.Context, entries []MetaSnapshotEntry, seq uint64, writerID string) bool {
-	matched := 0
-	for _, e := range entries {
-		if e.Seq != seq {
-			continue
-		}
-		if !f.remoteSnapshotMatchesWriter(ctx, e.Name, seq, writerID) {
-			return false
-		}
-		matched++
-	}
-	return matched > 0
-}
-
-func (f *Flusher) remoteSnapshotMatchesWriter(ctx context.Context, filename string, expectedSeq uint64, writerID string) bool {
-	rc, err := f.metaRemote.GetRange(ctx, "/meta/"+filename, 0, int64(format.RMETHeaderSize-1))
-	if err != nil {
-		return false
-	}
-	defer func() { _ = rc.Close() }()
-	hdr, err := store.InspectSnapshotHeader(rc)
-	if err != nil {
-		return false
-	}
-	return hdr.WriterID == writerID && hdr.MetaSeq == expectedSeq
 }
 
 func (f *Flusher) pruneOldRemoteMeta(ctx context.Context, existing []MetaSnapshotEntry, newSeq uint64, newFilename string) {

@@ -28,6 +28,9 @@ const (
 // ErrKeyRequired indicates an encrypted snapshot cannot be decoded without a 32-byte key.
 var ErrKeyRequired = errors.New("meta key file required to decrypt encrypted snapshot")
 
+// ErrUnencryptedSnapshot indicates a plaintext snapshot was encountered while a meta key is configured.
+var ErrUnencryptedSnapshot = errors.New("refusing unencrypted snapshot when meta key is configured")
+
 // FileLock holds an exclusive advisory flock(2) on <data-dir>/proxy.lock.
 type FileLock struct {
 	file *os.File
