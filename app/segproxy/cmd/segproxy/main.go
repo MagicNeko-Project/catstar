@@ -1,0 +1,941 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime/debug"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/MagicNeko-Project/segproxy/internal/format"
+	"github.com/MagicNeko-Project/segproxy/internal/proxy"
+	"github.com/MagicNeko-Project/segproxy/internal/remote"
+	"github.com/MagicNeko-Project/segproxy/internal/store"
+)
+
+var (
+	version   = "dev"
+	gitCommit = ""
+	buildDate = ""
+)
+
+func init() {
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		if version == "dev" && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+			version = bi.Main.Version
+		}
+		for _, s := range bi.Settings {
+			switch s.Key {
+			case "vcs.revision":
+				if gitCommit == "" {
+					gitCommit = s.Value
+				}
+			case "vcs.time":
+				if buildDate == "" {
+					buildDate = s.Value
+				}
+			}
+		}
+	}
+	if gitCommit == "" {
+		gitCommit = "none"
+	}
+	if buildDate == "" {
+		buildDate = "unknown"
+	}
+}
+
+func main() {
+	os.Exit(run(os.Args[1:]))
+}
+
+func run(args []string) int {
+	if len(args) == 0 {
+		printUsage()
+		return 2
+	}
+	switch args[0] {
+	case "version", "--version", "-version":
+		fmt.Printf("%s %s (commit: %s, built: %s)\n", filepath.Base(os.Args[0]), version, gitCommit, buildDate)
+		return 0
+	case "-h", "--help", "help":
+		printUsage()
+		return 0
+	case "serve":
+		return runServe(args[1:])
+	case "bootstrap":
+		return runBootstrap(args[1:], false)
+	case "rebuild-from-segments":
+		return runBootstrap(args[1:], true)
+	case "undelete":
+		return runUndelete(args[1:])
+	case "verify":
+		return runVerify(args[1:])
+	case "flush":
+		return runAdminTrigger(args[1:], "/flush")
+	case "compact":
+		return runAdminTrigger(args[1:], "/compact")
+	default:
+		fmt.Fprintf(os.Stderr, "unknown subcommand %q\n", args[0])
+		printUsage()
+		return 2
+	}
+}
+
+func printUsage() {
+	fmt.Fprintln(os.Stderr, `Usage: segproxy <subcommand> [flags]
+
+Subcommands:
+  serve                   Run restic REST proxy and background workers
+  bootstrap               Rebuild local data-dir from latest remote meta-{seq}
+  rebuild-from-segments   Catastrophic rebuild by scanning raw 48-byte .seg headers
+  undelete                Revive tombstoned objects within tombstone_grace
+  verify                  Verify remote segment inventory and optional SHA-256 sampling
+  flush                   Trigger immediate flush and meta-{seq} publish
+  compact                 Trigger immediate compaction and orphan GC cycle
+  version                 Print version information`)
+}
+
+type commonConfig struct {
+	dataDir          string
+	adminSock        string
+	dataRemoteURL    string
+	metaRemoteURL    string
+	metaKeyFile      string
+	segmentSize      string
+	segmentMaxSize   string
+	flushMaxAge      time.Duration
+	flushOnSnapshot  bool
+	diskCap          string
+	stagingCap       string
+	tombstoneGrace   time.Duration
+	compactThreshold float64
+	compactInterval  time.Duration
+	minSegmentAge    time.Duration
+	drainDelay       time.Duration
+	listenAddr       string
+	htpasswdPath     string
+	memoryLimit      string
+}
+
+func defaultCommonConfig() commonConfig {
+	return commonConfig{
+		listenAddr:       "127.0.0.1:8000",
+		adminSock:        "/run/segproxy/admin.sock",
+		dataDir:          "/var/lib/segproxy",
+		segmentSize:      "256MiB",
+		segmentMaxSize:   "512MiB",
+		flushMaxAge:      6 * time.Hour,
+		diskCap:          "13.5GiB",
+		stagingCap:       "3.5GiB",
+		tombstoneGrace:   336 * time.Hour,
+		compactThreshold: 0.35,
+		compactInterval:  24 * time.Hour,
+		minSegmentAge:    24 * time.Hour,
+		drainDelay:       1 * time.Hour,
+		memoryLimit:      "192MiB",
+	}
+}
+
+func registerRemoteFlags(fs *flag.FlagSet, c *commonConfig) {
+	fs.StringVar(&c.dataDir, "data-dir", c.dataDir, "Local state directory")
+	fs.StringVar(&c.adminSock, "admin-sock", c.adminSock, "Unix socket path for control commands")
+	fs.StringVar(&c.dataRemoteURL, "data-remote", c.dataRemoteURL, "WebDAV URL for .seg files")
+	fs.StringVar(&c.metaRemoteURL, "meta-remote", c.metaRemoteURL, "Optional WebDAV URL for meta-{seq} snapshots")
+	fs.StringVar(&c.metaKeyFile, "meta-key-file", c.metaKeyFile, "Path to 32-byte key file for XChaCha20-Poly1305 snapshots")
+	fs.StringVar(&c.diskCap, "disk-cap", c.diskCap, "Maximum total local disk budget")
+	fs.StringVar(&c.stagingCap, "staging-cap", c.stagingCap, "Maximum staged data bytes before backpressure")
+}
+
+func runServe(args []string) int {
+	cfg := defaultCommonConfig()
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	registerRemoteFlags(fs, &cfg)
+	fs.StringVar(&cfg.listenAddr, "listen", cfg.listenAddr, "Restic REST API listen address")
+	fs.StringVar(&cfg.segmentSize, "segment-size", cfg.segmentSize, "Target staged bytes to trigger flush")
+	fs.StringVar(&cfg.segmentMaxSize, "segment-max-size", cfg.segmentMaxSize, "Maximum bytes per uploaded segment")
+	fs.DurationVar(&cfg.flushMaxAge, "flush-max-age", cfg.flushMaxAge, "Maximum age of staged object before flush")
+	fs.BoolVar(&cfg.flushOnSnapshot, "flush-on-snapshot", cfg.flushOnSnapshot, "Flush and publish synchronously on snapshot upload")
+	fs.DurationVar(&cfg.tombstoneGrace, "tombstone-grace", cfg.tombstoneGrace, "Grace window after DELETE before compaction reclaims bytes")
+	fs.Float64Var(&cfg.compactThreshold, "compact-threshold", cfg.compactThreshold, "Compact ACTIVE segments below retained ratio")
+	fs.DurationVar(&cfg.compactInterval, "compact-interval", cfg.compactInterval, "Interval between compaction sweeps")
+	fs.DurationVar(&cfg.minSegmentAge, "min-segment-age", cfg.minSegmentAge, "Minimum segment age before compaction")
+	fs.DurationVar(&cfg.drainDelay, "drain-delay", cfg.drainDelay, "Wait duration before deleting DRAINING remote segments")
+	fs.StringVar(&cfg.htpasswdPath, "htpasswd", cfg.htpasswdPath, "Optional htpasswd file for Basic Auth")
+	fs.StringVar(&cfg.memoryLimit, "memory-limit", cfg.memoryLimit, "Soft Go memory limit when GOMEMLIMIT is unset")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if cfg.dataRemoteURL == "" {
+		fmt.Fprintln(os.Stderr, "--data-remote is required")
+		return 2
+	}
+
+	if os.Getenv("GOMEMLIMIT") == "" && cfg.memoryLimit != "" {
+		if memBytes, err := parseByteSize(cfg.memoryLimit); err == nil && memBytes > 0 {
+			debug.SetMemoryLimit(memBytes)
+		}
+	}
+
+	segSize, err := parseByteSize(cfg.segmentSize)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid --segment-size: %v\n", err)
+		return 2
+	}
+	segMaxSize, err := parseByteSize(cfg.segmentMaxSize)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid --segment-max-size: %v\n", err)
+		return 2
+	}
+	diskCap, err := parseByteSize(cfg.diskCap)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid --disk-cap: %v\n", err)
+		return 2
+	}
+	stagingCap, err := parseByteSize(cfg.stagingCap)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid --staging-cap: %v\n", err)
+		return 2
+	}
+	metaKey, err := store.ReadMetaKeyFile(cfg.metaKeyFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
+	}
+
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	lock, err := store.AcquireLock(cfg.dataDir)
+	if err != nil {
+		logger.Error("lock failed", "err", err)
+		return 1
+	}
+	defer func() { _ = lock.Release() }()
+
+	st, err := store.Open(cfg.dataDir)
+	if err != nil {
+		logger.Error("open store failed", "err", err)
+		return 1
+	}
+	defer func() { _ = st.Close() }()
+
+	dataRemote, metaRemote, err := buildRemotes(cfg.dataRemoteURL, cfg.metaRemoteURL)
+	if err != nil {
+		logger.Error("init remote store failed", "err", err)
+		return 1
+	}
+
+	initCtx, initCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	if err := dataRemote.EnsureDirs(initCtx, "segments"); err != nil {
+		initCancel()
+		logger.Error("ensure remote /segments failed", "err", err)
+		return 1
+	}
+	if err := metaRemote.EnsureDirs(initCtx, "meta"); err != nil {
+		initCancel()
+		logger.Error("ensure remote /meta failed", "err", err)
+		return 1
+	}
+
+	cacheMgr, err := proxy.NewCacheManager(st, diskCap)
+	if err != nil {
+		initCancel()
+		logger.Error("init cache manager failed", "err", err)
+		return 1
+	}
+	stagingBudget := proxy.NewStagingBudget(stagingCap, 0)
+	pins := proxy.NewReaderPins()
+
+	if err := proxy.StartupRecover(initCtx, st, dataRemote, metaRemote, cacheMgr, stagingBudget, logger); err != nil {
+		initCancel()
+		logger.Error("startup recovery failed", "err", err)
+		return 1
+	}
+	initCancel()
+
+	runCtx, cancelRun := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancelRun()
+
+	var fenceOnce sync.Once
+	var fencedErr error
+	var fencedMu sync.Mutex
+
+	flusher, err := proxy.NewFlusher(proxy.FlusherConfig{
+		Store:          st,
+		DataRemote:     dataRemote,
+		MetaRemote:     metaRemote,
+		Cache:          cacheMgr,
+		Staging:        stagingBudget,
+		MetaKey:        metaKey,
+		SegmentSize:    segSize,
+		SegmentMaxSize: segMaxSize,
+		FlushMaxAge:    cfg.flushMaxAge,
+		OnFatalFence: func(err error) {
+			fenceOnce.Do(func() {
+				fencedMu.Lock()
+				fencedErr = err
+				fencedMu.Unlock()
+				cancelRun()
+			})
+		},
+		Logger: logger,
+	})
+	if err != nil {
+		logger.Error("init flusher failed", "err", err)
+		return 1
+	}
+
+	compactor, err := proxy.NewCompactor(proxy.CompactorConfig{
+		Store:            st,
+		DataRemote:       dataRemote,
+		Flusher:          flusher,
+		Pins:             pins,
+		Staging:          stagingBudget,
+		SegmentMaxSize:   segMaxSize,
+		TombstoneGrace:   cfg.tombstoneGrace,
+		CompactThreshold: cfg.compactThreshold,
+		CompactInterval:  cfg.compactInterval,
+		MinSegmentAge:    cfg.minSegmentAge,
+		DrainDelay:       cfg.drainDelay,
+		Logger:           logger,
+	})
+	if err != nil {
+		logger.Error("init compactor failed", "err", err)
+		return 1
+	}
+
+	handler, err := proxy.NewHandler(proxy.HandlerConfig{
+		Store:           st,
+		DataRemote:      dataRemote,
+		Cache:           cacheMgr,
+		Staging:         stagingBudget,
+		Pins:            pins,
+		Flusher:         flusher,
+		FlushOnSnapshot: cfg.flushOnSnapshot,
+		HtpasswdPath:    cfg.htpasswdPath,
+		Logger:          logger,
+	})
+	if err != nil {
+		logger.Error("init HTTP handler failed", "err", err)
+		return 1
+	}
+
+	httpLn, err := net.Listen("tcp", cfg.listenAddr)
+	if err != nil {
+		logger.Error("listen HTTP failed", "addr", cfg.listenAddr, "err", err)
+		return 1
+	}
+	httpSrv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	var adminSrv *http.Server
+	var adminLn net.Listener
+	if cfg.adminSock != "" {
+		if err := os.MkdirAll(filepath.Dir(cfg.adminSock), 0o750); err != nil {
+			logger.Error("create admin socket dir failed", "err", err)
+			return 1
+		}
+		_ = os.Remove(cfg.adminSock)
+		adminLn, err = net.Listen("unix", cfg.adminSock)
+		if err != nil {
+			logger.Error("listen admin socket failed", "path", cfg.adminSock, "err", err)
+			return 1
+		}
+		_ = os.Chmod(cfg.adminSock, 0o600)
+		adminSrv = &http.Server{
+			Handler:           buildAdminMux(st, dataRemote, metaRemote, metaKey, cacheMgr, stagingBudget, flusher, compactor),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		defer func() { _ = os.Remove(cfg.adminSock) }()
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		flusher.Run(runCtx)
+	}()
+	go func() {
+		defer wg.Done()
+		compactor.Run(runCtx)
+	}()
+
+	errCh := make(chan error, 2)
+	go func() {
+		if err := httpSrv.Serve(httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("HTTP server: %w", err)
+		}
+	}()
+	if adminSrv != nil {
+		go func() {
+			if err := adminSrv.Serve(adminLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("admin server: %w", err)
+			}
+		}()
+	}
+
+	logger.Info("segproxy serving", "listen", httpLn.Addr().String(), "data_dir", cfg.dataDir)
+
+	var exitCode int
+	select {
+	case <-runCtx.Done():
+	case srvErr := <-errCh:
+		logger.Error("server error", "err", srvErr)
+		exitCode = 1
+		cancelRun()
+	}
+
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancelShutdown()
+
+	if adminSrv != nil {
+		_ = adminSrv.Shutdown(shutdownCtx)
+	}
+	_ = httpSrv.Shutdown(shutdownCtx)
+	wg.Wait()
+
+	fencedMu.Lock()
+	fErr := fencedErr
+	fencedMu.Unlock()
+	if fErr != nil {
+		logger.Error("exiting due to split-brain fence", "err", fErr)
+		return 1
+	}
+
+	flushCtx, cancelFlush := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancelFlush()
+	if err := flusher.FlushAndPublish(flushCtx); err != nil {
+		logger.Error("final shutdown flush/publish failed", "err", err)
+		return 1
+	}
+	return exitCode
+}
+
+func buildAdminMux(
+	st *store.Store,
+	dataRemote remote.RemoteStore,
+	metaRemote remote.RemoteStore,
+	metaKey []byte,
+	cacheMgr *proxy.CacheManager,
+	staging *proxy.StagingBudget,
+	flusher *proxy.Flusher,
+	compactor *proxy.Compactor,
+) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /flush", func(w http.ResponseWriter, r *http.Request) {
+		if err := flusher.FlushAndPublish(r.Context()); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("POST /compact", func(w http.ResponseWriter, r *http.Request) {
+		if err := compactor.CompactOnce(r.Context()); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("POST /undelete", func(w http.ResponseWriter, r *http.Request) {
+		sinceUnix, err := parseSinceParam(r.URL.Query().Get("since"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		types, err := parseTypesParam(r.URL.Query().Get("type"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		count, err := st.Undelete(r.Context(), sinceUnix, types)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if count > 0 {
+			flusher.MarkMetaDirty()
+			if err := flusher.PublishMetaIfDirty(r.Context()); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+		writeJSON(w, map[string]any{"revived": count})
+	})
+	mux.HandleFunc("POST /verify", func(w http.ResponseWriter, r *http.Request) {
+		sampleCount, _ := strconv.Atoi(r.URL.Query().Get("sample"))
+		samplePct, _ := strconv.ParseFloat(r.URL.Query().Get("sample_percent"), 64)
+		report, err := proxy.Verify(r.Context(), proxy.VerifyConfig{
+			Store:         st,
+			DataRemote:    dataRemote,
+			MetaRemote:    metaRemote,
+			MetaKey:       metaKey,
+			SampleCount:   sampleCount,
+			SamplePercent: samplePct,
+		})
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, report)
+	})
+	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
+		seq, _ := st.MetaSeq(r.Context())
+		segs, _ := st.ActiveSegments(r.Context())
+		writeJSON(w, map[string]any{
+			"meta_seq":        seq,
+			"staged_bytes":    staging.Used(),
+			"cache_bytes":     cacheMgr.CacheBytes(),
+			"active_segments": len(segs),
+		})
+	})
+	return mux
+}
+
+func runBootstrap(args []string, rebuild bool) int {
+	cfg := defaultCommonConfig()
+	name := "bootstrap"
+	if rebuild {
+		name = "rebuild-from-segments"
+	}
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	registerRemoteFlags(fs, &cfg)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if cfg.dataRemoteURL == "" {
+		fmt.Fprintln(os.Stderr, "--data-remote is required")
+		return 2
+	}
+	diskCap, err := parseByteSize(cfg.diskCap)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid --disk-cap: %v\n", err)
+		return 2
+	}
+	stagingCap, err := parseByteSize(cfg.stagingCap)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid --staging-cap: %v\n", err)
+		return 2
+	}
+	metaKey, err := store.ReadMetaKeyFile(cfg.metaKeyFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
+	}
+	dataRemote, metaRemote, err := buildRemotes(cfg.dataRemoteURL, cfg.metaRemoteURL)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	bCfg := proxy.BootstrapConfig{
+		DataDir:    cfg.dataDir,
+		DataRemote: dataRemote,
+		MetaRemote: metaRemote,
+		MetaKey:    metaKey,
+		DiskCap:    diskCap,
+		StagingCap: stagingCap,
+		Logger:     slog.New(slog.NewTextHandler(os.Stderr, nil)),
+	}
+	if rebuild {
+		err = proxy.RebuildFromSegments(ctx, bCfg)
+	} else {
+		err = proxy.Bootstrap(ctx, bCfg)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s failed: %v\n", name, err)
+		return 1
+	}
+	return 0
+}
+
+func runUndelete(args []string) int {
+	cfg := defaultCommonConfig()
+	sinceRaw := "336h"
+	typeRaw := ""
+
+	fs := flag.NewFlagSet("undelete", flag.ContinueOnError)
+	registerRemoteFlags(fs, &cfg)
+	fs.StringVar(&sinceRaw, "since", sinceRaw, "Revive objects tombstoned since duration (e.g. 24h), RFC3339, or unix epoch")
+	fs.StringVar(&typeRaw, "type", typeRaw, "Optional comma-separated object types (snapshots,index,data,keys,config)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	sinceUnix, err := parseSinceParam(sinceRaw)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid --since: %v\n", err)
+		return 2
+	}
+	types, err := parseTypesParam(typeRaw)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid --type: %v\n", err)
+		return 2
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if client, ok := tryAdminClient(cfg.adminSock); ok {
+		q := url.Values{}
+		q.Set("since", strconv.FormatInt(sinceUnix, 10))
+		if typeRaw != "" {
+			q.Set("type", typeRaw)
+		}
+		resp, err := client.Post("http://unix/undelete?"+q.Encode(), "", nil)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "admin undelete failed: %v\n", err)
+			return 1
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			fmt.Fprintf(os.Stderr, "admin undelete HTTP %d: %s\n", resp.StatusCode, strings.TrimSpace(string(body)))
+			return 1
+		}
+		var out struct {
+			Revived int64 `json:"revived"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		fmt.Printf("revived %d object(s)\n", out.Revived)
+		if out.Revived > 0 {
+			fmt.Println("hint: if you pruned data/index packs, run 'restic repair index' to rebuild restic indexes")
+		}
+		return 0
+	}
+
+	lock, err := store.AcquireLock(cfg.dataDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
+	}
+	defer func() { _ = lock.Release() }()
+
+	st, err := store.Open(cfg.dataDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
+	}
+	defer func() { _ = st.Close() }()
+
+	revived, err := st.Undelete(ctx, sinceUnix, types)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "undelete failed: %v\n", err)
+		return 1
+	}
+	if revived > 0 {
+		if err := st.MarkMetaDirtyKV(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "mark meta dirty failed: %v\n", err)
+			return 1
+		}
+		if cfg.dataRemoteURL != "" {
+			metaKey, err := store.ReadMetaKeyFile(cfg.metaKeyFile)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "%v\n", err)
+				return 1
+			}
+			dataRemote, metaRemote, err := buildRemotes(cfg.dataRemoteURL, cfg.metaRemoteURL)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "%v\n", err)
+				return 1
+			}
+			cm, err := proxy.NewCacheManager(st, 0)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "%v\n", err)
+				return 1
+			}
+			fl, err := proxy.NewFlusher(proxy.FlusherConfig{
+				Store:      st,
+				DataRemote: dataRemote,
+				MetaRemote: metaRemote,
+				Cache:      cm,
+				Staging:    proxy.NewStagingBudget(0, 0),
+				MetaKey:    metaKey,
+			})
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "%v\n", err)
+				return 1
+			}
+			if err := fl.PublishMetaIfDirty(ctx); err != nil {
+				fmt.Fprintf(os.Stderr, "publish meta after undelete failed: %v\n", err)
+				return 1
+			}
+		}
+	}
+	fmt.Printf("revived %d object(s)\n", revived)
+	if revived > 0 {
+		fmt.Println("hint: if you pruned data/index packs, run 'restic repair index' to rebuild restic indexes")
+	}
+	return 0
+}
+
+func runVerify(args []string) int {
+	cfg := defaultCommonConfig()
+	sampleRaw := "0"
+
+	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
+	registerRemoteFlags(fs, &cfg)
+	fs.StringVar(&sampleRaw, "sample", sampleRaw, "Number (e.g. 20) or percentage (e.g. 5%) of REMOTE objects to verify via SHA-256")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	sampleCount, samplePct, err := parseSampleSpec(sampleRaw)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid --sample: %v\n", err)
+		return 2
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	var report proxy.VerifyReport
+	if client, ok := tryAdminClient(cfg.adminSock); ok {
+		q := url.Values{}
+		q.Set("sample", strconv.Itoa(sampleCount))
+		q.Set("sample_percent", strconv.FormatFloat(samplePct, 'f', 4, 64))
+		resp, err := client.Post("http://unix/verify?"+q.Encode(), "", nil)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "admin verify failed: %v\n", err)
+			return 1
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			fmt.Fprintf(os.Stderr, "admin verify HTTP %d: %s\n", resp.StatusCode, strings.TrimSpace(string(body)))
+			return 1
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&report); err != nil {
+			fmt.Fprintf(os.Stderr, "decode verify report: %v\n", err)
+			return 1
+		}
+	} else {
+		if cfg.dataRemoteURL == "" {
+			fmt.Fprintln(os.Stderr, "--data-remote is required when daemon is not running")
+			return 2
+		}
+		metaKey, err := store.ReadMetaKeyFile(cfg.metaKeyFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+		dataRemote, metaRemote, err := buildRemotes(cfg.dataRemoteURL, cfg.metaRemoteURL)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+		lock, err := store.AcquireLock(cfg.dataDir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+		defer func() { _ = lock.Release() }()
+
+		st, err := store.Open(cfg.dataDir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+		defer func() { _ = st.Close() }()
+
+		report, err = proxy.Verify(ctx, proxy.VerifyConfig{
+			Store:         st,
+			DataRemote:    dataRemote,
+			MetaRemote:    metaRemote,
+			MetaKey:       metaKey,
+			SampleCount:   sampleCount,
+			SamplePercent: samplePct,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "verify failed: %v\n", err)
+			return 1
+		}
+	}
+
+	enc, _ := json.MarshalIndent(report, "", "  ")
+	fmt.Println(string(enc))
+
+	if len(report.MissingSegments) > 0 || len(report.SizeMismatches) > 0 || len(report.SamplesFailed) > 0 || report.MetaError != "" || (report.LatestMetaFile != "" && !report.MetaVerified) {
+		return 1
+	}
+	return 0
+}
+
+func runAdminTrigger(args []string, endpoint string) int {
+	adminSock := "/run/segproxy/admin.sock"
+	fs := flag.NewFlagSet(strings.TrimPrefix(endpoint, "/"), flag.ContinueOnError)
+	fs.StringVar(&adminSock, "admin-sock", adminSock, "Unix socket path for running segproxy daemon")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	client := unixHTTPClient(adminSock)
+	resp, err := client.Post("http://unix"+endpoint, "", nil)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "admin %s failed: %v\n", endpoint, err)
+		return 1
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		fmt.Fprintf(os.Stderr, "admin %s HTTP %d: %s\n", endpoint, resp.StatusCode, strings.TrimSpace(string(body)))
+		return 1
+	}
+	return 0
+}
+
+func buildRemotes(dataURL, metaURL string) (remote.RemoteStore, remote.RemoteStore, error) {
+	dataRem, err := remote.NewWebDAVClient(dataURL, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("data-remote: %w", err)
+	}
+	if metaURL == "" || metaURL == dataURL {
+		return dataRem, dataRem, nil
+	}
+	metaRem, err := remote.NewWebDAVClient(metaURL, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("meta-remote: %w", err)
+	}
+	return dataRem, metaRem, nil
+}
+
+func unixHTTPClient(sockPath string) *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
+			},
+		},
+	}
+}
+
+func tryAdminClient(sockPath string) (*http.Client, bool) {
+	if sockPath == "" {
+		return nil, false
+	}
+	c := unixHTTPClient(sockPath)
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix/status", nil)
+	resp, err := c.Do(req)
+	if err != nil {
+		return nil, false
+	}
+	_ = resp.Body.Close()
+	return c, resp.StatusCode == http.StatusOK
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func parseByteSize(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, errors.New("empty byte size")
+	}
+	suffixes := []struct {
+		suffix string
+		mult   float64
+	}{
+		{"GiB", 1024 * 1024 * 1024},
+		{"MiB", 1024 * 1024},
+		{"KiB", 1024},
+		{"GB", 1000 * 1000 * 1000},
+		{"MB", 1000 * 1000},
+		{"KB", 1000},
+		{"G", 1024 * 1024 * 1024},
+		{"M", 1024 * 1024},
+		{"K", 1024},
+		{"B", 1},
+	}
+	for _, entry := range suffixes {
+		if len(s) > len(entry.suffix) && strings.EqualFold(s[len(s)-len(entry.suffix):], entry.suffix) {
+			numPart := strings.TrimSpace(s[:len(s)-len(entry.suffix)])
+			val, err := strconv.ParseFloat(numPart, 64)
+			if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
+				return 0, fmt.Errorf("invalid byte size %q", raw)
+			}
+			return int64(val * entry.mult), nil
+		}
+	}
+	val, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || val < 0 {
+		return 0, fmt.Errorf("invalid byte size %q", raw)
+	}
+	return val, nil
+}
+
+func parseSinceParam(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, nil
+	}
+	if d, err := time.ParseDuration(s); err == nil {
+		return time.Now().Add(-d).Unix(), nil
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.Unix(), nil
+	}
+	if unixSec, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return unixSec, nil
+	}
+	return 0, fmt.Errorf("unrecognized --since %q (expected duration, RFC3339, or unix seconds)", raw)
+}
+
+func parseTypesParam(raw string) ([]format.ObjectType, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, nil
+	}
+	parts := strings.Split(s, ",")
+	out := make([]format.ObjectType, 0, len(parts))
+	for _, p := range parts {
+		t, err := format.ParseObjectType(strings.TrimSpace(p))
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, nil
+}
+
+func parseSampleSpec(raw string) (count int, pct float64, err error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "0" {
+		return 0, 0, nil
+	}
+	if strings.HasSuffix(s, "%") {
+		p, perr := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(s, "%")), 64)
+		if perr != nil || math.IsNaN(p) || math.IsInf(p, 0) || p < 0 || p > 100 {
+			return 0, 0, fmt.Errorf("invalid sample percentage %q", raw)
+		}
+		return 0, p, nil
+	}
+	n, nerr := strconv.Atoi(s)
+	if nerr != nil || n < 0 {
+		return 0, 0, fmt.Errorf("invalid sample count %q", raw)
+	}
+	return n, 0, nil
+}

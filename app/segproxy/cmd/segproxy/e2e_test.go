@@ -1,0 +1,702 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/MagicNeko-Project/segproxy/internal/format"
+)
+
+func TestParseHelpers(t *testing.T) {
+	cases := []struct {
+		in   string
+		want int64
+	}{
+		{"1024", 1024},
+		{"256MiB", 256 << 20},
+		{"1.5GiB", int64(1.5 * 1024 * 1024 * 1024)},
+		{"512M", 512 << 20},
+		{"13.5GiB", int64(13.5 * 1024 * 1024 * 1024)},
+	}
+	for _, tc := range cases {
+		got, err := parseByteSize(tc.in)
+		if err != nil || got != tc.want {
+			t.Fatalf("parseByteSize(%q) = (%d, %v), want %d", tc.in, got, err, tc.want)
+		}
+	}
+
+	cnt, pct, err := parseSampleSpec("25")
+	if err != nil || cnt != 25 || pct != 0 {
+		t.Fatalf("parseSampleSpec(25) = (%d, %v, %v)", cnt, pct, err)
+	}
+	if _, _, err := parseSampleSpec("NaN%"); err == nil {
+		t.Fatal("expected NaN% to be rejected")
+	}
+	if _, err := parseByteSize("InfGiB"); err == nil {
+		t.Fatal("expected InfGiB to be rejected")
+	}
+}
+
+// faultWebDAVServer is an in-process WebDAV server supporting MKCOL, PUT, GET(+Range), DELETE, and PROPFIND Depth:1,
+// plus latency injection and mid-PUT blocking/counting hooks.
+type faultWebDAVServer struct {
+	mu      sync.Mutex
+	dirs    map[string]bool
+	files   map[string][]byte
+	modTime map[string]time.Time
+
+	latencyNs     atomic.Int64
+	blockSegPut   atomic.Bool
+	segPutStarted chan struct{}
+	segPutRelease chan struct{}
+	putHookOnce   sync.Once
+	srv           *httptest.Server
+}
+
+func newFaultWebDAVServer() *faultWebDAVServer {
+	f := &faultWebDAVServer{
+		dirs:          map[string]bool{"/": true},
+		files:         make(map[string][]byte),
+		modTime:       make(map[string]time.Time),
+		segPutStarted: make(chan struct{}),
+		segPutRelease: make(chan struct{}),
+	}
+	f.srv = httptest.NewServer(f)
+	return f
+}
+
+func (f *faultWebDAVServer) URL() string { return f.srv.URL }
+func (f *faultWebDAVServer) Close()      { f.srv.Close() }
+
+func (f *faultWebDAVServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if lat := time.Duration(f.latencyNs.Load()); lat > 0 {
+		time.Sleep(lat)
+	}
+	clean := path.Clean("/" + strings.TrimLeft(r.URL.Path, "/"))
+
+	switch r.Method {
+	case "MKCOL":
+		f.mu.Lock()
+		exists := f.dirs[clean]
+		f.dirs[clean] = true
+		f.mu.Unlock()
+		if exists {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+
+	case http.MethodPut:
+		if r.ContentLength < 0 || len(r.TransferEncoding) > 0 {
+			http.Error(w, "Content-Length required", http.StatusBadRequest)
+			return
+		}
+		if f.blockSegPut.Load() && strings.HasPrefix(clean, "/segments/") {
+			f.putHookOnce.Do(func() { close(f.segPutStarted) })
+			select {
+			case <-f.segPutRelease:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		f.mu.Lock()
+		f.files[clean] = body
+		f.modTime[clean] = time.Now().UTC()
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+
+	case http.MethodGet:
+		f.mu.Lock()
+		data, ok := f.files[clean]
+		mt := f.modTime[clean]
+		f.mu.Unlock()
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		http.ServeContent(w, r, "", mt, bytes.NewReader(data))
+
+	case http.MethodDelete:
+		f.mu.Lock()
+		_, ok := f.files[clean]
+		delete(f.files, clean)
+		delete(f.modTime, clean)
+		f.mu.Unlock()
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+
+	case "PROPFIND":
+		prefix := clean
+		if prefix != "/" {
+			prefix += "/"
+		}
+		f.mu.Lock()
+		dirExists := f.dirs[clean]
+		type item struct {
+			name string
+			size int
+			mt   time.Time
+		}
+		var items []item
+		for k, v := range f.files {
+			if strings.HasPrefix(k, prefix) {
+				rest := strings.TrimPrefix(k, prefix)
+				if rest != "" && !strings.Contains(rest, "/") {
+					items = append(items, item{name: rest, size: len(v), mt: f.modTime[k]})
+				}
+			}
+		}
+		f.mu.Unlock()
+		if !dirExists {
+			http.NotFound(w, r)
+			return
+		}
+		sort.Slice(items, func(i, j int) bool { return items[i].name < items[j].name })
+
+		var buf bytes.Buffer
+		buf.WriteString(`<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">`)
+		fmt.Fprintf(&buf, `<D:response><D:href>%s</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`,
+			escapeDAVHref(prefix))
+		for _, it := range items {
+			fmt.Fprintf(&buf, `<D:response><D:href>%s</D:href><D:propstat><D:prop><D:getcontentlength>%d</D:getcontentlength><D:getlastmodified>%s</D:getlastmodified><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`,
+				escapeDAVHref(prefix+it.name), it.size, it.mt.Format(http.TimeFormat))
+		}
+		buf.WriteString(`</D:multistatus>`)
+		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+		w.WriteHeader(http.StatusMultiStatus)
+		_, _ = w.Write(buf.Bytes())
+
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func escapeDAVHref(p string) string {
+	var b bytes.Buffer
+	_ = xml.EscapeText(&b, []byte((&url.URL{Path: p}).EscapedPath()))
+	return b.String()
+}
+
+func buildSegproxyBinary(t *testing.T) string {
+	t.Helper()
+	binPath := filepath.Join(t.TempDir(), "segproxy")
+	cmd := exec.Command("go", "build", "-o", binPath, ".")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("build segproxy failed: %v\n%s", err, out)
+	}
+	return binPath
+}
+
+func freeTCPAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}
+
+type segproxyProc struct {
+	cmd       *exec.Cmd
+	listen    string
+	adminSock string
+	dataDir   string
+	logs      *bytes.Buffer
+	mu        sync.Mutex
+	waitErr   error
+	done      chan struct{}
+}
+
+func startSegproxy(t *testing.T, binPath, dataDir, dataRemote, keyFile string, extraArgs ...string) *segproxyProc {
+	t.Helper()
+	listen := freeTCPAddr(t)
+	adminSock := filepath.Join(dataDir, "admin.sock")
+
+	args := []string{
+		"serve",
+		"--listen", listen,
+		"--admin-sock", adminSock,
+		"--data-dir", dataDir,
+		"--data-remote", dataRemote,
+	}
+	if keyFile != "" {
+		args = append(args, "--meta-key-file", keyFile)
+	}
+	args = append(args, extraArgs...)
+
+	var logBuf safeBuffer
+	cmd := exec.Command(binPath, args...)
+	cmd.Stdout = &logBuf
+	cmd.Stderr = &logBuf
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start segproxy failed: %v", err)
+	}
+
+	p := &segproxyProc{
+		cmd:       cmd,
+		listen:    listen,
+		adminSock: adminSock,
+		dataDir:   dataDir,
+		logs:      &logBuf.buf,
+		done:      make(chan struct{}),
+	}
+	go func() {
+		err := cmd.Wait()
+		p.mu.Lock()
+		p.waitErr = err
+		p.mu.Unlock()
+		close(p.done)
+	}()
+
+	// Wait for admin socket to respond 200 OK.
+	client := unixHTTPClient(adminSock)
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case <-p.done:
+			t.Fatalf("segproxy exited prematurely: err=%v\nlogs:\n%s", p.waitErr, logBuf.String())
+		default:
+		}
+		resp, err := client.Get("http://unix/status")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return p
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	_ = p.kill()
+	t.Fatalf("timed out waiting for segproxy admin socket; logs:\n%s", logBuf.String())
+	return nil
+}
+
+func (p *segproxyProc) stopGraceful(t *testing.T) {
+	t.Helper()
+	_ = p.cmd.Process.Signal(syscall.SIGTERM)
+	select {
+	case <-p.done:
+	case <-time.After(15 * time.Second):
+		_ = p.cmd.Process.Kill()
+		t.Fatalf("timed out stopping segproxy")
+	}
+	p.mu.Lock()
+	err := p.waitErr
+	p.mu.Unlock()
+	if err != nil {
+		t.Fatalf("segproxy graceful exit error: %v", err)
+	}
+}
+
+func (p *segproxyProc) kill() error {
+	if p.cmd.Process != nil {
+		_ = p.cmd.Process.Kill()
+	}
+	<-p.done
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.waitErr
+}
+
+type safeBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *safeBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *safeBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+func runRestic(t *testing.T, repoURL, passFile, cacheDir string, args ...string) string {
+	t.Helper()
+	fullArgs := append([]string{"-r", repoURL, "--password-file", passFile, "--cache-dir", cacheDir}, args...)
+	cmd := exec.Command("restic", fullArgs...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("restic %v failed: %v\n%s", args, err, out)
+	}
+	return string(out)
+}
+
+func writeSampleTree(t *testing.T, dir string, files map[string][]byte) {
+	t.Helper()
+	for rel, data := range files {
+		p := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func verifyRestoredTree(t *testing.T, restoredRoot string, srcRoot string, files map[string][]byte) {
+	t.Helper()
+	for rel, want := range files {
+		p := filepath.Join(restoredRoot, srcRoot, rel)
+		got, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("read restored %s: %v", p, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("restored %s mismatch: got len %d, want len %d", rel, len(got), len(want))
+		}
+	}
+}
+
+func TestE2EResticPreProductionGates(t *testing.T) {
+	if _, err := exec.LookPath("restic"); err != nil {
+		t.Skip("restic binary not installed; skipping real-restic E2E gate")
+	}
+
+	binPath := buildSegproxyBinary(t)
+	dav := newFaultWebDAVServer()
+	defer dav.Close()
+
+	keyFile := filepath.Join(t.TempDir(), "meta.key")
+	var keyBytes [32]byte
+	_, _ = rand.Read(keyBytes[:])
+	if err := os.WriteFile(keyFile, keyBytes[:], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	passFile := filepath.Join(t.TempDir(), "restic.pass")
+	if err := os.WriteFile(passFile, []byte("e2e-secret-password\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resticCache := filepath.Join(t.TempDir(), "restic-cache")
+
+	// Gate 1: Mid-flush SIGKILL recovery & orphan segment sweep.
+	dataDir := filepath.Join(t.TempDir(), "segdata")
+	proc := startSegproxy(t, binPath, dataDir, dav.URL(), keyFile,
+		"--segment-size", "64MiB", "--segment-max-size", "128MiB",
+		"--tombstone-grace", "2s", "--min-segment-age", "1s", "--drain-delay", "1s")
+	repoURL := "rest:http://" + proc.listen + "/"
+
+	runRestic(t, repoURL, passFile, resticCache, "init")
+
+	src1 := filepath.Join(t.TempDir(), "src1")
+	payload1 := make([]byte, 384*1024)
+	_, _ = rand.Read(payload1)
+	files1 := map[string][]byte{
+		"alpha.bin": payload1,
+		"notes.txt": []byte("snapshot-one-notes"),
+	}
+	writeSampleTree(t, src1, files1)
+
+	// Upload backup while objects remain STAGED, then block WebDAV PUT and SIGKILL mid-flush!
+	runRestic(t, repoURL, passFile, resticCache, "backup", src1)
+	dav.blockSegPut.Store(true)
+	flushDone := make(chan error, 1)
+	go func() {
+		flushDone <- exec.Command(binPath, "flush", "--admin-sock", proc.adminSock).Run()
+	}()
+	select {
+	case <-dav.segPutStarted:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for blocked segment PUT")
+	}
+
+	_ = proc.kill() // SIGKILL mid-PUT!
+	<-flushDone
+	dav.blockSegPut.Store(false)
+	close(dav.segPutRelease)
+
+	// Plant a >24h orphan .seg on remote to verify compactor GC sweeps it later.
+	var oldULID format.ULIDGenerator
+	orphanID := oldULID.Next(time.Now().Add(-48 * time.Hour))
+	dav.mu.Lock()
+	dav.files["/segments/"+orphanID+".seg"] = []byte("orphan-bytes")
+	dav.modTime["/segments/"+orphanID+".seg"] = time.Now().Add(-48 * time.Hour)
+	dav.mu.Unlock()
+
+	// Restart segproxy, finish clean backup + flush + compact.
+	proc = startSegproxy(t, binPath, dataDir, dav.URL(), keyFile,
+		"--segment-size", "256KiB", "--segment-max-size", "2MiB",
+		"--tombstone-grace", "2s", "--min-segment-age", "1s", "--drain-delay", "1s")
+	repoURL = "rest:http://" + proc.listen + "/"
+	runRestic(t, repoURL, passFile, resticCache, "backup", src1)
+	if out, err := exec.Command(binPath, "flush", "--admin-sock", proc.adminSock).CombinedOutput(); err != nil {
+		t.Fatalf("flush failed: %v\n%s", err, out)
+	}
+	if out, err := exec.Command(binPath, "compact", "--admin-sock", proc.adminSock).CombinedOutput(); err != nil {
+		t.Fatalf("compact failed: %v\n%s", err, out)
+	}
+	dav.mu.Lock()
+	_, orphanStillThere := dav.files["/segments/"+orphanID+".seg"]
+	dav.mu.Unlock()
+	if orphanStillThere {
+		t.Fatal("expected crash-orphan segment to be swept by compact")
+	}
+
+	// Verify command passes cleanly.
+	if out, err := exec.Command(binPath, "verify", "--admin-sock", proc.adminSock, "--sample", "100%").CombinedOutput(); err != nil {
+		t.Fatalf("verify failed: %v\n%s", err, out)
+	}
+
+	// Gate 4 (Part A): Reversible forget --prune + undelete + restic repair index!
+	src2 := filepath.Join(t.TempDir(), "src2")
+	payload2 := make([]byte, 300*1024)
+	_, _ = rand.Read(payload2)
+	files2 := map[string][]byte{"beta.bin": payload2}
+	writeSampleTree(t, src2, files2)
+	runRestic(t, repoURL, passFile, resticCache, "backup", src2)
+	_ = exec.Command(binPath, "flush", "--admin-sock", proc.adminSock).Run()
+
+	// Forget & prune first snapshot (matching src1 path).
+	snapsJSON := runRestic(t, repoURL, passFile, resticCache, "snapshots", "--path", src1, "--json")
+	var snapList []struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(snapsJSON), &snapList); err != nil || len(snapList) == 0 {
+		t.Fatalf("failed to parse snapshot ID for %s: err=%v raw=%s", src1, err, snapsJSON)
+	}
+	targetSnapID := snapList[0].ID
+	runRestic(t, repoURL, passFile, resticCache, "forget", targetSnapID, "--prune", "--max-unused", "unlimited")
+	snapsAfterForget := runRestic(t, repoURL, passFile, resticCache, "snapshots", "--path", src1)
+	if strings.Contains(snapsAfterForget, targetSnapID[:8]) {
+		t.Fatalf("expected %s snapshot forgotten, got:\n%s", targetSnapID, snapsAfterForget)
+	}
+
+	// Undelete within grace window + restic repair index -> targetSnapID returns and restores byte-for-byte!
+	if out, err := exec.Command(binPath, "undelete", "--admin-sock", proc.adminSock, "--since", "1h").CombinedOutput(); err != nil {
+		t.Fatalf("undelete failed: %v\n%s", err, out)
+	}
+	runRestic(t, repoURL, passFile, resticCache, "repair", "index")
+	snapsAfterUndelete := runRestic(t, repoURL, passFile, resticCache, "snapshots", "--path", src1)
+	if !strings.Contains(snapsAfterUndelete, targetSnapID[:8]) {
+		t.Fatalf("expected %s snapshot revived after undelete, got:\n%s", targetSnapID, snapsAfterUndelete)
+	}
+	restoreUndeleted := filepath.Join(t.TempDir(), "restore-undeleted")
+	runRestic(t, repoURL, passFile, resticCache, "restore", targetSnapID, "--target", restoreUndeleted)
+	verifyRestoredTree(t, restoreUndeleted, src1, files1)
+
+	proc.stopGraceful(t)
+
+	// Gate 2: Cold bootstrap rebuild from wiped data-dir.
+	bootDir := filepath.Join(t.TempDir(), "boot-data")
+	if out, err := exec.Command(binPath, "bootstrap", "--data-dir", bootDir, "--data-remote", dav.URL(), "--meta-key-file", keyFile).CombinedOutput(); err != nil {
+		t.Fatalf("bootstrap failed: %v\n%s", err, out)
+	}
+	procBoot := startSegproxy(t, binPath, bootDir, dav.URL(), keyFile)
+	bootRepo := "rest:http://" + procBoot.listen + "/"
+	runRestic(t, bootRepo, passFile, filepath.Join(t.TempDir(), "rc-boot"), "check", "--read-data")
+	restoreBoot := filepath.Join(t.TempDir(), "restore-boot")
+	runRestic(t, bootRepo, passFile, filepath.Join(t.TempDir(), "rc-boot2"), "restore", "latest", "--path", src2, "--target", restoreBoot)
+	verifyRestoredTree(t, restoreBoot, src2, files2)
+
+	// Gate 5: Pre-publish split-brain fence (advance remote meta-{seq} out-of-band while running).
+	dav.mu.Lock()
+	var highestMeta string
+	for k := range dav.files {
+		if strings.HasPrefix(k, "/meta/meta-") {
+			if k > highestMeta {
+				highestMeta = k
+			}
+		}
+	}
+	dav.files["/meta/meta-000000000999.db.zst.enc"] = append([]byte(nil), dav.files[highestMeta]...)
+	dav.modTime["/meta/meta-000000000999.db.zst.enc"] = time.Now().UTC()
+	dav.mu.Unlock()
+
+	if err := exec.Command(binPath, "flush", "--admin-sock", procBoot.adminSock).Run(); err == nil {
+		t.Fatal("expected flush to fail when split-brain fence triggers")
+	}
+	select {
+	case <-procBoot.done:
+	case <-time.After(10 * time.Second):
+		_ = procBoot.kill()
+		t.Fatal("expected fenced segproxy to exit automatically")
+	}
+	procBoot.mu.Lock()
+	fenceExitErr := procBoot.waitErr
+	procBoot.mu.Unlock()
+	if fenceExitErr == nil {
+		t.Fatal("expected fenced segproxy to exit non-zero")
+	}
+
+	// Gate 3: Catastrophic rebuild-from-segments with ALL remote meta/* deleted!
+	dav.mu.Lock()
+	for k := range dav.files {
+		if strings.HasPrefix(k, "/meta/") {
+			delete(dav.files, k)
+		}
+	}
+	dav.mu.Unlock()
+
+	rebuildDir := filepath.Join(t.TempDir(), "rebuild-data")
+	if out, err := exec.Command(binPath, "rebuild-from-segments", "--data-dir", rebuildDir, "--data-remote", dav.URL(), "--meta-key-file", keyFile).CombinedOutput(); err != nil {
+		t.Fatalf("rebuild-from-segments failed: %v\n%s", err, out)
+	}
+	procReb := startSegproxy(t, binPath, rebuildDir, dav.URL(), keyFile)
+	rebRepo := "rest:http://" + procReb.listen + "/"
+	runRestic(t, rebRepo, passFile, filepath.Join(t.TempDir(), "rc-reb"), "check", "--read-data")
+	restoreReb := filepath.Join(t.TempDir(), "restore-reb")
+	runRestic(t, rebRepo, passFile, filepath.Join(t.TempDir(), "rc-reb2"), "restore", "latest", "--path", src1, "--target", restoreReb)
+	verifyRestoredTree(t, restoreReb, src1, files1)
+	procReb.stopGraceful(t)
+
+	// Gate 6: Backpressure + concurrent backup / restore / compact under artificial latency & small staging cap.
+	davLatent := newFaultWebDAVServer()
+	davLatent.latencyNs.Store(int64(40 * time.Millisecond))
+	defer davLatent.Close()
+
+	fuzzDir := filepath.Join(t.TempDir(), "fuzz-data")
+	procFuzz := startSegproxy(t, binPath, fuzzDir, davLatent.URL(), keyFile,
+		"--segment-size", "128KiB", "--segment-max-size", "512KiB",
+		"--staging-cap", "256KiB", "--disk-cap", "32MiB",
+		"--tombstone-grace", "1s", "--min-segment-age", "1s", "--drain-delay", "1s")
+	fuzzRepo := "rest:http://" + procFuzz.listen + "/"
+	fuzzCache := filepath.Join(t.TempDir(), "rc-fuzz")
+	runRestic(t, fuzzRepo, passFile, fuzzCache, "init")
+
+	srcFuzz := filepath.Join(t.TempDir(), "src-fuzz")
+	fuzzPayload := make([]byte, 400*1024)
+	_, _ = rand.Read(fuzzPayload)
+	writeSampleTree(t, srcFuzz, map[string][]byte{"fuzz.bin": fuzzPayload})
+	runRestic(t, fuzzRepo, passFile, fuzzCache, "backup", srcFuzz)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 2; i++ {
+			cmd := exec.Command("restic", "-r", fuzzRepo, "--password-file", passFile, "--cache-dir", filepath.Join(t.TempDir(), "rc-r"), "restore", "latest", "--target", filepath.Join(t.TempDir(), fmt.Sprintf("rest-%d", i)))
+			if out, err := cmd.CombinedOutput(); err != nil {
+				errs <- fmt.Errorf("concurrent restore %d: %v\n%s", i, err, out)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 2; i++ {
+			fDir := filepath.Join(t.TempDir(), fmt.Sprintf("b-%d", i))
+			b := make([]byte, 300*1024)
+			_, _ = rand.Read(b)
+			writeSampleTree(t, fDir, map[string][]byte{"chunk.bin": b})
+			cmd := exec.Command("restic", "-r", fuzzRepo, "--password-file", passFile, "--cache-dir", filepath.Join(t.TempDir(), "rc-b"), "backup", fDir)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				errs <- fmt.Errorf("concurrent backup %d: %v\n%s", i, err, out)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		time.Sleep(1200 * time.Millisecond)
+		if out, err := exec.Command(binPath, "compact", "--admin-sock", procFuzz.adminSock).CombinedOutput(); err != nil {
+			errs <- fmt.Errorf("concurrent compact: %v\n%s", err, out)
+		}
+	}()
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatal(e)
+	}
+	runRestic(t, fuzzRepo, passFile, fuzzCache, "check", "--read-data")
+	procFuzz.stopGraceful(t)
+}
+
+func TestE2ERcloneServeWebDAVSmoke(t *testing.T) {
+	if _, err := exec.LookPath("restic"); err != nil {
+		t.Skip("restic not installed")
+	}
+	if _, err := exec.LookPath("rclone"); err != nil {
+		t.Skip("rclone not installed")
+	}
+
+	binPath := buildSegproxyBinary(t)
+	remoteRoot := filepath.Join(t.TempDir(), "rclone-remote")
+	if err := os.MkdirAll(remoteRoot, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	webdavAddr := freeTCPAddr(t)
+
+	rcloneCtx, cancelRclone := context.WithCancel(context.Background())
+	defer cancelRclone()
+	rcloneCmd := exec.CommandContext(rcloneCtx, "rclone", "serve", "webdav", remoteRoot,
+		"--addr", webdavAddr, "--vfs-cache-mode", "off", "--no-modtime")
+	if err := rcloneCmd.Start(); err != nil {
+		t.Fatalf("start rclone serve webdav: %v", err)
+	}
+	defer func() {
+		cancelRclone()
+		_ = rcloneCmd.Wait()
+	}()
+
+	webdavURL := "http://" + webdavAddr
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		conn, err := net.DialTimeout("tcp", webdavAddr, 200*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	dataDir := filepath.Join(t.TempDir(), "segdata")
+	proc := startSegproxy(t, binPath, dataDir, webdavURL, "", "--flush-on-snapshot")
+	defer proc.stopGraceful(t)
+
+	passFile := filepath.Join(t.TempDir(), "pass")
+	_ = os.WriteFile(passFile, []byte("rclone-smoke-pw\n"), 0o600)
+	cacheDir := filepath.Join(t.TempDir(), "rc")
+	repoURL := "rest:http://" + proc.listen + "/"
+
+	runRestic(t, repoURL, passFile, cacheDir, "init")
+	srcDir := filepath.Join(t.TempDir(), "data")
+	sample := map[string][]byte{"hello.txt": []byte("rclone serve webdav end-to-end payload")}
+	writeSampleTree(t, srcDir, sample)
+	runRestic(t, repoURL, passFile, cacheDir, "backup", srcDir)
+	runRestic(t, repoURL, passFile, cacheDir, "check", "--read-data")
+
+	restoreDir := filepath.Join(t.TempDir(), "restored")
+	runRestic(t, repoURL, passFile, cacheDir, "restore", "latest", "--target", restoreDir)
+	verifyRestoredTree(t, restoreDir, srcDir, sample)
+
+	if out, err := exec.Command(binPath, "verify", "--admin-sock", proc.adminSock, "--sample", "100%").CombinedOutput(); err != nil {
+		t.Fatalf("verify against rclone failed: %v\n%s", err, out)
+	}
+}
