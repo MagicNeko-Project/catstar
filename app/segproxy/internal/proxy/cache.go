@@ -144,6 +144,10 @@ func (b *StagingBudget) Used() int64 {
 	return b.used
 }
 
+func (b *StagingBudget) Cap() int64 {
+	return b.cap
+}
+
 // Reserve blocks until n bytes fit within staging cap (triggering flusher), or returns ErrStagingFull/ctx.Err().
 func (b *StagingBudget) Reserve(ctx context.Context, n int64, trigger FlusherTrigger) error {
 	if n <= 0 {

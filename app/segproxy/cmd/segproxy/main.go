@@ -281,51 +281,40 @@ func runServe(args []string) int {
 		return 1
 	}
 
-	initCtx, initCancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	if err := dataRemote.EnsureDirs(initCtx, "segments"); err != nil {
-		initCancel()
-		logger.Error("ensure remote /segments failed", "err", err)
-		return 1
-	}
-	if err := metaRemote.EnsureDirs(initCtx, "meta"); err != nil {
-		initCancel()
-		logger.Error("ensure remote /meta failed", "err", err)
-		return 1
-	}
+	runCtx, cancelRun := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancelRun()
 
 	stagingBudget := proxy.NewStagingBudget(stagingCap, 0)
 	cacheMgr, err := proxy.NewCacheManager(st, diskCap, stagingBudget)
 	if err != nil {
-		initCancel()
 		logger.Error("init cache manager failed", "err", err)
 		return 1
 	}
 	pins := proxy.NewReaderPins()
 
-	if err := proxy.StartupRecover(initCtx, st, dataRemote, metaRemote, cacheMgr, stagingBudget, logger); err != nil {
-		initCancel()
-		logger.Error("startup recovery failed", "err", err)
+	initRes, err := initServeRemotes(runCtx, st, dataRemote, metaRemote, cacheMgr, stagingBudget, logger)
+	if err != nil {
+		logger.Error("startup initialization failed", "err", err)
 		return 1
 	}
-	initCancel()
-
-	runCtx, cancelRun := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancelRun()
 
 	var fencedErr error
 	var fencedMu sync.Mutex
 
 	flusher, err := proxy.NewFlusher(proxy.FlusherConfig{
-		Store:            st,
-		DataRemote:       dataRemote,
-		MetaRemote:       metaRemote,
-		Cache:            cacheMgr,
-		Staging:          stagingBudget,
-		MetaKey:          metaKey,
-		SegmentSize:      segSize,
-		SegmentMaxSize:   segMaxSize,
-		FlushMaxAge:      cfg.flushMaxAge,
-		FlushConcurrency: cfg.flushConcurrency,
+		Store:                st,
+		DataRemote:           dataRemote,
+		MetaRemote:           metaRemote,
+		Cache:                cacheMgr,
+		Staging:              stagingBudget,
+		MetaKey:              metaKey,
+		SegmentSize:          segSize,
+		SegmentMaxSize:       segMaxSize,
+		FlushMaxAge:          cfg.flushMaxAge,
+		FlushConcurrency:     cfg.flushConcurrency,
+		SegmentsDirReady:     initRes.segmentsDirReady,
+		InitialDataRemoteErr: initRes.initialDataErr,
+		UnhydratedMetaCount:  initRes.unhydratedMeta,
 		OnFatalFence: func(err error) {
 			fencedMu.Lock()
 			fencedErr = err
@@ -557,14 +546,94 @@ func buildAdminMux(
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		flStatus := flusher.StatusSnapshot()
 		writeJSON(w, map[string]any{
-			"meta_seq":        seq,
-			"staged_bytes":    staging.Used(),
-			"cache_bytes":     cacheMgr.CacheBytes(),
-			"active_segments": len(segs),
+			"meta_seq":              seq,
+			"staged_bytes":          staging.Used(),
+			"staging_cap_bytes":     staging.Cap(),
+			"cache_bytes":           cacheMgr.CacheBytes(),
+			"active_segments":       len(segs),
+			"degraded":              flStatus.Degraded,
+			"segments_dir_ready":    flStatus.SegmentsDirReady,
+			"unhydrated_meta_count": flStatus.UnhydratedMetaCount,
+			"data_remote":           flStatus.DataRemote,
+			"meta_remote":           flStatus.MetaRemote,
 		})
 	})
 	return mux
+}
+
+const (
+	metaStartupTimeout = 60 * time.Second
+	dataProbeTimeout   = 15 * time.Second
+)
+
+type serveInitResult struct {
+	segmentsDirReady bool
+	initialDataErr   error
+	unhydratedMeta   int
+}
+
+// initServeRemotes runs control-plane initialization and fencing fail-closed first,
+// then probes data-remote strictly on fresh deployments and degradably on initialized deployments.
+func initServeRemotes(
+	parentCtx context.Context,
+	st *store.Store,
+	dataRemote remote.RemoteStore,
+	metaRemote remote.RemoteStore,
+	cacheMgr *proxy.CacheManager,
+	stagingBudget *proxy.StagingBudget,
+	logger *slog.Logger,
+) (serveInitResult, error) {
+	metaCtx, metaCancel := context.WithTimeout(parentCtx, metaStartupTimeout)
+	defer metaCancel()
+
+	if err := metaRemote.EnsureDirs(metaCtx, "meta"); err != nil {
+		return serveInitResult{}, fmt.Errorf("ensure remote /meta: %w", err)
+	}
+	if err := proxy.StartupRecoverLocalAndFence(metaCtx, st, metaRemote, cacheMgr, stagingBudget, logger); err != nil {
+		return serveInitResult{}, fmt.Errorf("startup recovery and fence: %w", err)
+	}
+
+	initialized, err := st.IsDataRemoteVerified(metaCtx)
+	if err != nil {
+		return serveInitResult{}, fmt.Errorf("check data-remote verification state: %w", err)
+	}
+
+	if !initialized {
+		if err := dataRemote.EnsureDirs(metaCtx, "segments"); err != nil {
+			return serveInitResult{}, fmt.Errorf("ensure remote /segments on fresh deployment: %w", err)
+		}
+		if err := st.MarkDataRemoteVerified(metaCtx); err != nil {
+			return serveInitResult{}, fmt.Errorf("record data-remote verified: %w", err)
+		}
+		return serveInitResult{segmentsDirReady: true}, nil
+	}
+
+	var res serveInitResult
+	dataCtx, dataCancel := context.WithTimeout(parentCtx, dataProbeTimeout)
+	defer dataCancel()
+
+	if err := dataRemote.EnsureDirs(dataCtx, "segments"); err != nil {
+		if errors.Is(parentCtx.Err(), context.Canceled) {
+			return serveInitResult{}, parentCtx.Err()
+		}
+		logger.Warn("starting in degraded mode: data-remote unreachable", "err", err)
+		res.initialDataErr = err
+	} else {
+		res.segmentsDirReady = true
+		_ = st.MarkDataRemoteVerified(metaCtx)
+	}
+
+	unhydrated, remErr, herr := proxy.HydrateMissingPinnedMetaBestEffort(dataCtx, st, dataRemote, logger)
+	if herr != nil {
+		return serveInitResult{}, fmt.Errorf("hydrate pinned metadata: %w", herr)
+	}
+	res.unhydratedMeta = unhydrated
+	if res.initialDataErr == nil && remErr != nil {
+		res.initialDataErr = remErr
+	}
+	return res, nil
 }
 
 func runBootstrap(args []string, rebuild bool) int {

@@ -3,11 +3,17 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/MagicNeko-Project/segproxy/internal/proxy"
+	"github.com/MagicNeko-Project/segproxy/internal/remote"
+	"github.com/MagicNeko-Project/segproxy/internal/store"
 )
 
 func TestPostAdminRespectsContextCancellation(t *testing.T) {
@@ -72,5 +78,81 @@ func TestRunServeRejectsInvalidFlags(t *testing.T) {
 		if code := runServe(args); code != 2 {
 			t.Fatalf("runServe(%v) = %d, want exit code 2", args, code)
 		}
+	}
+}
+
+type stubRemoteStore struct {
+	failAll bool
+}
+
+func (s *stubRemoteStore) EnsureDirs(context.Context, ...string) error {
+	if s.failAll {
+		return errors.New("remote unreachable")
+	}
+	return nil
+}
+func (s *stubRemoteStore) Put(context.Context, string, int64, func() (io.ReadCloser, error)) error {
+	return nil
+}
+func (s *stubRemoteStore) GetStream(context.Context, string) (io.ReadCloser, int64, error) {
+	return nil, 0, remote.ErrNotFound
+}
+func (s *stubRemoteStore) GetRange(context.Context, string, int64, int64) (io.ReadCloser, error) {
+	if s.failAll {
+		return nil, errors.New("remote unreachable")
+	}
+	return nil, remote.ErrNotFound
+}
+func (s *stubRemoteStore) Delete(context.Context, string) error { return nil }
+func (s *stubRemoteStore) List(context.Context, string) ([]remote.RemoteEntry, error) {
+	if s.failAll {
+		return nil, errors.New("remote unreachable")
+	}
+	return nil, nil
+}
+
+func TestInitServeRemotesFreshVsInitializedDegradedStartup(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	sb := proxy.NewStagingBudget(64<<20, 0)
+	cm, err := proxy.NewCacheManager(st, 64<<20, sb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	upMeta := &stubRemoteStore{failAll: false}
+	downData := &stubRemoteStore{failAll: true}
+	upData := &stubRemoteStore{failAll: false}
+
+	// 1. Fresh deployment with data-remote down must fail fast.
+	if _, err := initServeRemotes(ctx, st, downData, upMeta, cm, sb, logger); err == nil {
+		t.Fatal("expected fresh deployment to fail when data-remote is down")
+	}
+
+	// 2. First healthy startup verifies data-remote and marks data_remote_verified = 1.
+	res, err := initServeRemotes(ctx, st, upData, upMeta, cm, sb, logger)
+	if err != nil || !res.segmentsDirReady || res.initialDataErr != nil {
+		t.Fatalf("healthy initServeRemotes = (%+v, %v), want ready & nil err", res, err)
+	}
+
+	// 3. Subsequent restart on initialized deployment with data-remote down degrades cleanly.
+	res, err = initServeRemotes(ctx, st, downData, upMeta, cm, sb, logger)
+	if err != nil {
+		t.Fatalf("initialized initServeRemotes during data outage failed: %v", err)
+	}
+	if res.segmentsDirReady || res.initialDataErr == nil {
+		t.Fatalf("degraded initServeRemotes = %+v, want segmentsDirReady=false and initialDataErr!=nil", res)
+	}
+
+	// 4. Control plane (meta-remote) down must always fail closed even on initialized deployment.
+	downMeta := &stubRemoteStore{failAll: true}
+	if _, err := initServeRemotes(ctx, st, upData, downMeta, cm, sb, logger); err == nil {
+		t.Fatal("expected initServeRemotes to fail closed when meta-remote is down")
 	}
 }
