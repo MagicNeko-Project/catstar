@@ -5,16 +5,26 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/MagicNeko-Project/catstar-backup/internal/clock"
 	"github.com/MagicNeko-Project/catstar-backup/internal/config"
 	"github.com/MagicNeko-Project/catstar-backup/internal/notify"
 )
 
+const defaultEndNotificationTimeout = 30 * time.Second
+
 // Engine defines the contract for executing a backup strategy.
 type Engine interface {
 	Name() string
 	Execute(ctx context.Context) error
+}
+
+// RunResult summarizes the aggregated outcome of all backup engines.
+type RunResult struct {
+	ExitCode    int
+	PartialOnly bool
+	Err         error
 }
 
 // Orchestrator coordinates sequential execution of backup engines.
@@ -43,8 +53,11 @@ func NewOrchestrator(
 	}
 }
 
-// Run executes all configured engines sequentially, aggregating any encountered errors.
-func (orchestrator *Orchestrator) Run(ctx context.Context) error {
+// Run executes all configured engines sequentially and aggregates outcomes.
+// When multiple engines fail, the exit code follows last-fatal-wins (defaulting to 1
+// if no fatal engine reported a positive code); if only partial-success errors occur,
+// the last partial exit code is returned (defaulting to 3).
+func (orchestrator *Orchestrator) Run(ctx context.Context) RunResult {
 	orchestrator.logger.Info("Starting backup orchestration")
 
 	if orchestrator.config.Notifications.SendVerbose {
@@ -53,29 +66,83 @@ func (orchestrator *Orchestrator) Run(ctx context.Context) error {
 		orchestrator.notifier.Send(ctx, startMessage)
 	}
 
-	var accumulatedErrors []error
+	var (
+		accumulatedErrors []error
+		hasFatal          bool
+		fatalExitCode     int
+		hasPartial        bool
+		partialExitCode   int
+	)
 
 	for _, engine := range orchestrator.engines {
 		orchestrator.logger.Info("Executing engine", "engine", engine.Name())
+		if orchestrator.config.Notifications.SendVerbose {
+			orchestrator.notifier.Send(ctx, fmt.Sprintf("%s 开始备份 (%s)", orchestrator.config.App.MachineName, engine.Name()))
+		}
 
 		if err := engine.Execute(ctx); err != nil {
-			orchestrator.logger.Error("Engine execution failed",
-				"engine", engine.Name(),
-				"error", err,
-			)
+			var partial interface{ IsPartialSuccess() bool }
+			var exitStatus interface{ ExitCode() int }
+			code := 0
+			if errors.As(err, &exitStatus) {
+				if c := exitStatus.ExitCode(); c > 0 && c <= 255 {
+					code = c
+				}
+			}
+
+			if errors.As(err, &partial) && partial.IsPartialSuccess() {
+				hasPartial = true
+				if code != 0 {
+					partialExitCode = code
+				}
+				orchestrator.logger.Warn("Engine completed with partial success",
+					"engine", engine.Name(),
+					"error", err,
+				)
+			} else {
+				hasFatal = true
+				if code != 0 {
+					fatalExitCode = code
+				}
+				orchestrator.logger.Error("Engine execution failed",
+					"engine", engine.Name(),
+					"error", err,
+				)
+			}
+
 			accumulatedErrors = append(accumulatedErrors, fmt.Errorf("engine %s failed: %w", engine.Name(), err))
 		}
 	}
 
 	if orchestrator.config.Notifications.SendVerbose {
+		endCtx, cancelEnd := context.WithTimeout(context.WithoutCancel(ctx), defaultEndNotificationTimeout)
+		defer cancelEnd()
+
 		endTimestamp := orchestrator.clockProvider.Now().Format("2006-01-02 15:04:05")
 		endMessage := fmt.Sprintf("%s 结束备份时间: %s", orchestrator.config.App.MachineName, endTimestamp)
-		orchestrator.notifier.Send(ctx, endMessage)
+		orchestrator.notifier.Send(endCtx, endMessage)
 	}
 
-	if len(accumulatedErrors) > 0 {
-		return errors.Join(accumulatedErrors...)
+	if hasFatal {
+		if fatalExitCode == 0 {
+			fatalExitCode = 1
+		}
+		return RunResult{
+			ExitCode:    fatalExitCode,
+			PartialOnly: false,
+			Err:         errors.Join(accumulatedErrors...),
+		}
+	}
+	if hasPartial {
+		if partialExitCode == 0 {
+			partialExitCode = 3
+		}
+		return RunResult{
+			ExitCode:    partialExitCode,
+			PartialOnly: true,
+			Err:         errors.Join(accumulatedErrors...),
+		}
 	}
 
-	return nil
+	return RunResult{}
 }

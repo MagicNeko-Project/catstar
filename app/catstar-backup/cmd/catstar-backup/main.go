@@ -75,7 +75,7 @@ func run() int {
 		return 1
 	}
 
-	appInstance, err := runner.NewApp(loadedConfig, os.Stdout, clock.NewRealClock())
+	appInstance, err := runner.NewApp(loadedConfig, os.Stdout, clock.NewRealClock(loadedConfig.App.Location))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to initialize application: %v\n", err)
 		return 1
