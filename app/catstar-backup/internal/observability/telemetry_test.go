@@ -410,3 +410,32 @@ func TestTelemetryClient_PingEndJoinsPathBeforeQuery(t *testing.T) {
 		t.Errorf("expected query rid=run-42, got %q", gotQuery)
 	}
 }
+
+func TestSecretRedactor_RedactsMaintenanceJobSecrets(t *testing.T) {
+	cfg := &config.Config{
+		Jobs: []config.JobConfig{
+			{
+				Name: "forget",
+				Type: config.StrategyTypeResticForget,
+				ResticForget: &config.ResticForgetConfig{
+					Repository: "rest:https://u:forget%20pw@backup.example.com/repo",
+					Password:   "FORGET_REPO_SECRET",
+				},
+			},
+			{
+				Name: "prune",
+				Type: config.StrategyTypeResticPrune,
+				ResticPrune: &config.ResticPruneConfig{
+					Repository: "rest:https://u:prune%2Fpw@backup.example.com/repo",
+					Password:   "PRUNE_REPO_SECRET",
+				},
+			},
+		},
+	}
+	redactor := NewSecretRedactorFromConfig(cfg)
+	for _, secret := range []string{"FORGET_REPO_SECRET", "PRUNE_REPO_SECRET", "forget%20pw", "forget pw", "prune%2Fpw", "prune/pw"} {
+		if got := redactor.Redact("leaked=" + secret); got != "leaked=[REDACTED]" {
+			t.Errorf("Redact(%q) = %q, want leaked=[REDACTED]", secret, got)
+		}
+	}
+}

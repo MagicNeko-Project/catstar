@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/go-playground/validator/v10"
 	"gopkg.in/yaml.v3"
@@ -15,10 +17,12 @@ import (
 type StrategyType string
 
 const (
-	StrategyTypeRestic      StrategyType = "restic"
-	StrategyTypeBtrfsRestic StrategyType = "btrfs_restic"
-	StrategyTypeTarSSH      StrategyType = "tar_ssh"
-	StrategyTypeTest        StrategyType = "test"
+	StrategyTypeRestic       StrategyType = "restic"
+	StrategyTypeBtrfsRestic  StrategyType = "btrfs_restic"
+	StrategyTypeResticForget StrategyType = "restic_forget"
+	StrategyTypeResticPrune  StrategyType = "restic_prune"
+	StrategyTypeTarSSH       StrategyType = "tar_ssh"
+	StrategyTypeTest         StrategyType = "test"
 )
 
 // Config represents the root configuration structure for backup operations.
@@ -72,14 +76,16 @@ type TelemetryConfig struct {
 	JournalUploadURL string `yaml:"journal_upload_url" validate:"omitempty,http_url"`
 }
 
-// JobConfig represents a single backup strategy task.
+// JobConfig represents a single backup or maintenance strategy task.
 type JobConfig struct {
-	Name        string             `yaml:"name" validate:"required"`
-	Type        StrategyType       `yaml:"type" validate:"required,oneof=restic btrfs_restic tar_ssh test"`
-	Test        *TestConfig        `yaml:"test,omitempty"`
-	Restic      *ResticConfig      `yaml:"restic,omitempty"`
-	BtrfsRestic *BtrfsResticConfig `yaml:"btrfs_restic,omitempty"`
-	TarSSH      *TarSSHConfig      `yaml:"tar_ssh,omitempty"`
+	Name         string              `yaml:"name" validate:"required"`
+	Type         StrategyType        `yaml:"type" validate:"required,oneof=restic btrfs_restic restic_forget restic_prune tar_ssh test"`
+	Test         *TestConfig         `yaml:"test,omitempty"`
+	Restic       *ResticConfig       `yaml:"restic,omitempty"`
+	BtrfsRestic  *BtrfsResticConfig  `yaml:"btrfs_restic,omitempty"`
+	ResticForget *ResticForgetConfig `yaml:"restic_forget,omitempty"`
+	ResticPrune  *ResticPruneConfig  `yaml:"restic_prune,omitempty"`
+	TarSSH       *TarSSHConfig       `yaml:"tar_ssh,omitempty"`
 }
 
 // TestConfig controls synthetic test job behavior, including failure injection.
@@ -108,6 +114,50 @@ type BtrfsResticConfig struct {
 	PackSize      int               `yaml:"pack_size" validate:"omitempty,min=1"`
 	Subvolumes    map[string]string `yaml:"subvolumes" validate:"required,min=1,dive,keys,required,endkeys,required,dir"`
 	CacheDir      string            `yaml:"cache_dir" validate:"omitempty,dir"`
+}
+
+// ResticForgetConfig configures a `restic forget` snapshot retention job.
+type ResticForgetConfig struct {
+	Repository  string   `yaml:"repository" validate:"required"`
+	Password    string   `yaml:"password" validate:"required"`
+	PackSize    int      `yaml:"pack_size" validate:"omitempty,min=1"`
+	CacheDir    string   `yaml:"cache_dir" validate:"omitempty,dir"`
+	KeepLast    *int     `yaml:"keep_last,omitempty" validate:"omitempty,min=1"`
+	KeepHourly  *int     `yaml:"keep_hourly,omitempty" validate:"omitempty,min=1"`
+	KeepDaily   *int     `yaml:"keep_daily,omitempty" validate:"omitempty,min=1"`
+	KeepWeekly  *int     `yaml:"keep_weekly,omitempty" validate:"omitempty,min=1"`
+	KeepMonthly *int     `yaml:"keep_monthly,omitempty" validate:"omitempty,min=1"`
+	KeepYearly  *int     `yaml:"keep_yearly,omitempty" validate:"omitempty,min=1"`
+	KeepWithin  string   `yaml:"keep_within,omitempty"`
+	Hosts       []string `yaml:"hosts,omitempty" validate:"omitempty,dive,required"`
+	Tags        []string `yaml:"tags,omitempty" validate:"omitempty,dive,required"`
+	Paths       []string `yaml:"paths,omitempty" validate:"omitempty,dive,required"`
+	GroupBy     *string  `yaml:"group_by,omitempty"`
+	Prune       bool     `yaml:"prune"`
+	DryRun      bool     `yaml:"dry_run"`
+}
+
+// HasKeepPolicy reports whether at least one snapshot retention policy is configured.
+func (c *ResticForgetConfig) HasKeepPolicy() bool {
+	if c == nil {
+		return false
+	}
+	return c.KeepLast != nil ||
+		c.KeepHourly != nil ||
+		c.KeepDaily != nil ||
+		c.KeepWeekly != nil ||
+		c.KeepMonthly != nil ||
+		c.KeepYearly != nil ||
+		c.KeepWithin != ""
+}
+
+// ResticPruneConfig configures a standalone `restic prune` maintenance job.
+type ResticPruneConfig struct {
+	Repository string `yaml:"repository" validate:"required"`
+	Password   string `yaml:"password" validate:"required"`
+	PackSize   int    `yaml:"pack_size" validate:"omitempty,min=1"`
+	CacheDir   string `yaml:"cache_dir" validate:"omitempty,dir"`
+	DryRun     bool   `yaml:"dry_run"`
 }
 
 type TarSSHConfig struct {
@@ -191,6 +241,12 @@ func countJobStrategyBlocks(job JobConfig) int {
 	if job.BtrfsRestic != nil {
 		count++
 	}
+	if job.ResticForget != nil {
+		count++
+	}
+	if job.ResticPrune != nil {
+		count++
+	}
 	if job.TarSSH != nil {
 		count++
 	}
@@ -220,6 +276,17 @@ func validateJobs(cfg *Config) error {
 					return fmt.Errorf("job %q: %w", job.Name, err)
 				}
 			}
+		case StrategyTypeResticForget:
+			if job.ResticForget == nil {
+				return fmt.Errorf("job %q is missing restic_forget configuration block", job.Name)
+			}
+			if err := ValidateResticForget(job.ResticForget); err != nil {
+				return fmt.Errorf("job %q: %w", job.Name, err)
+			}
+		case StrategyTypeResticPrune:
+			if job.ResticPrune == nil {
+				return fmt.Errorf("job %q is missing restic_prune configuration block", job.Name)
+			}
 		case StrategyTypeTarSSH:
 			if job.TarSSH == nil {
 				return fmt.Errorf("job %q is missing tar_ssh configuration block", job.Name)
@@ -235,6 +302,126 @@ func validateJobs(cfg *Config) error {
 		if countJobStrategyBlocks(job) != expectedBlocks {
 			return fmt.Errorf("job %q of type %q must not define other strategy blocks", job.Name, job.Type)
 		}
+	}
+	return nil
+}
+
+// ValidateResticForget validates retention policy, duration, grouping, and filter entries.
+func ValidateResticForget(cfg *ResticForgetConfig) error {
+	if cfg == nil {
+		return fmt.Errorf("restic_forget configuration is nil")
+	}
+	if !cfg.HasKeepPolicy() {
+		return fmt.Errorf("restic_forget requires at least one keep_* policy")
+	}
+	for _, k := range []struct {
+		name string
+		val  *int
+	}{
+		{"keep_last", cfg.KeepLast},
+		{"keep_hourly", cfg.KeepHourly},
+		{"keep_daily", cfg.KeepDaily},
+		{"keep_weekly", cfg.KeepWeekly},
+		{"keep_monthly", cfg.KeepMonthly},
+		{"keep_yearly", cfg.KeepYearly},
+	} {
+		if k.val != nil && *k.val < 1 {
+			return fmt.Errorf("restic_forget.%s must be at least 1, got %d", k.name, *k.val)
+		}
+	}
+	if cfg.KeepWithin != "" {
+		if err := ValidateResticDuration(cfg.KeepWithin); err != nil {
+			return fmt.Errorf("invalid keep_within: %w", err)
+		}
+	}
+	if cfg.GroupBy != nil {
+		if err := ValidateResticGroupBy(*cfg.GroupBy); err != nil {
+			return fmt.Errorf("invalid group_by: %w", err)
+		}
+	}
+	for _, list := range []struct {
+		field  string
+		values []string
+	}{
+		{"hosts", cfg.Hosts},
+		{"tags", cfg.Tags},
+		{"paths", cfg.Paths},
+	} {
+		for _, v := range list.values {
+			if strings.TrimSpace(v) == "" {
+				return fmt.Errorf("restic_forget.%s entry must not be blank", list.field)
+			}
+			if strings.IndexFunc(v, unicode.IsControl) >= 0 {
+				return fmt.Errorf("restic_forget.%s entry must not contain control characters", list.field)
+			}
+		}
+	}
+	return nil
+}
+
+// ValidateResticDuration checks Restic's duration format (one or more non-negative
+// integer components with at least one positive value, using distinct units from
+// y, m, d, h — e.g. "7d", "1y6m").
+func ValidateResticDuration(raw string) error {
+	if raw == "" {
+		return fmt.Errorf("duration must not be empty")
+	}
+	const validUnits = "ymdh"
+	var seen [len(validUnits)]bool
+	hasNonZero := false
+	i := 0
+	for i < len(raw) {
+		digitStart := i
+		for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+			i++
+		}
+		if i == digitStart || i >= len(raw) {
+			return fmt.Errorf("invalid restic duration %q (expected e.g. 7d, 1y6m, 24h)", raw)
+		}
+		val, err := strconv.Atoi(raw[digitStart:i])
+		if err != nil {
+			return fmt.Errorf("invalid restic duration %q: %w", raw, err)
+		}
+		if val > 0 {
+			hasNonZero = true
+		}
+		unitIdx := strings.IndexByte(validUnits, raw[i])
+		if unitIdx < 0 || seen[unitIdx] {
+			return fmt.Errorf("invalid restic duration %q (allowed units: y, m, d, h without repeats)", raw)
+		}
+		seen[unitIdx] = true
+		i++
+	}
+	if !hasNonZero {
+		return fmt.Errorf("invalid restic duration %q: duration must be greater than zero", raw)
+	}
+	return nil
+}
+
+// ValidateResticGroupBy checks Restic's --group-by syntax ("" to disable grouping,
+// or a comma-separated list of distinct fields from host/hosts, path/paths, tag/tags).
+func ValidateResticGroupBy(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	seen := make(map[string]struct{}, len(parts))
+	for _, part := range parts {
+		var canonical string
+		switch part {
+		case "host", "hosts":
+			canonical = "host"
+		case "path", "paths":
+			canonical = "paths"
+		case "tag", "tags":
+			canonical = "tags"
+		default:
+			return fmt.Errorf("unsupported group_by value %q (use \"\" to disable grouping, or comma-separated host,paths,tags)", raw)
+		}
+		if _, dup := seen[canonical]; dup {
+			return fmt.Errorf("duplicate group_by field %q", part)
+		}
+		seen[canonical] = struct{}{}
 	}
 	return nil
 }
@@ -374,6 +561,12 @@ func applySystemdCacheDirectoryDefaults(jobs []JobConfig) {
 		}
 		if job.BtrfsRestic != nil && job.BtrfsRestic.CacheDir == "" {
 			job.BtrfsRestic.CacheDir = systemdCacheDirectory
+		}
+		if job.ResticForget != nil && job.ResticForget.CacheDir == "" {
+			job.ResticForget.CacheDir = systemdCacheDirectory
+		}
+		if job.ResticPrune != nil && job.ResticPrune.CacheDir == "" {
+			job.ResticPrune.CacheDir = systemdCacheDirectory
 		}
 	}
 }

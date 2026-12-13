@@ -559,3 +559,303 @@ jobs:
 		}
 	})
 }
+
+func TestResticMaintenanceConfigValidation(t *testing.T) {
+	cacheDir := t.TempDir()
+	t.Setenv("RESTIC_CACHE_DIR", "")
+	t.Setenv("CACHE_DIRECTORY", cacheDir)
+
+	validYAML := `
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "forget-daily"
+    type: "restic_forget"
+    restic_forget:
+      repository: "rest:https://user:pass@backup.example.com/repo"
+      password: "secret"
+      pack_size: 64
+      keep_last: 3
+      keep_daily: 7
+      keep_weekly: 4
+      keep_monthly: 6
+      keep_yearly: 1
+      keep_within: "1y2m3d4h"
+      hosts: ["node-1"]
+      tags: ["daily"]
+      paths: ["/srv/data"]
+      group_by: "host,paths"
+      prune: true
+      dry_run: true
+  - name: "prune-weekly"
+    type: "restic_prune"
+    restic_prune:
+      repository: "rest:https://user:pass@backup.example.com/repo"
+      password: "secret"
+      pack_size: 32
+      dry_run: false
+`
+	validPath := filepath.Join(t.TempDir(), "valid.yaml")
+	if err := os.WriteFile(validPath, []byte(validYAML), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	cfg, err := Load(validPath)
+	if err != nil {
+		t.Fatalf("Load valid maintenance config failed: %v", err)
+	}
+	if len(cfg.Jobs) != 2 {
+		t.Fatalf("got %d jobs, want 2", len(cfg.Jobs))
+	}
+	f := cfg.Jobs[0].ResticForget
+	if f == nil || f.CacheDir != cacheDir || *f.KeepLast != 3 || *f.KeepDaily != 7 || !f.Prune || !f.DryRun {
+		t.Fatalf("unexpected ResticForget config: %+v", f)
+	}
+	p := cfg.Jobs[1].ResticPrune
+	if p == nil || p.CacheDir != cacheDir || p.PackSize != 32 || p.DryRun {
+		t.Fatalf("unexpected ResticPrune config: %+v", p)
+	}
+
+	invalidCases := []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "missing keep policy",
+			yaml: `
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "forget-empty"
+    type: "restic_forget"
+    restic_forget:
+      repository: "/tmp/repo"
+      password: "secret"
+`,
+		},
+		{
+			name: "explicit zero keep_daily rejected",
+			yaml: `
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "forget-zero"
+    type: "restic_forget"
+    restic_forget:
+      repository: "/tmp/repo"
+      password: "secret"
+      keep_daily: 0
+`,
+		},
+		{
+			name: "missing restic_forget block",
+			yaml: `
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "forget-nil"
+    type: "restic_forget"
+`,
+		},
+		{
+			name: "missing restic_prune block",
+			yaml: `
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "prune-nil"
+    type: "restic_prune"
+`,
+		},
+		{
+			name: "mismatched extra block on restic_prune",
+			yaml: `
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "prune-extra"
+    type: "restic_prune"
+    restic_prune:
+      repository: "/tmp/repo"
+      password: "secret"
+    restic_forget:
+      repository: "/tmp/repo"
+      password: "secret"
+      keep_last: 1
+`,
+		},
+		{
+			name: "negative keep_daily rejected",
+			yaml: `
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "forget-neg"
+    type: "restic_forget"
+    restic_forget:
+      repository: "/tmp/repo"
+      password: "secret"
+      keep_daily: -1
+`,
+		},
+		{
+			name: "zero keep_daily alongside valid keep_last rejected",
+			yaml: `
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "forget-zero-with-valid"
+    type: "restic_forget"
+    restic_forget:
+      repository: "/tmp/repo"
+      password: "secret"
+      keep_last: 3
+      keep_daily: 0
+`,
+		},
+		{
+			name: "invalid keep_within rejected via Load",
+			yaml: `
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "forget-bad-dur"
+    type: "restic_forget"
+    restic_forget:
+      repository: "/tmp/repo"
+      password: "secret"
+      keep_within: "7w"
+`,
+		},
+		{
+			name: "invalid group_by rejected via Load",
+			yaml: `
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "forget-bad-group"
+    type: "restic_forget"
+    restic_forget:
+      repository: "/tmp/repo"
+      password: "secret"
+      keep_last: 1
+      group_by: "hostname"
+`,
+		},
+		{
+			name: "control char and blank entry in hosts filter",
+			yaml: `
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "forget-ctrl"
+    type: "restic_forget"
+    restic_forget:
+      repository: "/tmp/repo"
+      password: "secret"
+      keep_last: 1
+      hosts: ["bad\x1bhost"]
+`,
+		},
+		{
+			name: "blank entry in tags filter",
+			yaml: `
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "forget-blank-tag"
+    type: "restic_forget"
+    restic_forget:
+      repository: "/tmp/repo"
+      password: "secret"
+      keep_last: 1
+      tags: ["   "]
+`,
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "bad.yaml")
+			if err := os.WriteFile(path, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+			if _, err := Load(path); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+
+	t.Run("KeepWithinAloneAndGroupBySemantics", func(t *testing.T) {
+		yamlText := `
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "forget-within-only"
+    type: "restic_forget"
+    restic_forget:
+      repository: "/tmp/repo"
+      password: "secret"
+      keep_within: "14d"
+  - name: "forget-no-group"
+    type: "restic_forget"
+    restic_forget:
+      repository: "/tmp/repo"
+      password: "secret"
+      keep_last: 1
+      group_by: ""
+`
+		path := filepath.Join(t.TempDir(), "within.yaml")
+		if err := os.WriteFile(path, []byte(yamlText), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		loaded, err := Load(path)
+		if err != nil {
+			t.Fatalf("expected keep_within and empty group_by to pass Load, got: %v", err)
+		}
+		if loaded.Jobs[0].ResticForget.GroupBy != nil {
+			t.Fatalf("expected omitted group_by to be nil, got %q", *loaded.Jobs[0].ResticForget.GroupBy)
+		}
+		if loaded.Jobs[1].ResticForget.GroupBy == nil || *loaded.Jobs[1].ResticForget.GroupBy != "" {
+			t.Fatalf("expected explicit empty group_by to be non-nil empty string, got %v", loaded.Jobs[1].ResticForget.GroupBy)
+		}
+	})
+
+	t.Run("ValidateResticDuration", func(t *testing.T) {
+		for _, ok := range []string{"7d", "24h", "1y6m", "1y2m3d4h", "0y7d", "12h7d"} {
+			if err := ValidateResticDuration(ok); err != nil {
+				t.Errorf("ValidateResticDuration(%q) unexpected error: %v", ok, err)
+			}
+		}
+		for _, bad := range []string{"", "0d", "0y0m0d0h", "-7d", "7w", "1d1d", "7 d", "d", "10", "99999999999999999999999d"} {
+			if err := ValidateResticDuration(bad); err == nil {
+				t.Errorf("ValidateResticDuration(%q) expected error", bad)
+			}
+		}
+	})
+
+	t.Run("ValidateResticGroupBy", func(t *testing.T) {
+		for _, ok := range []string{"", "host", "hosts", "path", "paths", "tag", "tags", "host,paths", "hosts,path,tag"} {
+			if err := ValidateResticGroupBy(ok); err != nil {
+				t.Errorf("ValidateResticGroupBy(%q) unexpected error: %v", ok, err)
+			}
+		}
+		for _, bad := range []string{"none", "hostname", "host,host", "host,hosts", "path,paths", "tag,tags", "host,", ",host", "none,host"} {
+			if err := ValidateResticGroupBy(bad); err == nil {
+				t.Errorf("ValidateResticGroupBy(%q) expected error", bad)
+			}
+		}
+	})
+}

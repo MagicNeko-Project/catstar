@@ -194,6 +194,14 @@ func NewSecretRedactorFromConfig(cfg *config.Config) *SecretRedactor {
 			secrets = append(secrets, job.BtrfsRestic.Password)
 			secrets = append(secrets, extractRepoSecrets(job.BtrfsRestic.Repository)...)
 		}
+		if job.ResticForget != nil {
+			secrets = append(secrets, job.ResticForget.Password)
+			secrets = append(secrets, extractRepoSecrets(job.ResticForget.Repository)...)
+		}
+		if job.ResticPrune != nil {
+			secrets = append(secrets, job.ResticPrune.Password)
+			secrets = append(secrets, extractRepoSecrets(job.ResticPrune.Repository)...)
+		}
 		if job.TarSSH != nil {
 			secrets = append(secrets, job.TarSSH.OpenSSLPassword)
 		}
