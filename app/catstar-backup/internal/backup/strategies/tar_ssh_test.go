@@ -104,6 +104,7 @@ func TestTarSSHPipeline_DataFlow(t *testing.T) {
 		t.Fatalf("expected 3 processes (tar, openssl, ssh), got %d", len(mockFactory.Processes))
 	}
 
+	var tarProcess *MockProcess
 	var opensslProcess *MockProcess
 	var sshProcess *MockProcess
 
@@ -115,12 +116,23 @@ func TestTarSSHPipeline_DataFlow(t *testing.T) {
 			t.Errorf("expected process %s to be waited", process.Name)
 		}
 
+		if process.Name == "tar" {
+			tarProcess = process
+		}
 		if process.Name == "openssl" {
 			opensslProcess = process
 		}
 		if process.Name == "ssh" {
 			sshProcess = process
 		}
+	}
+
+	if tarProcess == nil {
+		t.Fatalf("tar process was not created")
+	}
+	expectedTarArgs := []string{"-c", "--xattrs", "--acls", "--numeric-owner", "--one-file-system", "--", "/"}
+	if !slices.Equal(tarProcess.Args, expectedTarArgs) {
+		t.Fatalf("unexpected tar args: got %v, want %v", tarProcess.Args, expectedTarArgs)
 	}
 
 	if opensslProcess == nil {

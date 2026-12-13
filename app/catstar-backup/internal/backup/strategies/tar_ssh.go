@@ -81,7 +81,7 @@ func (engine *TarSSHEngine) Execute(ctx context.Context) error {
 	pipelineCtx, cancelPipeline := context.WithCancel(ctx)
 	defer cancelPipeline()
 
-	tarCommand := engine.commandFactory.Create(pipelineCtx, "tar", "-cp", "--one-file-system", "--", engine.config.Target)
+	tarCommand := engine.commandFactory.Create(pipelineCtx, "tar", "-c", "--xattrs", "--acls", "--numeric-owner", "--one-file-system", "--", engine.config.Target)
 	sslCommand := engine.commandFactory.Create(pipelineCtx, "openssl", "enc", "-"+engine.config.OpenSSLType, "-pbkdf2", "-salt", "-pass", "env:CATSTAR_SSL_PASS")
 	sshCommand := engine.commandFactory.Create(pipelineCtx, "ssh", "-T", "-o", "BatchMode=yes", "--", engine.config.SSHServer, "cat > "+shellQuote(targetFileName))
 

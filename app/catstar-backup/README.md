@@ -31,20 +31,20 @@ All configured jobs execute sequentially even when an earlier job fails, and err
 * **`btrfs_restic` jobs** rely on `btrfs subvolume snapshot -r`, which by kernel design does not snapshot nested subvolumes (nested mount points appear as empty directories inside the snapshot). Configure each subvolume explicitly under `btrfs_restic.subvolumes` to include its contents.
 
 ### Restoring `tar_ssh` Archives
-`tar_ssh` streams `tar | in-process zstd | openssl enc -<cipher> -pbkdf2 -salt | ssh` over OS pipes with no remote byte-count ACK: real `openssl`/`ssh` failures exit non-zero, while a misconfigured remote command that exits `0` early on an archive smaller than the OS pipe buffer (~64 KiB on Linux) cannot be detected locally.
+`tar_ssh` requires GNU `tar` (for `--xattrs`, `--acls`, `--numeric-owner`, `--one-file-system`, and exit code `1` handling) and streams `tar | in-process zstd | openssl enc -<cipher> -pbkdf2 -salt | ssh` over OS pipes with no remote byte-count ACK: real `openssl`/`ssh` failures exit non-zero, while a misconfigured remote command that exits `0` early on an archive smaller than the OS pipe buffer (~64 KiB on Linux) cannot be detected locally.
 
-Restore current archives (`-pbkdf2`):
+Restore current archives (`-pbkdf2`; `--xattrs-include='*'` is required on GNU `tar` extract to restore non-`user.*` namespaces such as `security.capability`):
 ```bash
 openssl enc -d -aes-256-cbc -pbkdf2 -salt -in backup.tar.zst.enc \
   | zstd -d \
-  | tar -xpf - -C /restore/target
+  | tar -xpf - --xattrs --xattrs-include='*' --acls --numeric-owner -C /restore/target
 ```
 
 Restore legacy archives created without `-pbkdf2` (replace cipher to match; add `-md md5` if the archive was created with OpenSSL < 1.1.0 and decrypted on OpenSSL 1.1.1+/3.x):
 ```bash
 openssl enc -d -aes-256-cbc -salt -in legacy-backup.tar.zst.enc \
   | zstd -d \
-  | tar -xpf - -C /restore/target
+  | tar -xpf - --xattrs --xattrs-include='*' --acls --numeric-owner -C /restore/target
 ```
 
 ## Testing & Build
