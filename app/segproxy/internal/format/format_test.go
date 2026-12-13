@@ -20,15 +20,15 @@ func TestRSEGHeaderRoundTrip(t *testing.T) {
 		SHA256:     sum,
 		PayloadLen: uint64(len(payload)),
 	}
-	encoded, err := hdr.Encode()
+	encoded, err := hdr.EncodeBytes()
 	if err != nil {
-		t.Fatalf("Encode failed: %v", err)
+		t.Fatalf("EncodeBytes failed: %v", err)
 	}
 	if len(encoded) != RSEGHeaderSize {
 		t.Fatalf("encoded length = %d, want %d", len(encoded), RSEGHeaderSize)
 	}
 
-	decoded, err := ReadRSEGHeader(bytes.NewReader(encoded[:]))
+	decoded, err := ReadRSEGHeader(bytes.NewReader(encoded))
 	if err != nil {
 		t.Fatalf("ReadRSEGHeader failed: %v", err)
 	}
@@ -47,13 +47,13 @@ func TestRSEGHeaderRoundTrip(t *testing.T) {
 
 func TestRSEGHeaderRejectsCorruption(t *testing.T) {
 	hdr := RSEGHeader{Type: TypeSnapshots, PayloadLen: 10}
-	raw, err := hdr.Encode()
+	raw, err := hdr.EncodeBytes()
 	if err != nil {
-		t.Fatalf("Encode failed: %v", err)
+		t.Fatalf("EncodeBytes failed: %v", err)
 	}
 
-	if _, err := (RSEGHeader{Type: TypeData, Flags: 1}).Encode(); err == nil {
-		t.Fatal("expected Encode error for non-zero flags")
+	if _, err := (RSEGHeader{Type: TypeData, Flags: 1}).EncodeBytes(); err == nil {
+		t.Fatal("expected EncodeBytes error for non-zero flags with empty repo")
 	}
 
 	cases := []struct {
@@ -63,14 +63,15 @@ func TestRSEGHeaderRejectsCorruption(t *testing.T) {
 		{"bad magic", func(b []byte) { b[0] = 'X' }},
 		{"bad version", func(b []byte) { b[4] = 2 }},
 		{"bad type", func(b []byte) { b[5] = 99 }},
-		{"non-zero flags", func(b []byte) { b[7] = 1 }},
+		{"unknown flags", func(b []byte) { b[7] = 2 }},
+		{"truncated repo tag", func(b []byte) { b[7] = 1 }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cp := raw
-			tc.mutate(cp[:])
-			if _, err := DecodeRSEGHeader(cp[:]); err == nil {
-				t.Fatalf("expected DecodeRSEGHeader error for %s", tc.name)
+			cp := append([]byte(nil), raw...)
+			tc.mutate(cp)
+			if _, err := ReadRSEGHeader(bytes.NewReader(cp)); err == nil {
+				t.Fatalf("expected ReadRSEGHeader error for %s", tc.name)
 			}
 		})
 	}
@@ -133,10 +134,7 @@ func TestRSEGHeaderWithRepoRoundTripAndValidation(t *testing.T) {
 		t.Fatal("expected error for unknown flag bits on wire")
 	}
 
-	// Encode/EncodeBytes edge cases.
-	if _, err := hdr.Encode(); err == nil {
-		t.Fatal("expected Encode error for non-empty repo")
-	}
+	// EncodeBytes edge cases.
 	if b, err := (RSEGHeader{Type: TypeData, SHA256: sum, PayloadLen: 1}).EncodeBytes(); err != nil || len(b) != RSEGHeaderSize {
 		t.Fatalf("EncodeBytes(empty repo) = len %d err=%v, want %d", len(b), err, RSEGHeaderSize)
 	}

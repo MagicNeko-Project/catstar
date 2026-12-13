@@ -361,10 +361,6 @@ func (s *Store) RotateWriterID(ctx context.Context) (string, error) {
 	return id, nil
 }
 
-func (s *Store) SetRepoInitialized(ctx context.Context) error {
-	return s.EnsureRepo(ctx, "", time.Now().Unix())
-}
-
 // EnsureRepo registers repo in the repos table idempotently and marks metadata dirty if newly created.
 func (s *Store) EnsureRepo(ctx context.Context, repo string, nowUnix int64) error {
 	if err := format.ValidateRepoName(repo); err != nil {

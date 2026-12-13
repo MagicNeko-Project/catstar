@@ -1024,3 +1024,136 @@ func TestHandlerCacheMaxPackSizeBoundary(t *testing.T) {
 		t.Fatalf("expected pack > CacheMaxPackSize to bypass cache/, stat err=%v", err)
 	}
 }
+
+func TestHandlerMultiRepoRoutingAndPrivateRepos(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := newMemRemote()
+	sb := NewStagingBudget(16<<20, 0)
+	cm, _ := NewCacheManager(st, 16<<20, sb)
+
+	// PrivateRepos without HtpasswdPath must fail fast.
+	if _, err := NewHandler(HandlerConfig{
+		Store: st, DataRemote: rem, Cache: cm, Staging: sb, Pins: NewReaderPins(), PrivateRepos: true,
+	}); err == nil {
+		t.Fatal("expected NewHandler to reject PrivateRepos without HtpasswdPath")
+	}
+
+	shaHash := func(pw string) string {
+		sum := sha1.Sum([]byte(pw))
+		return "{SHA}" + base64.StdEncoding.EncodeToString(sum[:])
+	}
+	htPath := filepath.Join(t.TempDir(), "htpasswd")
+	if err := os.WriteFile(htPath, []byte("alice:"+shaHash("alice-pw")+"\nbob:"+shaHash("bob-pw")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	h, err := NewHandler(HandlerConfig{
+		Store:        st,
+		DataRemote:   rem,
+		Cache:        cm,
+		Staging:      sb,
+		Pins:         NewReaderPins(),
+		HtpasswdPath: htPath,
+		PrivateRepos: true,
+		MinFreeDisk:  1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	doReq := func(method, urlPath, user, pass string, body []byte) *http.Response {
+		t.Helper()
+		var rdr io.Reader
+		if body != nil {
+			rdr = bytes.NewReader(body)
+		}
+		req, err := http.NewRequest(method, srv.URL+urlPath, rdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if user != "" {
+			req.SetBasicAuth(user, pass)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// Root repo and cross-user repos are forbidden under --private-repos.
+	resp := doReq(http.MethodPost, "/?create=true", "alice", "alice-pw", nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("root create under private-repos = %d, want 403", resp.StatusCode)
+	}
+	resp = doReq(http.MethodPost, "/bob/nas/?create=true", "alice", "alice-pw", nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("alice creating bob/nas = %d, want 403", resp.StatusCode)
+	}
+
+	// Uninitialized named repo returns 404 before create=true.
+	resp = doReq(http.MethodGet, "/alice/laptop/config", "alice", "alice-pw", nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("uninitialized repo GET config = %d, want 404", resp.StatusCode)
+	}
+
+	// Initialize alice/laptop and bob/nas with distinct configs and identical lock hash.
+	for _, tc := range []struct {
+		user, pass, repo, cfg string
+	}{
+		{"alice", "alice-pw", "alice/laptop", `{"id":"alice-laptop"}`},
+		{"bob", "bob-pw", "bob/nas", `{"id":"bob-nas"}`},
+	} {
+		resp = doReq(http.MethodPost, "/"+tc.repo+"/?create=true", tc.user, tc.pass, nil)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("create %s = %d, want 200", tc.repo, resp.StatusCode)
+		}
+		resp = doReq(http.MethodPost, "/"+tc.repo+"/config", tc.user, tc.pass, []byte(tc.cfg))
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST %s/config = %d, want 200", tc.repo, resp.StatusCode)
+		}
+		lockPayload := []byte("shared-lock-body")
+		lockSum := sha256.Sum256(lockPayload)
+		lockName := hex.EncodeToString(lockSum[:])
+		resp = doReq(http.MethodPost, "/"+tc.repo+"/locks/"+lockName, tc.user, tc.pass, lockPayload)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST %s/locks = %d, want 200", tc.repo, resp.StatusCode)
+		}
+	}
+
+	// Bob cannot read Alice's config; Alice reads her own.
+	resp = doReq(http.MethodGet, "/alice/laptop/config", "bob", "bob-pw", nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("bob reading alice/laptop/config = %d, want 403", resp.StatusCode)
+	}
+	resp = doReq(http.MethodGet, "/alice/laptop/config", "alice", "alice-pw", nil)
+	gotAliceCfg, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(gotAliceCfg) != `{"id":"alice-laptop"}` {
+		t.Fatalf("alice reading own config = (%d, %q)", resp.StatusCode, gotAliceCfg)
+	}
+
+	// Malformed / excessive-depth routes return 404.
+	for _, badPath := range []string{"/alice/data", "/alice/laptop/extra/config", "/alice/laptop/data/not-hex"} {
+		resp = doReq(http.MethodGet, badPath, "alice", "alice-pw", nil)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s = %d, want 404", badPath, resp.StatusCode)
+		}
+	}
+}

@@ -167,7 +167,9 @@ func TestBootstrapFallbackTailReplayAndRebuildFromSegments(t *testing.T) {
 	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb, MetaKey: key[:]})
 
 	ctx := context.Background()
-	_ = st.SetRepoInitialized(ctx)
+	if err := st.EnsureRepo(ctx, "", time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
 	cfgName := stageTestObject(t, st, sb, format.TypeConfig, []byte("repo-cfg"))
 	data1Name := stageTestObject(t, st, sb, format.TypeData, []byte("pack-one"))
 	if err := fl.FlushAndPublish(ctx); err != nil {

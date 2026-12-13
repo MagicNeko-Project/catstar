@@ -175,20 +175,6 @@ func (h RSEGHeader) HeaderSize() int {
 	return RSEGHeaderSizeForRepo(h.Repo)
 }
 
-// Encode serializes a root-repo RSEG header into a fixed 48-byte array.
-func (h RSEGHeader) Encode() ([RSEGHeaderSize]byte, error) {
-	var buf [RSEGHeaderSize]byte
-	if h.Repo != "" {
-		return buf, errors.New("Encode only supports empty repo; use EncodeBytes")
-	}
-	raw, err := h.EncodeBytes()
-	if err != nil {
-		return buf, err
-	}
-	copy(buf[:], raw)
-	return buf, nil
-}
-
 // EncodeBytes serializes h into a 48-byte big-endian header plus optional [uint16 len][repo] suffix.
 func (h RSEGHeader) EncodeBytes() ([]byte, error) {
 	if h.Flags&^RSEGFlagHasRepo != 0 {
@@ -220,18 +206,6 @@ func (h RSEGHeader) EncodeBytes() ([]byte, error) {
 		copy(buf[50:], h.Repo)
 	}
 	return buf, nil
-}
-
-// DecodeRSEGHeader parses and validates a 48-byte RSEG header without variable-length extensions.
-func DecodeRSEGHeader(raw []byte) (RSEGHeader, error) {
-	hdr, err := decodeRSEGFixedHeader(raw)
-	if err != nil {
-		return RSEGHeader{}, err
-	}
-	if hdr.Flags != 0 {
-		return RSEGHeader{}, fmt.Errorf("unsupported RSEG flags 0x%04x", hdr.Flags)
-	}
-	return hdr, nil
 }
 
 func decodeRSEGFixedHeader(raw []byte) (RSEGHeader, error) {

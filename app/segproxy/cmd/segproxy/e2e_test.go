@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha1"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
@@ -714,4 +716,78 @@ func TestE2ERcloneServeWebDAVSmoke(t *testing.T) {
 	exportRestore := filepath.Join(t.TempDir(), "restored-from-export")
 	runRestic(t, exportDest, passFile, filepath.Join(t.TempDir(), "rc-exp2"), "restore", "latest", "--target", exportRestore)
 	verifyRestoredTree(t, exportRestore, srcDir, sample)
+}
+
+func TestE2EMultiRepoPrivateReposAndExport(t *testing.T) {
+	if _, err := exec.LookPath("restic"); err != nil {
+		t.Skip("restic not installed")
+	}
+
+	binPath := buildSegproxyBinary(t)
+	dav := newFaultWebDAVServer()
+	defer dav.Close()
+
+	shaHash := func(pw string) string {
+		sum := sha1.Sum([]byte(pw))
+		return "{SHA}" + base64.StdEncoding.EncodeToString(sum[:])
+	}
+	htFile := filepath.Join(t.TempDir(), "htpasswd")
+	if err := os.WriteFile(htFile, []byte("alice:"+shaHash("alice-secret")+"\nbob:"+shaHash("bob-secret")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dataDir := filepath.Join(t.TempDir(), "segdata")
+	proc := startSegproxy(t, binPath, dataDir, dav.URL(), "", "--htpasswd", htFile, "--private-repos")
+	defer proc.stopGraceful(t)
+
+	alicePass := filepath.Join(t.TempDir(), "alice.pass")
+	bobPass := filepath.Join(t.TempDir(), "bob.pass")
+	_ = os.WriteFile(alicePass, []byte("alice-repo-pw\n"), 0o600)
+	_ = os.WriteFile(bobPass, []byte("bob-repo-pw\n"), 0o600)
+
+	aliceRepo := fmt.Sprintf("rest:http://alice:alice-secret@%s/alice/laptop/", proc.listen)
+	bobRepo := fmt.Sprintf("rest:http://bob:bob-secret@%s/bob/nas/", proc.listen)
+	aliceCache := filepath.Join(t.TempDir(), "rc-alice")
+	bobCache := filepath.Join(t.TempDir(), "rc-bob")
+
+	runRestic(t, aliceRepo, alicePass, aliceCache, "init")
+	runRestic(t, bobRepo, bobPass, bobCache, "init")
+
+	srcAlice := filepath.Join(t.TempDir(), "src-alice")
+	aliceFiles := map[string][]byte{"doc.txt": []byte("alice private backup payload")}
+	writeSampleTree(t, srcAlice, aliceFiles)
+	runRestic(t, aliceRepo, alicePass, aliceCache, "backup", srcAlice)
+
+	srcBob := filepath.Join(t.TempDir(), "src-bob")
+	bobFiles := map[string][]byte{"notes.txt": []byte("bob private backup payload")}
+	writeSampleTree(t, srcBob, bobFiles)
+	runRestic(t, bobRepo, bobPass, bobCache, "backup", srcBob)
+
+	// Cross-user access must be rejected with 403.
+	req, _ := http.NewRequest(http.MethodGet, "http://"+proc.listen+"/alice/laptop/config", nil)
+	req.SetBasicAuth("bob", "bob-secret")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("bob reading alice/laptop/config status = %d, want 403", resp.StatusCode)
+	}
+
+	// Flush both repos into shared remote segment(s) and verify export --repo alice/laptop.
+	if out, err := exec.Command(binPath, "flush", "--admin-sock", proc.adminSock).CombinedOutput(); err != nil {
+		t.Fatalf("flush failed: %v\n%s", err, out)
+	}
+	runRestic(t, aliceRepo, alicePass, aliceCache, "check", "--read-data")
+	runRestic(t, bobRepo, bobPass, bobCache, "check", "--read-data")
+
+	exportAlice := filepath.Join(t.TempDir(), "exported-alice")
+	if out, err := exec.Command(binPath, "export", "--repo", "alice/laptop", "--dest", exportAlice, "--data-remote", dav.URL()).CombinedOutput(); err != nil {
+		t.Fatalf("export alice/laptop failed: %v\n%s", err, out)
+	}
+	runRestic(t, exportAlice, alicePass, filepath.Join(t.TempDir(), "rc-exp-alice"), "check", "--read-data")
+	restoreAlice := filepath.Join(t.TempDir(), "restored-alice")
+	runRestic(t, exportAlice, alicePass, filepath.Join(t.TempDir(), "rc-exp-alice2"), "restore", "latest", "--target", restoreAlice)
+	verifyRestoredTree(t, restoreAlice, srcAlice, aliceFiles)
 }

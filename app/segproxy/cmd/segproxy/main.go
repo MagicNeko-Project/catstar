@@ -133,6 +133,7 @@ type commonConfig struct {
 	compactInterval  time.Duration
 	listenAddr       string
 	htpasswdPath     string
+	privateRepos     bool
 }
 
 func defaultCommonConfig() commonConfig {
@@ -178,6 +179,7 @@ func runServe(args []string) int {
 	fs.Float64Var(&cfg.compactThreshold, "compact-threshold", cfg.compactThreshold, "Compact ACTIVE segments below retained ratio")
 	fs.DurationVar(&cfg.compactInterval, "compact-interval", cfg.compactInterval, "Interval between compaction sweeps")
 	fs.StringVar(&cfg.htpasswdPath, "htpasswd", cfg.htpasswdPath, "Optional htpasswd file for Basic Auth")
+	fs.BoolVar(&cfg.privateRepos, "private-repos", cfg.privateRepos, "Restrict each authenticated user to /<user> and /<user>/* repos (requires --htpasswd)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -245,6 +247,10 @@ func runServe(args []string) int {
 	}
 	if cfg.compactInterval <= 0 {
 		fmt.Fprintln(os.Stderr, "invalid --compact-interval: must be positive")
+		return 2
+	}
+	if cfg.privateRepos && cfg.htpasswdPath == "" {
+		fmt.Fprintln(os.Stderr, "--private-repos requires --htpasswd")
 		return 2
 	}
 	metaKey, err := store.ReadMetaKeyFile(cfg.metaKeyFile)
@@ -359,6 +365,7 @@ func runServe(args []string) int {
 		Flusher:          flusher,
 		FlushOnSnapshot:  cfg.flushOnSnapshot,
 		HtpasswdPath:     cfg.htpasswdPath,
+		PrivateRepos:     cfg.privateRepos,
 		CacheMaxPackSize: cacheMaxPackSize,
 		Logger:           logger,
 	})
@@ -497,7 +504,16 @@ func buildAdminMux(
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		count, err := st.Undelete(r.Context(), nil, sinceUnix, types)
+		var repoFilter *string
+		if r.URL.Query().Has("repo") {
+			rv := r.URL.Query().Get("repo")
+			if err := format.ValidateRepoName(rv); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			repoFilter = &rv
+		}
+		count, err := st.Undelete(r.Context(), repoFilter, sinceUnix, types)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -612,6 +628,7 @@ func runBootstrap(args []string, rebuild bool) int {
 func runExport(args []string) int {
 	var (
 		destDir       string
+		repo          string
 		dataDir       string
 		dataRemoteURL string
 		metaRemoteURL string
@@ -620,12 +637,23 @@ func runExport(args []string) int {
 	)
 	fs := flag.NewFlagSet("export", flag.ContinueOnError)
 	fs.StringVar(&destDir, "dest", "", "Empty destination directory for the exported standard restic repository")
+	fs.StringVar(&repo, "repo", "", "Repository subpath to export (empty string selects root repo when specified)")
 	fs.StringVar(&dataRemoteURL, "data-remote", "", "WebDAV URL for .seg files")
 	fs.StringVar(&metaRemoteURL, "meta-remote", "", "Optional WebDAV URL for meta-{seq} snapshots")
 	fs.StringVar(&metaKeyFile, "meta-key-file", "", "Path to 32-byte key file for XChaCha20-Poly1305 snapshots")
 	fs.StringVar(&dataDir, "data-dir", "", "Optional local segproxy state directory to accelerate export from meta/, staging/, and cache/")
 	fs.BoolVar(&fromSegments, "from-segments", false, "Ignore meta-{seq} snapshots and extract directly from all remote .seg files")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	repoSpecified := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "repo" {
+			repoSpecified = true
+		}
+	})
+	if err := format.ValidateRepoName(repo); err != nil {
+		fmt.Fprintf(os.Stderr, "invalid --repo: %v\n", err)
 		return 2
 	}
 	if destDir == "" {
@@ -660,13 +688,15 @@ func runExport(args []string) int {
 	defer stop()
 
 	report, err := proxy.Export(ctx, proxy.ExportConfig{
-		DestDir:      destDir,
-		DataRemote:   dataRemote,
-		MetaRemote:   metaRemote,
-		MetaKey:      metaKey,
-		DataDir:      dataDir,
-		FromSegments: fromSegments,
-		Logger:       slog.New(slog.NewTextHandler(os.Stderr, nil)),
+		DestDir:       destDir,
+		Repo:          repo,
+		RepoSpecified: repoSpecified,
+		DataRemote:    dataRemote,
+		MetaRemote:    metaRemote,
+		MetaKey:       metaKey,
+		DataDir:       dataDir,
+		FromSegments:  fromSegments,
+		Logger:        slog.New(slog.NewTextHandler(os.Stderr, nil)),
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "export failed: %v\n", err)
@@ -681,13 +711,29 @@ func runUndelete(args []string) int {
 	cfg := defaultCommonConfig()
 	sinceRaw := "336h"
 	typeRaw := ""
+	repoRaw := ""
 
 	fs := flag.NewFlagSet("undelete", flag.ContinueOnError)
 	registerRemoteFlags(fs, &cfg)
 	fs.StringVar(&sinceRaw, "since", sinceRaw, "Revive objects tombstoned since duration (e.g. 24h), RFC3339, or unix epoch")
 	fs.StringVar(&typeRaw, "type", typeRaw, "Optional comma-separated object types (snapshots,index,data,keys,config)")
+	fs.StringVar(&repoRaw, "repo", repoRaw, "Optional repository subpath filter (empty string selects root repo when specified)")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	repoSpecified := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "repo" {
+			repoSpecified = true
+		}
+	})
+	if err := format.ValidateRepoName(repoRaw); err != nil {
+		fmt.Fprintf(os.Stderr, "invalid --repo: %v\n", err)
+		return 2
+	}
+	var repoFilter *string
+	if repoSpecified {
+		repoFilter = &repoRaw
 	}
 
 	sinceUnix, err := parseSinceParam(sinceRaw)
@@ -709,6 +755,9 @@ func runUndelete(args []string) int {
 		q.Set("since", strconv.FormatInt(sinceUnix, 10))
 		if typeRaw != "" {
 			q.Set("type", typeRaw)
+		}
+		if repoSpecified {
+			q.Set("repo", repoRaw)
 		}
 		resp, err := postAdmin(ctx, client, "http://unix/undelete?"+q.Encode())
 		if err != nil {
@@ -749,7 +798,7 @@ func runUndelete(args []string) int {
 	}
 	defer func() { _ = st.Close() }()
 
-	revived, err := st.Undelete(ctx, nil, sinceUnix, types)
+	revived, err := st.Undelete(ctx, repoFilter, sinceUnix, types)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "undelete failed: %v\n", err)
 		return 1
