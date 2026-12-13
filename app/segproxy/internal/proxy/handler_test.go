@@ -40,7 +40,8 @@ func (s *stubFlusher) Trigger() {
 	}
 }
 func (s *stubFlusher) TriggerPressure()                      { s.Trigger() }
-func (s *stubFlusher) FlushAndPublish(context.Context) error { return nil }
+func (s *stubFlusher) FlushAndPublish(context.Context) error           { return nil }
+func (s *stubFlusher) FlushAndPublishBestEffort(context.Context) error { return nil }
 func (s *stubFlusher) MarkMetaDirty()                        { s.dirty.Add(1) }
 
 type memRemote struct {
@@ -1248,5 +1249,51 @@ func TestSlowConfigHydrationDoesNotClobberNewerConfig(t *testing.T) {
 	_ = resp.Body.Close()
 	if !bytes.Equal(got, c2) {
 		t.Fatalf("GET /config after slow v1 hydration = %q, want %q", got, c2)
+	}
+}
+
+func TestHandlerReturns503OnRemoteReadOutage(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := &trackingEnsureRemote{fullMemRemote: newFullMemRemote()}
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+	pins := NewReaderPins()
+	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+	h, err := NewHandler(HandlerConfig{
+		Store:      st,
+		DataRemote: rem,
+		Cache:      cm,
+		Staging:    sb,
+		Pins:       pins,
+		Flusher:    fl,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	pack := bytes.Repeat([]byte("P"), 128)
+	packName := stageTestObject(t, st, sb, format.TypeData, pack)
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Evict local cache copy so GET must read from dataRemote, then fail dataRemote.
+	_ = os.Remove(st.CachePath(packName))
+	rem.failGet.Store(true)
+
+	resp, err := http.Get(srv.URL + "/data/" + packName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("GET cold pack during remote outage = (%d, Retry-After=%q), want 503 with Retry-After", resp.StatusCode, resp.Header.Get("Retry-After"))
 	}
 }

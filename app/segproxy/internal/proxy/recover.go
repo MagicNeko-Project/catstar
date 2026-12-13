@@ -469,6 +469,9 @@ func stagingDigestMatches(filePath string, expected [32]byte) bool {
 }
 
 func hydrateMissingPinnedMeta(ctx context.Context, st *store.Store, dataRemote remote.RemoteStore, logger *slog.Logger) error {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	pinned, err := st.ActivePinnedObjects(ctx)
 	if err != nil {
 		return err

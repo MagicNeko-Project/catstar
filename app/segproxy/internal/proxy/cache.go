@@ -55,6 +55,7 @@ type FlusherTrigger interface {
 	Trigger()
 	TriggerPressure()
 	FlushAndPublish(ctx context.Context) error
+	FlushAndPublishBestEffort(ctx context.Context) error
 	MarkMetaDirty()
 }
 

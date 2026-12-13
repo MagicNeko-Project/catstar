@@ -560,7 +560,7 @@ func (h *Handler) handlePost(w http.ResponseWriter, r *http.Request, repo string
 		if h.flusher != nil {
 			h.flusher.MarkMetaDirty()
 			if h.flushOnSnapshot && objType == format.TypeSnapshots {
-				if err := h.flusher.FlushAndPublish(r.Context()); err != nil {
+				if err := h.flusher.FlushAndPublishBestEffort(r.Context()); err != nil {
 					h.logger.Warn("flush on snapshot failed after local commit", "name", name, "err", err)
 				}
 			} else {
@@ -656,7 +656,7 @@ func (h *Handler) serveRemoteObject(w http.ResponseWriter, r *http.Request, rec 
 	if rec.PinnedLocal {
 		metaPath := h.store.MetaPath(rec.Repo, rec.Type, rec.SHA256)
 		if err := h.fetchRemoteToFile(rec, metaPath, false); err != nil {
-			h.internalErr(w, "hydrate meta object", err)
+			h.writeRemoteReadError(w, "hydrate meta object", err)
 			return
 		}
 		f, err := os.Open(metaPath)
@@ -674,7 +674,7 @@ func (h *Handler) serveRemoteObject(w http.ResponseWriter, r *http.Request, rec 
 		defer h.cache.Unpin(rec.Name)
 
 		if err := h.fetchRemoteToFile(rec, h.store.CachePath(rec.Name), true); err != nil {
-			h.internalErr(w, "cache data pack", err)
+			h.writeRemoteReadError(w, "cache data pack", err)
 			return
 		}
 		f, err := os.Open(h.store.CachePath(rec.Name))
@@ -732,7 +732,7 @@ func (h *Handler) fetchRemoteToFile(rec store.ObjectRecord, destPath string, add
 		} else {
 			rc, err := h.dataRemote.GetRange(fetchCtx, "/segments/"+rec.SegID+".seg", rec.PayloadOffset, rec.PayloadOffset+rec.Size-1)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("%w: %w", errRemoteRead, err)
 			}
 			f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 			if err != nil {
@@ -791,7 +791,7 @@ func (h *Handler) serveRemotePassThrough(w http.ResponseWriter, r *http.Request,
 		}
 		rc, err := h.dataRemote.GetRange(r.Context(), "/segments/"+rec.SegID+".seg", rec.PayloadOffset, rec.PayloadOffset+rec.Size-1)
 		if err != nil {
-			h.internalErr(w, "remote full pass-through", err)
+			h.writeRemoteReadError(w, "remote full pass-through", fmt.Errorf("%w: %w", errRemoteRead, err))
 			return
 		}
 		defer func() { _ = rc.Close() }()
@@ -815,7 +815,7 @@ func (h *Handler) serveRemotePassThrough(w http.ResponseWriter, r *http.Request,
 
 	rc, err := h.dataRemote.GetRange(r.Context(), "/segments/"+rec.SegID+".seg", rec.PayloadOffset+start, rec.PayloadOffset+end)
 	if err != nil {
-		h.internalErr(w, "remote range pass-through", err)
+		h.writeRemoteReadError(w, "remote range pass-through", fmt.Errorf("%w: %w", errRemoteRead, err))
 		return
 	}
 	defer func() { _ = rc.Close() }()
@@ -955,6 +955,16 @@ func (h *Handler) writeUploadError(w http.ResponseWriter, err error) {
 	default:
 		h.internalErr(w, "write upload", err)
 	}
+}
+
+func (h *Handler) writeRemoteReadError(w http.ResponseWriter, op string, err error) {
+	if errors.Is(err, errRemoteRead) {
+		h.logger.Warn(op, "err", err)
+		w.Header().Set("Retry-After", "5")
+		httpError(w, http.StatusServiceUnavailable)
+		return
+	}
+	h.internalErr(w, op, err)
 }
 
 func (h *Handler) internalErr(w http.ResponseWriter, op string, err error) {

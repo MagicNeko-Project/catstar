@@ -52,29 +52,56 @@ type FlusherConfig struct {
 	MetaPublishSegThreshold int
 	OutageBackoffBase       time.Duration
 	OutageBackoffMax        time.Duration
+	SegmentsDirReady        bool
+	InitialDataRemoteErr    error
+	UnhydratedMetaCount     int
 	OnFatalFence            func(error)
 	Logger                  *slog.Logger
 }
 
+// RemoteHealth describes the observed health and backoff state of a remote endpoint.
+type RemoteHealth struct {
+	OK           bool   `json:"ok"`
+	BackoffUntil string `json:"backoff_until,omitempty"`
+	LastError    string `json:"last_error,omitempty"`
+}
+
+// FlusherStatus summarizes background remote health and pending recovery work for admin status.
+type FlusherStatus struct {
+	Degraded            bool         `json:"degraded"`
+	SegmentsDirReady    bool         `json:"segments_dir_ready"`
+	UnhydratedMetaCount int          `json:"unhydrated_meta_count"`
+	DataRemote          RemoteHealth `json:"data_remote"`
+	MetaRemote          RemoteHealth `json:"meta_remote"`
+}
+
 // Flusher batches STAGED objects into immutable remote .seg files and publishes meta-{seq} snapshots.
 type outageBackoff struct {
-	next  time.Duration
-	until time.Time
+	mu      sync.Mutex
+	next    time.Duration
+	until   time.Time
+	lastErr string
 }
 
 func (b *outageBackoff) active(now time.Time) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	return !b.until.IsZero() && now.Before(b.until)
 }
 
 func (b *outageBackoff) reset() {
+	b.mu.Lock()
 	b.next = 0
 	b.until = time.Time{}
+	b.lastErr = ""
+	b.mu.Unlock()
 }
 
 func (b *outageBackoff) record(err error, base, maxDelay time.Duration) {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrSplitBrainFence) {
 		return
 	}
+	b.mu.Lock()
 	delay := b.next
 	if delay <= 0 {
 		delay = base
@@ -83,11 +110,29 @@ func (b *outageBackoff) record(err error, base, maxDelay time.Duration) {
 		delay = maxDelay
 	}
 	b.until = time.Now().Add(delay)
+	b.lastErr = err.Error()
 	if delay >= maxDelay/2 {
 		b.next = maxDelay
 	} else {
 		b.next = delay * 2
 	}
+	b.mu.Unlock()
+}
+
+func (b *outageBackoff) health(now time.Time) RemoteHealth {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.lastErr == "" && (b.until.IsZero() || !now.Before(b.until)) {
+		return RemoteHealth{OK: true}
+	}
+	h := RemoteHealth{
+		OK:        false,
+		LastError: b.lastErr,
+	}
+	if !b.until.IsZero() && now.Before(b.until) {
+		h.BackoffUntil = b.until.UTC().Format(time.RFC3339)
+	}
+	return h
 }
 
 type Flusher struct {
@@ -113,6 +158,10 @@ type Flusher struct {
 	dataBackoff outageBackoff
 	metaBackoff outageBackoff
 	triggerCh   chan struct{}
+
+	segDirMu         sync.Mutex
+	segmentsDirReady atomic.Bool
+	unhydratedMeta   atomic.Int64
 
 	stateMu          sync.Mutex
 	metaDirtyGen     uint64
@@ -205,7 +254,52 @@ func NewFlusher(cfg FlusherConfig) (*Flusher, error) {
 	if dirty {
 		fl.metaDirtyGen = 1
 	}
+	fl.segmentsDirReady.Store(cfg.SegmentsDirReady)
+	if cfg.UnhydratedMetaCount > 0 {
+		fl.unhydratedMeta.Store(int64(cfg.UnhydratedMetaCount))
+	}
+	if cfg.InitialDataRemoteErr != nil {
+		fl.dataBackoff.record(cfg.InitialDataRemoteErr, fl.outageBackoffBase, fl.outageBackoffMax)
+	}
 	return fl, nil
+}
+
+// EnsureSegmentsDir lazily creates /segments/ on data-remote if not yet verified.
+func (f *Flusher) EnsureSegmentsDir(ctx context.Context) error {
+	if f.segmentsDirReady.Load() {
+		return nil
+	}
+	f.segDirMu.Lock()
+	defer f.segDirMu.Unlock()
+	if f.segmentsDirReady.Load() {
+		return nil
+	}
+	if err := f.dataRemote.EnsureDirs(ctx, "segments"); err != nil {
+		return fmt.Errorf("ensure remote /segments/: %w", err)
+	}
+	f.segmentsDirReady.Store(true)
+	_ = f.store.MarkDataRemoteVerified(ctx)
+	return nil
+}
+
+// InvalidateSegmentsDir marks /segments/ for re-verification before the next segment upload.
+func (f *Flusher) InvalidateSegmentsDir() {
+	f.segmentsDirReady.Store(false)
+}
+
+// StatusSnapshot returns a non-blocking snapshot of remote health and pending recovery work.
+func (f *Flusher) StatusSnapshot() FlusherStatus {
+	now := time.Now()
+	dataH := f.dataBackoff.health(now)
+	metaH := f.metaBackoff.health(now)
+	unhydrated := int(f.unhydratedMeta.Load())
+	return FlusherStatus{
+		Degraded:            !dataH.OK || !metaH.OK || unhydrated > 0,
+		SegmentsDirReady:    f.segmentsDirReady.Load(),
+		UnhydratedMetaCount: unhydrated,
+		DataRemote:          dataH,
+		MetaRemote:          metaH,
+	}
 }
 
 // Trigger wakes the background flusher loop without blocking.
@@ -284,6 +378,19 @@ func (f *Flusher) flushIfTriggeredLocked(ctx context.Context, checkIdle bool) er
 
 	var highPriMeta bool
 	if !f.dataBackoff.active(now) {
+		if f.unhydratedMeta.Load() > 0 {
+			rem, remErr, herr := HydrateMissingPinnedMetaBestEffort(ctx, f.store, f.dataRemote, f.logger)
+			f.unhydratedMeta.Store(int64(rem))
+			if herr != nil {
+				return herr
+			}
+			if remErr != nil {
+				f.dataBackoff.record(remErr, f.outageBackoffBase, f.outageBackoffMax)
+				return remErr
+			}
+			f.dataBackoff.reset()
+		}
+
 		totalSegBytes, oldestUnix, hasAny, _, err := f.store.StagedStats(ctx)
 		if err != nil {
 			return err
@@ -346,6 +453,16 @@ func (f *Flusher) FlushAndPublish(ctx context.Context) error {
 
 	f.notifyFence(err)
 	return err
+}
+
+// FlushAndPublishBestEffort flushes immediately unless data-remote is already in outage backoff,
+// preventing --flush-on-snapshot from stalling restic clients during data-remote outages.
+func (f *Flusher) FlushAndPublishBestEffort(ctx context.Context) error {
+	if f.dataBackoff.active(time.Now()) {
+		f.logger.Warn("deferring snapshot flush while data-remote is in outage backoff")
+		return nil
+	}
+	return f.FlushAndPublish(ctx)
 }
 
 // PublishMetaIfDirty flushes any remaining staged metadata and publishes a snapshot if metadata is dirty.
@@ -603,11 +720,16 @@ func (f *Flusher) uploadAndCommitBatchCore(ctx context.Context, batch []store.Ob
 		}
 	}
 
+	if err := f.EnsureSegmentsDir(ctx); err != nil {
+		return segID, false, err
+	}
+
 	remotePath := "/segments/" + segID + ".seg"
 	err := f.dataRemote.Put(ctx, remotePath, totalBytes, func() (io.ReadCloser, error) {
 		return newSegmentStreamReader(entries), nil
 	})
 	if err != nil {
+		f.InvalidateSegmentsDir()
 		return segID, false, fmt.Errorf("upload segment %s: %w", segID, err)
 	}
 

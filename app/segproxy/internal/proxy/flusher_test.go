@@ -1159,3 +1159,100 @@ func TestFlusherSegmentCreatedAtUsesULIDMintTime(t *testing.T) {
 		t.Fatalf("segments.created_at = %d, want ULID mint time %d", segs[0].CreatedAt, ulidUnix)
 	}
 }
+
+type trackingEnsureRemote struct {
+	*fullMemRemote
+	ensureCalls atomic.Int32
+	failEnsure  atomic.Bool
+	failGet     atomic.Bool
+}
+
+func (r *trackingEnsureRemote) EnsureDirs(ctx context.Context, dirs ...string) error {
+	r.ensureCalls.Add(1)
+	if r.failEnsure.Load() {
+		return errors.New("injected ensure outage")
+	}
+	return r.fullMemRemote.EnsureDirs(ctx, dirs...)
+}
+
+func (r *trackingEnsureRemote) GetRange(ctx context.Context, p string, start, end int64) (io.ReadCloser, error) {
+	if r.failGet.Load() && strings.HasPrefix(p, "/segments/") {
+		return nil, errors.New("injected get outage")
+	}
+	return r.fullMemRemote.GetRange(ctx, p, start, end)
+}
+
+func TestFlusherLazySegmentsDirBackgroundHydrationAndBestEffortSnapshot(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := &trackingEnsureRemote{fullMemRemote: newFullMemRemote()}
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+
+	// Flush a pinned config first, then remove its local meta/ file to simulate missing pinned metadata.
+	flInit, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+	cfgPayload := []byte(`{"id":"bg-hydrate"}`)
+	stageTestObject(t, st, sb, format.TypeConfig, cfgPayload)
+	if err := flInit.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := st.MetaPath("", format.TypeConfig, sha256.Sum256(cfgPayload))
+	if err := os.Remove(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate degraded startup: SegmentsDirReady=false, InitialDataRemoteErr set, UnhydratedMetaCount=1.
+	rem.ensureCalls.Store(0)
+	rem.failGet.Store(true)
+	fl, err := NewFlusher(FlusherConfig{
+		Store:                st,
+		DataRemote:           rem,
+		Cache:                cm,
+		Staging:              sb,
+		OutageBackoffBase:    5 * time.Second,
+		OutageBackoffMax:     10 * time.Second,
+		SegmentsDirReady:     false,
+		InitialDataRemoteErr: errors.New("startup dial refused"),
+		UnhydratedMetaCount:  1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stSnap := fl.StatusSnapshot()
+	if !stSnap.Degraded || stSnap.DataRemote.OK || stSnap.SegmentsDirReady || stSnap.UnhydratedMetaCount != 1 {
+		t.Fatalf("initial degraded StatusSnapshot = %+v, unexpected", stSnap)
+	}
+
+	// FlushAndPublishBestEffort must defer immediately during active dataBackoff without calling EnsureDirs.
+	stageTestObject(t, st, sb, format.TypeSnapshots, []byte("snap-during-outage"))
+	if err := fl.FlushAndPublishBestEffort(ctx); err != nil {
+		t.Fatalf("FlushAndPublishBestEffort returned error during backoff: %v", err)
+	}
+	if rem.ensureCalls.Load() != 0 {
+		t.Fatalf("EnsureDirs called %d times during active backoff, want 0", rem.ensureCalls.Load())
+	}
+
+	// Recover remote and expire backoff: flushIfTriggered heals pinned meta and lazily ensures /segments.
+	rem.failGet.Store(false)
+	fl.dataBackoff.reset()
+	fl.TriggerPressure()
+	if err := fl.flushIfTriggered(ctx, false); err != nil {
+		t.Fatalf("flushIfTriggered after recovery failed: %v", err)
+	}
+	if rem.ensureCalls.Load() == 0 {
+		t.Fatal("expected lazy EnsureDirs(/segments) on first flush after degraded start")
+	}
+	if _, err := os.Stat(cfgPath); err != nil {
+		t.Fatalf("expected background re-hydration of %s, stat err=%v", cfgPath, err)
+	}
+	stRecovered := fl.StatusSnapshot()
+	if stRecovered.Degraded || !stRecovered.DataRemote.OK || !stRecovered.SegmentsDirReady || stRecovered.UnhydratedMetaCount != 0 {
+		t.Fatalf("recovered StatusSnapshot = %+v, want healthy", stRecovered)
+	}
+}

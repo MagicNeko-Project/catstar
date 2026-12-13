@@ -266,11 +266,17 @@ func (c *Compactor) repackCandidates(ctx context.Context, candidates []store.Com
 		remotePath := "/segments/" + currOut.segID + ".seg"
 		filePath := currOut.filePath
 		totalSize := currOut.size
+		if err := c.flusher.EnsureSegmentsDir(ctx); err != nil {
+			_ = os.Remove(filePath)
+			currOut = nil
+			return err
+		}
 		err := c.dataRemote.Put(ctx, remotePath, totalSize, func() (io.ReadCloser, error) {
 			return os.Open(filePath)
 		})
 		_ = os.Remove(filePath)
 		if err != nil {
+			c.flusher.InvalidateSegmentsDir()
 			currOut = nil
 			return fmt.Errorf("upload compacted segment %s: %w", remotePath, err)
 		}
