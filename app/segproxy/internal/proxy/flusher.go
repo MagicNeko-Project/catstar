@@ -416,8 +416,11 @@ func (f *Flusher) shouldPublishMeta(highPriMeta bool, checkIdle bool) bool {
 }
 
 type flushWorkerResult struct {
-	hadHighPri bool
-	err        error
+	segID       string
+	batch       []store.ObjectRecord
+	hadHighPri  bool
+	needsRevert bool
+	err         error
 }
 
 func (f *Flusher) flushBatchesLocked(ctx context.Context, forceAll bool, metadataOnly bool) (bool, bool, error) {
@@ -452,6 +455,9 @@ func (f *Flusher) flushBatchesLocked(ctx context.Context, forceAll bool, metadat
 			if firstErr == nil {
 				firstErr = res.err
 			}
+			if res.needsRevert {
+				f.revertFailedBatch(res.segID, res.batch)
+			}
 			return
 		}
 		flushedAny = true
@@ -476,8 +482,14 @@ func (f *Flusher) flushBatchesLocked(ctx context.Context, forceAll bool, metadat
 			}
 			inFlight++
 			go func(b []store.ObjectRecord) {
-				hadHighPri, uerr := f.uploadAndCommitBatch(ctx, b)
-				doneCh <- flushWorkerResult{hadHighPri: hadHighPri, err: uerr}
+				segID, hadHighPri, needsRevert, uerr := f.uploadAndCommitBatchCore(ctx, b)
+				doneCh <- flushWorkerResult{
+					segID:       segID,
+					batch:       b,
+					hadHighPri:  hadHighPri,
+					needsRevert: needsRevert,
+					err:         uerr,
+				}
 			}(batch)
 		}
 
@@ -506,7 +518,31 @@ func (f *Flusher) flushBatchesLocked(ctx context.Context, forceAll bool, metadat
 	return sawHighPriMeta, flushedAny, firstErr
 }
 
+func (f *Flusher) revertFailedBatch(segID string, batch []store.ObjectRecord) {
+	commitCtx, cancel := context.WithTimeout(context.Background(), postUploadCommitGrace)
+	superseded, rerr := f.store.RevertFlushingToStaged(commitCtx, batch)
+	cancel()
+	if rerr != nil {
+		f.logger.Error("revert FLUSHING to STAGED failed", "seg_id", segID, "err", rerr)
+		return
+	}
+	for _, sup := range superseded {
+		_ = os.Remove(f.store.StagingPath(sup.StagingName))
+		if sup.Type == format.TypeData {
+			f.staging.Release(sup.Size)
+		}
+	}
+}
+
 func (f *Flusher) uploadAndCommitBatch(ctx context.Context, batch []store.ObjectRecord) (bool, error) {
+	segID, hadHighPri, needsRevert, err := f.uploadAndCommitBatchCore(ctx, batch)
+	if err != nil && needsRevert {
+		f.revertFailedBatch(segID, batch)
+	}
+	return hadHighPri, err
+}
+
+func (f *Flusher) uploadAndCommitBatchCore(ctx context.Context, batch []store.ObjectRecord) (string, bool, bool, error) {
 	segID := f.store.NewSegmentID()
 	entries := make([]segmentStreamEntry, 0, len(batch))
 	placements := make([]store.FlushedItemPlacement, 0, len(batch))
@@ -522,8 +558,7 @@ func (f *Flusher) uploadAndCommitBatch(ctx context.Context, batch []store.Object
 		}
 		hdrBytes, err := hdr.Encode()
 		if err != nil {
-			_, _ = f.store.RevertFlushingToStaged(context.Background(), batch)
-			return false, err
+			return segID, false, true, err
 		}
 		payloadOffset := totalBytes + int64(format.RSEGHeaderSize)
 		entries = append(entries, segmentStreamEntry{
@@ -551,20 +586,7 @@ func (f *Flusher) uploadAndCommitBatch(ctx context.Context, batch []store.Object
 		return newSegmentStreamReader(entries), nil
 	})
 	if err != nil {
-		commitCtx, cancel := context.WithTimeout(context.Background(), postUploadCommitGrace)
-		superseded, rerr := f.store.RevertFlushingToStaged(commitCtx, batch)
-		cancel()
-		if rerr != nil {
-			f.logger.Error("revert FLUSHING to STAGED failed", "seg_id", segID, "err", rerr)
-		} else {
-			for _, sup := range superseded {
-				_ = os.Remove(f.store.StagingPath(sup.StagingName))
-				if sup.Type == format.TypeData {
-					f.staging.Release(sup.Size)
-				}
-			}
-		}
-		return false, fmt.Errorf("upload segment %s: %w", segID, err)
+		return segID, false, true, fmt.Errorf("upload segment %s: %w", segID, err)
 	}
 
 	// Detach SQLite commit from caller cancellation once the remote upload has succeeded.
@@ -574,7 +596,7 @@ func (f *Flusher) uploadAndCommitBatch(ctx context.Context, batch []store.Object
 	nowUnix := time.Now().Unix()
 	outcomes, err := f.store.CommitFlushedSegment(commitCtx, segID, totalBytes, nowUnix, placements)
 	if err != nil {
-		return false, fmt.Errorf("commit flushed segment %s: %w", segID, err)
+		return segID, false, false, fmt.Errorf("commit flushed segment %s: %w", segID, err)
 	}
 
 	// Post-commit local transitions: handle active, tombstoned, and superseded placements.
@@ -627,7 +649,7 @@ func (f *Flusher) uploadAndCommitBatch(ctx context.Context, batch []store.Object
 	f.stateMu.Unlock()
 
 	f.logger.Info("flushed segment", "seg_id", segID, "objects", committedCount, "bytes", totalBytes)
-	return hadHighPri, nil
+	return segID, hadHighPri, false, nil
 }
 
 func (f *Flusher) publishMetaLocked(ctx context.Context) error {
