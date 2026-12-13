@@ -57,6 +57,39 @@ type FlusherConfig struct {
 }
 
 // Flusher batches STAGED objects into immutable remote .seg files and publishes meta-{seq} snapshots.
+type outageBackoff struct {
+	next  time.Duration
+	until time.Time
+}
+
+func (b *outageBackoff) active(now time.Time) bool {
+	return !b.until.IsZero() && now.Before(b.until)
+}
+
+func (b *outageBackoff) reset() {
+	b.next = 0
+	b.until = time.Time{}
+}
+
+func (b *outageBackoff) record(err error, base, maxDelay time.Duration) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrSplitBrainFence) {
+		return
+	}
+	delay := b.next
+	if delay <= 0 {
+		delay = base
+	}
+	if delay > maxDelay {
+		delay = maxDelay
+	}
+	b.until = time.Now().Add(delay)
+	if delay >= maxDelay/2 {
+		b.next = maxDelay
+	} else {
+		b.next = delay * 2
+	}
+}
+
 type Flusher struct {
 	store             *store.Store
 	dataRemote        remote.RemoteStore
@@ -75,11 +108,11 @@ type Flusher struct {
 	onFatalFence      func(error)
 	logger            *slog.Logger
 
-	opMu         sync.Mutex
-	fenceErr     error
-	nextBackoff  time.Duration
-	backoffUntil time.Time
-	triggerCh    chan struct{}
+	opMu        sync.Mutex
+	fenceErr    error
+	dataBackoff outageBackoff
+	metaBackoff outageBackoff
+	triggerCh   chan struct{}
 
 	stateMu          sync.Mutex
 	metaDirtyGen     uint64
@@ -243,93 +276,70 @@ func (f *Flusher) flushIfTriggered(ctx context.Context, checkIdle bool) error {
 	return err
 }
 
-func (f *Flusher) recordOutageFailureLocked(err error) {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrSplitBrainFence) {
-		return
-	}
-	delay := f.nextBackoff
-	if delay <= 0 {
-		delay = f.outageBackoffBase
-	}
-	if delay > f.outageBackoffMax {
-		delay = f.outageBackoffMax
-	}
-	f.backoffUntil = time.Now().Add(delay)
-	if delay >= f.outageBackoffMax/2 {
-		f.nextBackoff = f.outageBackoffMax
-	} else {
-		f.nextBackoff = delay * 2
-	}
-}
-
-func (f *Flusher) resetOutageBackoffLocked() {
-	f.nextBackoff = 0
-	f.backoffUntil = time.Time{}
-}
-
 func (f *Flusher) flushIfTriggeredLocked(ctx context.Context, checkIdle bool) error {
 	if f.fenceErr != nil {
 		return f.fenceErr
 	}
-	if !f.backoffUntil.IsZero() && time.Now().Before(f.backoffUntil) {
-		return nil
-	}
-
-	totalSegBytes, oldestUnix, hasAny, _, err := f.store.StagedStats(ctx)
-	if err != nil {
-		return err
-	}
-
-	needFlush := false
-	forceAll := false
-	underPressure := f.pressure.Swap(false)
-	if hasAny {
-		if underPressure || (checkIdle && oldestUnix > 0 && time.Since(time.Unix(oldestUnix, 0)) >= f.flushMaxAge) {
-			needFlush = true
-			forceAll = true
-		} else if totalSegBytes >= f.segmentSize {
-			needFlush = true
-		}
-	}
+	now := time.Now()
 
 	var highPriMeta bool
-	var didRemoteWork bool
-	if needFlush {
-		var flushedAny bool
-		highPriMeta, flushedAny, err = f.flushBatchesLocked(ctx, forceAll, false)
+	if !f.dataBackoff.active(now) {
+		totalSegBytes, oldestUnix, hasAny, _, err := f.store.StagedStats(ctx)
 		if err != nil {
-			if underPressure {
-				f.pressure.Store(true)
-			}
-			f.recordOutageFailureLocked(err)
 			return err
 		}
-		if flushedAny {
-			didRemoteWork = true
+
+		needFlush := false
+		forceAll := false
+		underPressure := f.pressure.Swap(false)
+		if hasAny {
+			if underPressure || (checkIdle && oldestUnix > 0 && time.Since(time.Unix(oldestUnix, 0)) >= f.flushMaxAge) {
+				needFlush = true
+				forceAll = true
+			} else if totalSegBytes >= f.segmentSize {
+				needFlush = true
+			}
+		}
+
+		if needFlush {
+			var flushedAny bool
+			highPriMeta, flushedAny, err = f.flushBatchesLocked(ctx, forceAll, false)
+			if err != nil {
+				if underPressure {
+					f.pressure.Store(true)
+				}
+				f.dataBackoff.record(err, f.outageBackoffBase, f.outageBackoffMax)
+				return err
+			}
+			if flushedAny {
+				f.dataBackoff.reset()
+			}
 		}
 	}
 
-	if f.shouldPublishMeta(highPriMeta, checkIdle) {
+	if f.shouldPublishMeta(highPriMeta, checkIdle) && !f.metaBackoff.active(time.Now()) {
 		_, _, _, hasMeta, merr := f.store.StagedStats(ctx)
 		if merr != nil {
 			return merr
 		}
 		if hasMeta {
-			if _, _, ferr := f.flushBatchesLocked(ctx, true, true); ferr != nil {
-				f.recordOutageFailureLocked(ferr)
+			if f.dataBackoff.active(time.Now()) {
+				return nil
+			}
+			if _, flushedAny, ferr := f.flushBatchesLocked(ctx, true, true); ferr != nil {
+				f.dataBackoff.record(ferr, f.outageBackoffBase, f.outageBackoffMax)
 				return ferr
+			} else if flushedAny {
+				f.dataBackoff.reset()
 			}
 		}
 		if err := f.publishMetaLocked(ctx, false); err != nil {
-			f.recordOutageFailureLocked(err)
+			f.metaBackoff.record(err, f.outageBackoffBase, f.outageBackoffMax)
 			return err
 		}
-		didRemoteWork = true
+		f.metaBackoff.reset()
 	}
 
-	if didRemoteWork {
-		f.resetOutageBackoffLocked()
-	}
 	return nil
 }
 
@@ -339,13 +349,17 @@ func (f *Flusher) FlushAndPublish(ctx context.Context) error {
 	var err error
 	if f.fenceErr != nil {
 		err = f.fenceErr
-	} else if _, _, err = f.flushBatchesLocked(ctx, true, false); err == nil {
-		err = f.publishMetaLocked(ctx, false)
-	}
-	if err == nil {
-		f.resetOutageBackoffLocked()
 	} else {
-		f.recordOutageFailureLocked(err)
+		if _, _, err = f.flushBatchesLocked(ctx, true, false); err != nil {
+			f.dataBackoff.record(err, f.outageBackoffBase, f.outageBackoffMax)
+		} else {
+			f.dataBackoff.reset()
+			if err = f.publishMetaLocked(ctx, false); err != nil {
+				f.metaBackoff.record(err, f.outageBackoffBase, f.outageBackoffMax)
+			} else {
+				f.metaBackoff.reset()
+			}
+		}
 	}
 	f.opMu.Unlock()
 
@@ -416,16 +430,18 @@ func (f *Flusher) publishMetaIfDirtyLocked(ctx context.Context, allowSameSeqOwne
 		return err
 	}
 	if hasMeta {
-		if _, _, ferr := f.flushBatchesLocked(ctx, true, true); ferr != nil {
-			f.recordOutageFailureLocked(ferr)
+		if _, flushedAny, ferr := f.flushBatchesLocked(ctx, true, true); ferr != nil {
+			f.dataBackoff.record(ferr, f.outageBackoffBase, f.outageBackoffMax)
 			return ferr
+		} else if flushedAny {
+			f.dataBackoff.reset()
 		}
 	}
 	if err := f.publishMetaLocked(ctx, allowSameSeqOwnerMismatch); err != nil {
-		f.recordOutageFailureLocked(err)
+		f.metaBackoff.record(err, f.outageBackoffBase, f.outageBackoffMax)
 		return err
 	}
-	f.resetOutageBackoffLocked()
+	f.metaBackoff.reset()
 	return nil
 }
 
@@ -627,7 +643,7 @@ func (f *Flusher) uploadAndCommitBatchCore(ctx context.Context, batch []store.Ob
 	nowUnix := time.Now().Unix()
 	outcomes, err := f.store.CommitFlushedSegment(commitCtx, segID, totalBytes, nowUnix, placements)
 	if err != nil {
-		return segID, false, false, fmt.Errorf("commit flushed segment %s: %w", segID, err)
+		return segID, false, true, fmt.Errorf("commit flushed segment %s: %w", segID, err)
 	}
 
 	// Post-commit local transitions: handle active, tombstoned, and superseded placements.
@@ -648,15 +664,18 @@ func (f *Flusher) uploadAndCommitBatchCore(ctx context.Context, batch []store.Ob
 
 		if out.Type == format.TypeData {
 			if out.LiveState == "ACTIVE" {
+				f.cache.Pin(out.Name)
 				cachePath := f.store.CachePath(out.Name)
 				_ = os.Chtimes(stagingPath, now, now)
 				if err := os.Rename(stagingPath, cachePath); err != nil {
+					f.cache.Unpin(out.Name)
 					f.logger.Warn("failed to promote flushed data pack to cache", "name", out.Name, "err", err)
 					_ = os.Remove(stagingPath)
 					f.staging.Release(sz)
 				} else {
 					f.staging.Release(sz)
 					f.cache.Put(out.Name, sz, now)
+					f.cache.Unpin(out.Name)
 				}
 			} else {
 				_ = os.Remove(stagingPath)

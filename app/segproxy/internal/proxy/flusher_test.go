@@ -657,8 +657,8 @@ func TestFlusherOutageBackoffAndExplicitBypass(t *testing.T) {
 		t.Fatalf("staging budget after recovery = %d, want 0", sb.Used())
 	}
 	fl.opMu.Lock()
-	nextBackoff := fl.nextBackoff
-	backoff := fl.backoffUntil
+	nextBackoff := fl.dataBackoff.next
+	backoff := fl.dataBackoff.until
 	fl.opMu.Unlock()
 	if nextBackoff != 0 || !backoff.IsZero() {
 		t.Fatalf("expected backoff reset after success, got nextBackoff=%v backoffUntil=%v", nextBackoff, backoff)
@@ -671,7 +671,7 @@ func TestFlusherOutageBackoffAndExplicitBypass(t *testing.T) {
 	var prevDelay time.Duration
 	for attempt := 1; attempt <= 5; attempt++ {
 		fl.opMu.Lock()
-		fl.backoffUntil = time.Time{}
+		fl.dataBackoff.until = time.Time{}
 		fl.opMu.Unlock()
 		if err := fl.flushIfTriggered(ctx, false); err == nil {
 			t.Fatalf("expected failure on attempt %d", attempt)
@@ -680,7 +680,7 @@ func TestFlusherOutageBackoffAndExplicitBypass(t *testing.T) {
 			t.Fatalf("attempt %d: expected pressure flag preserved after failed pressured flush", attempt)
 		}
 		fl.opMu.Lock()
-		delay := time.Until(fl.backoffUntil)
+		delay := time.Until(fl.dataBackoff.until)
 		fl.opMu.Unlock()
 		if delay > 600*time.Millisecond+20*time.Millisecond {
 			t.Fatalf("attempt %d: backoff %v exceeded cap 600ms", attempt, delay)
@@ -1027,11 +1027,93 @@ func TestFlusherParallelPartialFailureRevertsAndSingleStepBackoff(t *testing.T) 
 		t.Fatalf("states remote=%d staged=%d, want 1 and 1", remoteCount, stagedCount)
 	}
 
-	// Backoff must advance only once (nextBackoff == 2*base == 200ms).
+	// Backoff must advance only once (dataBackoff.next == 2*base == 200ms).
 	fl.opMu.Lock()
-	nextBackoff := fl.nextBackoff
+	nextBackoff := fl.dataBackoff.next
 	fl.opMu.Unlock()
 	if nextBackoff != 200*time.Millisecond {
 		t.Fatalf("nextBackoff = %v, want 200ms (single step)", nextBackoff)
+	}
+}
+
+func TestFlusherMetaOutageDoesNotBlockDataFlushes(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	dataRem := newFullMemRemote()
+	metaRem := &failingPutRemote{fullMemRemote: newFullMemRemote()}
+	metaRem.failPut.Store(true)
+
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+	fl, err := NewFlusher(FlusherConfig{
+		Store:             st,
+		DataRemote:        dataRem,
+		MetaRemote:        metaRem,
+		Cache:             cm,
+		Staging:           sb,
+		SegmentSize:       100,
+		SegmentMaxSize:    1000,
+		OutageBackoffBase: 5 * time.Second,
+		OutageBackoffMax:  10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Trigger a meta publish failure so metaBackoff enters a 5s window.
+	stageTestObject(t, st, sb, format.TypeConfig, []byte("cfg"))
+	if err := fl.FlushAndPublish(ctx); err == nil {
+		t.Fatal("expected meta-remote failure")
+	}
+
+	// Stage data exceeding SegmentSize and trigger auto-flush while metaBackoff is active.
+	dataName := stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("D"), 200))
+	if err := fl.flushIfTriggered(ctx, false); err != nil {
+		t.Fatalf("data flush during meta outage failed: %v", err)
+	}
+	rec, ok, _ := st.LookupActiveObject(ctx, "", format.TypeData, dataName)
+	if !ok || rec.SyncState != "REMOTE" {
+		t.Fatalf("data object = %+v ok=%v, want REMOTE despite meta outage", rec, ok)
+	}
+}
+
+func TestFlusherCommitErrorSignalsRevert(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rem := newFullMemRemote()
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+	fl, err := NewFlusher(FlusherConfig{
+		Store:      st,
+		DataRemote: rem,
+		Cache:      cm,
+		Staging:    sb,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("R"), 128))
+	batch, err := st.ClaimStagedBatch(ctx, 0, 1<<20, false)
+	if err != nil || len(batch) != 1 {
+		t.Fatalf("ClaimStagedBatch = (%d, %v), want 1", len(batch), err)
+	}
+
+	// Close the store so CommitFlushedSegment fails after Put succeeds.
+	_ = st.Close()
+	_, _, needsRevert, err := fl.uploadAndCommitBatchCore(ctx, batch)
+	if err == nil {
+		t.Fatal("expected CommitFlushedSegment error on closed store")
+	}
+	if !needsRevert {
+		t.Fatal("expected needsRevert=true when CommitFlushedSegment fails")
 	}
 }
