@@ -223,6 +223,7 @@ type fenceCheckResult struct {
 	parsedMeta     []MetaSnapshotEntry
 	localSeq       uint64
 	remoteMaxSeq   uint64
+	writerID       string
 	metaDirMissing bool
 }
 
@@ -293,14 +294,14 @@ func checkRemoteMetaFenceWithOpts(ctx context.Context, st *store.Store, metaRemo
 
 	entries, err := metaRemote.List(ctx, "/meta")
 	if errors.Is(err, remote.ErrNotFound) {
-		return fenceCheckResult{localSeq: localSeq, metaDirMissing: true}, nil
+		return fenceCheckResult{localSeq: localSeq, writerID: writerID, metaDirMissing: true}, nil
 	}
 	if err != nil {
 		return fenceCheckResult{}, fmt.Errorf("fence check list /meta/: %w", err)
 	}
 	parsed := ParseMetaEntries(entries)
 	if len(parsed) == 0 {
-		return fenceCheckResult{localSeq: localSeq}, nil
+		return fenceCheckResult{localSeq: localSeq, writerID: writerID}, nil
 	}
 
 	remoteMaxSeq := parsed[len(parsed)-1].Seq
@@ -309,6 +310,7 @@ func checkRemoteMetaFenceWithOpts(ctx context.Context, st *store.Store, metaRemo
 			parsedMeta:   parsed,
 			localSeq:     localSeq,
 			remoteMaxSeq: remoteMaxSeq,
+			writerID:     writerID,
 		}, nil
 	}
 
@@ -322,8 +324,15 @@ func checkRemoteMetaFenceWithOpts(ctx context.Context, st *store.Store, metaRemo
 				if err != nil {
 					return fenceCheckResult{}, err
 				}
-				if state != metaHeaderValid || hdr.WriterID != writerID || hdr.MetaSeq != remoteMaxSeq {
-					return fenceCheckResult{}, fmt.Errorf("%w: remote=%d writer mismatch on %s", ErrSplitBrainFence, remoteMaxSeq, e.Name)
+				switch state {
+				case metaHeaderPartial:
+					return fenceCheckResult{}, fmt.Errorf("%w: remote=%d corrupt or truncated header on %s (verify single-writer isolation, then run 'segproxy bootstrap' to recover)", ErrSplitBrainFence, remoteMaxSeq, e.Name)
+				case metaHeaderUnsupported:
+					return fenceCheckResult{}, fmt.Errorf("%w: remote=%d unsupported header on %s", ErrSplitBrainFence, remoteMaxSeq, e.Name)
+				case metaHeaderValid:
+					if hdr.WriterID != writerID || hdr.MetaSeq != remoteMaxSeq {
+						return fenceCheckResult{}, fmt.Errorf("%w: remote=%d writer mismatch on %s", ErrSplitBrainFence, remoteMaxSeq, e.Name)
+					}
 				}
 			}
 		}
@@ -331,6 +340,7 @@ func checkRemoteMetaFenceWithOpts(ctx context.Context, st *store.Store, metaRemo
 			parsedMeta:   parsed,
 			localSeq:     localSeq,
 			remoteMaxSeq: remoteMaxSeq,
+			writerID:     writerID,
 		}, nil
 	}
 
@@ -392,6 +402,7 @@ func checkRemoteMetaFenceWithOpts(ctx context.Context, st *store.Store, metaRemo
 		parsedMeta:   parsed,
 		localSeq:     remoteMaxSeq,
 		remoteMaxSeq: effectiveRemoteMax,
+		writerID:     writerID,
 	}, nil
 }
 

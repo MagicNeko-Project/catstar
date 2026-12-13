@@ -880,6 +880,24 @@ func (f *Flusher) publishMetaLocked(ctx context.Context, allowSameSeqOwnerMismat
 		return fmt.Errorf("upload %s: %w", remoteFilename, err)
 	}
 
+	// Read back the 64-byte RMET header to verify writer ownership and non-truncated persistence before committing.
+	hdr, state, err := readRemoteMetaHeader(ctx, f.metaRemote, MetaSnapshotEntry{
+		Seq:  newSeq,
+		Name: remoteFilename,
+		Size: -1,
+	})
+	if err != nil {
+		return fmt.Errorf("verify uploaded %s: %w", remoteFilename, err)
+	}
+	if state != metaHeaderValid {
+		return fmt.Errorf("verify uploaded %s: remote snapshot header truncated or corrupt", remoteFilename)
+	}
+	if hdr.WriterID != fc.writerID || hdr.MetaSeq != newSeq {
+		f.fenceErr = fmt.Errorf("%w: read-back mismatch on %s (got writer=%s seq=%d, want writer=%s seq=%d)", ErrSplitBrainFence, remoteFilename, hdr.WriterID, hdr.MetaSeq, fc.writerID, newSeq)
+		f.logger.Error("split-brain fence triggered on meta publish read-back", "err", f.fenceErr)
+		return f.fenceErr
+	}
+
 	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postUploadCommitGrace)
 	defer cancel()
 

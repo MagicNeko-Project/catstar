@@ -1635,3 +1635,133 @@ func TestVerifyDoesNotLeakPinOnZeroByteRefresh(t *testing.T) {
 		t.Fatalf("ReaderPins leaked on %s after 0-byte Verify sample", rec2.SegID)
 	}
 }
+
+func TestStartupFenceReportsCorruptLatestMetaActionably(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := newFullMemRemote()
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+
+	stageTestObject(t, st, sb, format.TypeConfig, []byte(`{"id":"v1"}`))
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate post-commit remote truncation of latest meta-{localSeq}.
+	latest := MetaSnapshotFilename(1, false)
+	if err := rem.Put(ctx, "/meta/"+latest, 10, func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader([]byte("truncated!"))), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	err = StartupRecoverLocalAndFence(ctx, st, rem, cm, sb, nil)
+	if !errors.Is(err, ErrSplitBrainFence) {
+		t.Fatalf("StartupRecoverLocalAndFence err = %v, want ErrSplitBrainFence", err)
+	}
+	if !strings.Contains(err.Error(), "corrupt or truncated header") || !strings.Contains(err.Error(), "segproxy bootstrap") {
+		t.Fatalf("StartupRecoverLocalAndFence err = %q, want corrupt/truncated header diagnostic naming segproxy bootstrap", err.Error())
+	}
+	if strings.Contains(err.Error(), "writer mismatch") {
+		t.Fatalf("StartupRecoverLocalAndFence err = %q, must not misreport as writer mismatch", err.Error())
+	}
+}
+
+type mutateAfterMetaPutRemote struct {
+	*fullMemRemote
+	overridePayload []byte
+}
+
+func (r *mutateAfterMetaPutRemote) Put(ctx context.Context, path string, size int64, openBody func() (io.ReadCloser, error)) error {
+	if err := r.fullMemRemote.Put(ctx, path, size, openBody); err != nil {
+		return err
+	}
+	if strings.HasPrefix(path, "/meta/") && r.overridePayload != nil {
+		return r.fullMemRemote.Put(ctx, path, int64(len(r.overridePayload)), func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(r.overridePayload)), nil
+		})
+	}
+	return nil
+}
+
+func TestPublishMetaReadBackDetectsWriterMismatchAndTruncation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("writer mismatch triggers fatal fence", func(t *testing.T) {
+		st, err := store.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		rogueHdr, err := (format.RMETHeader{
+			Encrypted: false,
+			MetaSeq:   1,
+			WriterID:  format.NewULID(),
+		}).Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		rem := &mutateAfterMetaPutRemote{
+			fullMemRemote:   newFullMemRemote(),
+			overridePayload: rogueHdr[:],
+		}
+		sb := NewStagingBudget(64<<20, 0)
+		cm, _ := NewCacheManager(st, 64<<20, sb)
+		var fencedErr error
+		fl, _ := NewFlusher(FlusherConfig{
+			Store:        st,
+			DataRemote:   rem,
+			Cache:        cm,
+			Staging:      sb,
+			OnFatalFence: func(e error) { fencedErr = e },
+		})
+
+		stageTestObject(t, st, sb, format.TypeConfig, []byte(`{"id":"v1"}`))
+		err = fl.FlushAndPublish(ctx)
+		if !errors.Is(err, ErrSplitBrainFence) || !strings.Contains(err.Error(), "read-back mismatch") {
+			t.Fatalf("FlushAndPublish err = %v, want ErrSplitBrainFence read-back mismatch", err)
+		}
+		if !errors.Is(fencedErr, ErrSplitBrainFence) {
+			t.Fatalf("OnFatalFence err = %v, want ErrSplitBrainFence", fencedErr)
+		}
+		if seq, _ := st.MetaSeq(ctx); seq != 0 {
+			t.Fatalf("local meta_seq = %d, want 0 (uncommitted)", seq)
+		}
+	})
+
+	t.Run("truncated read-back blocks commit and preserves inflight_meta_seq", func(t *testing.T) {
+		st, err := store.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		rem := &mutateAfterMetaPutRemote{
+			fullMemRemote:   newFullMemRemote(),
+			overridePayload: []byte("short"),
+		}
+		sb := NewStagingBudget(64<<20, 0)
+		cm, _ := NewCacheManager(st, 64<<20, sb)
+		fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+
+		stageTestObject(t, st, sb, format.TypeConfig, []byte(`{"id":"v1"}`))
+		err = fl.FlushAndPublish(ctx)
+		if err == nil || !strings.Contains(err.Error(), "truncated or corrupt") {
+			t.Fatalf("FlushAndPublish err = %v, want truncated or corrupt read-back error", err)
+		}
+		if seq, _ := st.MetaSeq(ctx); seq != 0 {
+			t.Fatalf("local meta_seq = %d, want 0", seq)
+		}
+		if inflight, _ := st.InflightMetaSeq(ctx); inflight != 1 {
+			t.Fatalf("inflight_meta_seq = %d, want 1", inflight)
+		}
+	})
+}

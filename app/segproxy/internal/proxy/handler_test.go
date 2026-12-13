@@ -94,7 +94,7 @@ func (m *memRemote) GetRange(_ context.Context, p string, start, end int64) (io.
 		return nil, remote.ErrNotFound
 	}
 	if start < 0 || end >= int64(len(b)) || end < start {
-		return nil, errors.New("range out of bounds")
+		return nil, remote.ErrRangeUnsatisfiable
 	}
 	cp := append([]byte(nil), b[start:end+1]...)
 	return io.NopCloser(bytes.NewReader(cp)), nil
