@@ -123,6 +123,7 @@ type commonConfig struct {
 	segmentSize      string
 	segmentMaxSize   string
 	flushMaxAge      time.Duration
+	flushConcurrency int
 	flushOnSnapshot  bool
 	diskCap          string
 	stagingCap       string
@@ -142,6 +143,7 @@ func defaultCommonConfig() commonConfig {
 		segmentSize:      "256MiB",
 		segmentMaxSize:   "512MiB",
 		flushMaxAge:      2 * time.Hour,
+		flushConcurrency: 2,
 		diskCap:          "13.5GiB",
 		stagingCap:       "3.5GiB",
 		cacheMaxPackSize: "32MiB",
@@ -170,6 +172,7 @@ func runServe(args []string) int {
 	fs.StringVar(&cfg.segmentMaxSize, "segment-max-size", cfg.segmentMaxSize, "Maximum bytes per uploaded segment")
 	fs.StringVar(&cfg.cacheMaxPackSize, "cache-max-pack-size", cfg.cacheMaxPackSize, "Maximum data pack size eligible for whole-pack cache coalescing")
 	fs.DurationVar(&cfg.flushMaxAge, "flush-max-age", cfg.flushMaxAge, "Maximum age of staged object before flush")
+	fs.IntVar(&cfg.flushConcurrency, "flush-concurrency", cfg.flushConcurrency, "Maximum concurrent remote segment uploads")
 	fs.BoolVar(&cfg.flushOnSnapshot, "flush-on-snapshot", cfg.flushOnSnapshot, "Flush and publish synchronously on snapshot upload")
 	fs.DurationVar(&cfg.tombstoneGrace, "tombstone-grace", cfg.tombstoneGrace, "Grace window after DELETE before compaction reclaims bytes")
 	fs.Float64Var(&cfg.compactThreshold, "compact-threshold", cfg.compactThreshold, "Compact ACTIVE segments below retained ratio")
@@ -226,6 +229,10 @@ func runServe(args []string) int {
 	}
 	if cfg.flushMaxAge <= 0 {
 		fmt.Fprintln(os.Stderr, "invalid --flush-max-age: must be positive")
+		return 2
+	}
+	if cfg.flushConcurrency <= 0 {
+		fmt.Fprintln(os.Stderr, "invalid --flush-concurrency: must be positive")
 		return 2
 	}
 	if cfg.tombstoneGrace <= 0 {
@@ -303,15 +310,16 @@ func runServe(args []string) int {
 	var fencedMu sync.Mutex
 
 	flusher, err := proxy.NewFlusher(proxy.FlusherConfig{
-		Store:          st,
-		DataRemote:     dataRemote,
-		MetaRemote:     metaRemote,
-		Cache:          cacheMgr,
-		Staging:        stagingBudget,
-		MetaKey:        metaKey,
-		SegmentSize:    segSize,
-		SegmentMaxSize: segMaxSize,
-		FlushMaxAge:    cfg.flushMaxAge,
+		Store:            st,
+		DataRemote:       dataRemote,
+		MetaRemote:       metaRemote,
+		Cache:            cacheMgr,
+		Staging:          stagingBudget,
+		MetaKey:          metaKey,
+		SegmentSize:      segSize,
+		SegmentMaxSize:   segMaxSize,
+		FlushMaxAge:      cfg.flushMaxAge,
+		FlushConcurrency: cfg.flushConcurrency,
 		OnFatalFence: func(err error) {
 			fencedMu.Lock()
 			fencedErr = err

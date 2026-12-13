@@ -59,6 +59,8 @@ func TestRunServeRejectsInvalidFlags(t *testing.T) {
 		{"--data-remote", "http://127.0.0.1:8081", "--tombstone-grace", "0s"},
 		{"--data-remote", "http://127.0.0.1:8081", "--tombstone-grace", "-1h"},
 		{"--data-remote", "http://127.0.0.1:8081", "--flush-max-age", "0s"},
+		{"--data-remote", "http://127.0.0.1:8081", "--flush-concurrency", "0"},
+		{"--data-remote", "http://127.0.0.1:8081", "--flush-concurrency", "-1"},
 		{"--data-remote", "http://127.0.0.1:8081", "--compact-interval", "0s"},
 		{"--data-remote", "http://127.0.0.1:8081", "--segment-size", "0"},
 		{"--data-remote", "http://127.0.0.1:8081", "--segment-size", "16MiB", "--segment-max-size", "8MiB"},
