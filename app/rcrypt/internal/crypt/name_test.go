@@ -6,14 +6,12 @@ import (
 	"testing"
 )
 
-func boolPtr(v bool) *bool { return &v }
-
 func newZeroKeyCipher(t *testing.T, mode NameMode, enc NameEncoding, dirEncrypt bool, suffix string) *Cipher {
 	t.Helper()
 	c, err := NewCipher(Options{
 		NameMode:          mode,
 		NameEncoding:      enc,
-		DirNameEncryption: boolPtr(dirEncrypt),
+		DirNameEncryption: new(dirEncrypt),
 		Suffix:            suffix,
 	})
 	if err != nil {

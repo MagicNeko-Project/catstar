@@ -57,8 +57,11 @@ func (a *App) runKeygen(_ context.Context, args []string) int {
 		return a.fail(errUsage("--magic/--magic-hex/--no-magic cannot be represented in --format rclone (use --format json, env, text, or -o keyfile)"))
 	}
 
+	var secName string
 	if outputPath == "" && normFormat == "rclone" {
-		if _, err := sanitizeRcloneSectionName(remoteName); err != nil {
+		var err error
+		secName, err = sanitizeRcloneSectionName(remoteName)
+		if err != nil {
 			return a.fail(err)
 		}
 	}
@@ -69,8 +72,7 @@ func (a *App) runKeygen(_ context.Context, args []string) int {
 	}
 	var magicHexPtr *string
 	if customMagic.IsCustom() {
-		h := customMagic.Hex()
-		magicHexPtr = &h
+		magicHexPtr = new(customMagic.Hex())
 	}
 	if outputPath == "" && normFormat == "rclone" && customMagic.IsCustom() {
 		_, _ = fmt.Fprintln(a.Stderr, "warning: custom magic from environment is not representable in rclone.conf INI format and will be omitted")
@@ -87,9 +89,6 @@ func (a *App) runKeygen(_ context.Context, args []string) int {
 	if !noSalt {
 		salt, err = obscure.GeneratePassword(bits)
 		if err != nil {
-			if errors.Is(err, obscure.ErrInvalidBits) {
-				return a.fail(errUsage(err.Error()))
-			}
 			return a.fail(err)
 		}
 	}
@@ -137,10 +136,6 @@ func (a *App) runKeygen(_ context.Context, args []string) int {
 		}
 
 	case "rclone":
-		secName, err := sanitizeRcloneSectionName(remoteName)
-		if err != nil {
-			return a.fail(err)
-		}
 		obsPass, err := obscure.Obscure(password)
 		if err != nil {
 			return a.fail(fmt.Errorf("failed to obscure password: %w", err))

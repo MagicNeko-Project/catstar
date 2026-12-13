@@ -18,33 +18,35 @@ var (
 	buildDate = ""
 )
 
-func init() {
+func buildVersionString() string {
+	v, commit, date := version, gitCommit, buildDate
 	if info, ok := debug.ReadBuildInfo(); ok {
-		if version == "dev" && info.Main.Version != "" && info.Main.Version != "(devel)" {
-			version = info.Main.Version
+		if v == "dev" && info.Main.Version != "" && info.Main.Version != "(devel)" {
+			v = info.Main.Version
 		}
 		for _, setting := range info.Settings {
 			switch setting.Key {
 			case "vcs.revision":
-				if gitCommit == "" {
-					gitCommit = setting.Value
+				if commit == "" {
+					commit = setting.Value
 				}
 			case "vcs.time":
-				if buildDate == "" {
-					buildDate = setting.Value
+				if date == "" {
+					date = setting.Value
 				}
 			}
 		}
 	}
-	if version == "" {
-		version = "dev"
+	if v == "" {
+		v = "dev"
 	}
-	if gitCommit == "" {
-		gitCommit = "none"
+	if commit == "" {
+		commit = "none"
 	}
-	if buildDate == "" {
-		buildDate = "unknown"
+	if date == "" {
+		date = "unknown"
 	}
+	return fmt.Sprintf("%s (commit: %s, built: %s)", v, commit, date)
 }
 
 // signalContext returns a context canceled on the first matching OS signal.
@@ -80,8 +82,7 @@ func run() int {
 	ctx, stop := signalContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	verString := fmt.Sprintf("%s (commit: %s, built: %s)", version, gitCommit, buildDate)
-	app := cli.NewDefaultApp(verString)
+	app := cli.NewDefaultApp(buildVersionString())
 	return app.Run(ctx, os.Args[1:])
 }
 

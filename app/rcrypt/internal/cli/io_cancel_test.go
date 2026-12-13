@@ -75,8 +75,7 @@ func (w *shortWriter) Write(p []byte) (int, error) {
 
 func TestCancelableIONormalAndDeadlinePaths(t *testing.T) {
 	t.Run("contextReader preserves partial reads and n>0 with EOF", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		ctx := t.Context()
 
 		src := &partialEOFReader{chunks: [][]byte{[]byte("hello "), []byte("world")}}
 		r, stop := cancelableReader(ctx, src)
@@ -92,8 +91,7 @@ func TestCancelableIONormalAndDeadlinePaths(t *testing.T) {
 	})
 
 	t.Run("contextWriter preserves short writes and completes cleanly", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		ctx := t.Context()
 
 		dst := &shortWriter{limit: 4}
 		w, stop := cancelableWriter(ctx, dst)
@@ -287,8 +285,7 @@ func TestCancelBlockedStdioInProcess(t *testing.T) {
 	})
 
 	t.Run("cancelable context encrypt/decrypt streaming round-trip", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		ctx := t.Context()
 
 		plain := bytes.Repeat([]byte("stream-data-"), 8000)
 		hEnc := newHarness(env)

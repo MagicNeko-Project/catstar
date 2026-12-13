@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -82,28 +83,24 @@ func TestCancelPeerlessFIFOsInProcess(t *testing.T) {
 
 // lockedBuffer is a concurrency-safe bytes.Buffer for polling child stderr before cmd.Wait.
 type lockedBuffer struct {
-	mu  chan struct{}
+	mu  sync.Mutex
 	buf bytes.Buffer
 }
 
 func newLockedBuffer() *lockedBuffer {
-	mu := make(chan struct{}, 1)
-	mu <- struct{}{}
-	return &lockedBuffer{mu: mu}
+	return &lockedBuffer{}
 }
 
 func (b *lockedBuffer) Write(p []byte) (int, error) {
-	<-b.mu
-	n, err := b.buf.Write(p)
-	b.mu <- struct{}{}
-	return n, err
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
 }
 
 func (b *lockedBuffer) String() string {
-	<-b.mu
-	s := b.buf.String()
-	b.mu <- struct{}{}
-	return s
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func waitForStderrContains(t *testing.T, stderr *lockedBuffer, substr string) {
