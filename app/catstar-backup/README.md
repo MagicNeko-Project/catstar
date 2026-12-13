@@ -7,8 +7,8 @@ A strongly-typed Go backup orchestrator supporting Restic, BTRFS snapshot + Rest
 * **`cmd/catstar-backup/`**: Entry point that loads YAML configuration, wires dependencies, handles signals, and exits with the aggregated status code.
 * **`internal/config/`**: Parses and strictly validates YAML configuration (`KnownFields`, `${VAR}` braced environment expansion with fail-closed unset-variable checks, unique job names, and strategy invariants).
 * **`internal/backup/`**:
-  * **`orchestrator.go`**: Executes configured backup jobs sequentially and aggregates outcomes.
-  * **`strategies/`**: Implements backup engines (`ResticEngine`, `BtrfsResticEngine`, `TarSSHEngine`, `TestEngine`) over an injectable `CommandFactory` / `Process` abstraction for safe unit testing.
+  * **`orchestrator.go`**: Executes configured backup and maintenance jobs sequentially and aggregates outcomes.
+  * **`strategies/`**: Implements backup and maintenance engines (`ResticEngine`, `BtrfsResticEngine`, `ResticForgetEngine`, `ResticPruneEngine`, `TarSSHEngine`, `TestEngine`) over an injectable `CommandFactory` / `Process` abstraction for safe unit testing.
 * **`internal/notify/`**: Dispatches notifications concurrently via a composite notifier (Telegram, Discord, Debug).
 * **`internal/observability/`**: Provides secret redaction (including URL-encoded repository passwords), memory-bounded log capture, hardened HTTP client construction, and telemetry start/end/upload calls.
 * **`internal/runner/`**: Coordinates end-to-end execution lifecycle, telemetry reporting, log upload fallback, and failure/summary notifications.
@@ -18,8 +18,13 @@ A strongly-typed Go backup orchestrator supporting Restic, BTRFS snapshot + Rest
 ### Multi-Job Exit Codes
 All configured jobs execute sequentially even when an earlier job fails, and errors are aggregated via `errors.Join`. The final process exit code follows **last-fatal-wins**:
 * If one or more jobs fail fatally, the exit code is the last fatal job's positive exit code (or `1` if none reported a positive code).
-* If no fatal failures occurred and one or more Restic jobs returned exit code `3` (unreadable files, snapshot still saved and valid), the run is treated as partial success with exit code `3`.
+* If no fatal failures occurred and one or more Restic backup jobs returned exit code `3` (unreadable files, snapshot still saved and valid), the run is treated as partial success with exit code `3`.
 * Otherwise, the process exits `0`.
+
+### Restic Retention & Pruning (`restic_forget`, `restic_prune`)
+* **`restic_forget` jobs** run `restic forget` with typed retention flags (`keep_last`, `keep_hourly`, `keep_daily`, `keep_weekly`, `keep_monthly`, `keep_yearly`, `keep_within`; at least one required), optional snapshot filters (`hosts`, `tags`, `paths`), snapshot grouping (`group_by` — omitted uses Restic's default `host,paths`; `group_by: ""` disables grouping via `--group-by=`), `dry_run`, and opt-in `prune: true` (defaults to `false`, matching `restic forget`).
+* **`restic_prune` jobs** run standalone `restic prune` (with optional `dry_run`), suited for running unconditional pruning on a separate cadence/timer or after one or more `restic_forget` jobs.
+* Both strategies can be chained serially after backup jobs in the same YAML config or scheduled independently in a dedicated maintenance config, and both inherit systemd `CACHE_DIRECTORY` and secret redaction.
 
 ### Nested BTRFS Subvolumes
 * **`restic` jobs** pass `--one-file-system` by default (`one_file_system: true`). Because Linux assigns nested BTRFS subvolumes a distinct `st_dev`, Restic skips their contents unless `one_file_system: false` is set or each nested subvolume is configured as its own job.

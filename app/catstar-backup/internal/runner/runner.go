@@ -87,6 +87,16 @@ func NewApp(configuration *config.Config, outputStream io.Writer, clockProvider 
 				return nil, fmt.Errorf("job %q is missing btrfs_restic configuration block", job.Name)
 			}
 			engines = append(engines, strategies.NewBtrfsResticEngine(job.Name, job.BtrfsRestic, logger, commandFactory))
+		case config.StrategyTypeResticForget:
+			if job.ResticForget == nil {
+				return nil, fmt.Errorf("job %q is missing restic_forget configuration block", job.Name)
+			}
+			engines = append(engines, strategies.NewResticForgetEngine(job.Name, job.ResticForget, logger, commandFactory))
+		case config.StrategyTypeResticPrune:
+			if job.ResticPrune == nil {
+				return nil, fmt.Errorf("job %q is missing restic_prune configuration block", job.Name)
+			}
+			engines = append(engines, strategies.NewResticPruneEngine(job.Name, job.ResticPrune, logger, commandFactory))
 		default:
 			return nil, fmt.Errorf("unknown job type: %q", job.Type)
 		}

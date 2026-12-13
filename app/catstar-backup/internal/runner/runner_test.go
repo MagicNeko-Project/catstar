@@ -350,3 +350,50 @@ func TestApp_Run_PartialSuccessNotification(t *testing.T) {
 		t.Errorf("expected partial success notification with status 3, got %q", discordContent)
 	}
 }
+
+func TestNewApp_WiresResticMaintenanceJobs(t *testing.T) {
+	keep := 7
+	cfg := &config.Config{
+		App: config.AppConfig{MachineName: "NodeMaint", LogLevel: "info"},
+		Jobs: []config.JobConfig{
+			{
+				Name: "forget-daily",
+				Type: config.StrategyTypeResticForget,
+				ResticForget: &config.ResticForgetConfig{
+					Repository: "/tmp/repo",
+					Password:   "pw",
+					KeepDaily:  &keep,
+				},
+			},
+			{
+				Name: "prune-weekly",
+				Type: config.StrategyTypeResticPrune,
+				ResticPrune: &config.ResticPruneConfig{
+					Repository: "/tmp/repo",
+					Password:   "pw",
+				},
+			},
+		},
+	}
+
+	appInstance, err := NewApp(cfg, &bytes.Buffer{}, clock.NewMockClock(time.Date(2026, 5, 21, 10, 0, 0, 0, time.UTC)))
+	if err != nil {
+		t.Fatalf("NewApp failed: %v", err)
+	}
+	if len(appInstance.engines) != 2 || appInstance.engines[0].Name() != "forget-daily" || appInstance.engines[1].Name() != "prune-weekly" {
+		t.Fatalf("unexpected wired engines: %+v", appInstance.engines)
+	}
+
+	for _, badJob := range []config.JobConfig{
+		{Name: "missing-forget", Type: config.StrategyTypeResticForget},
+		{Name: "missing-prune", Type: config.StrategyTypeResticPrune},
+	} {
+		badCfg := &config.Config{
+			App:  config.AppConfig{MachineName: "NodeBad", LogLevel: "info"},
+			Jobs: []config.JobConfig{badJob},
+		}
+		if _, err := NewApp(badCfg, &bytes.Buffer{}, clock.NewMockClock(time.Now())); err == nil {
+			t.Errorf("expected NewApp error for %s with nil block", badJob.Name)
+		}
+	}
+}
