@@ -280,6 +280,13 @@ func startSegproxy(t *testing.T, binPath, dataDir, dataRemote, keyFile string, e
 		p.mu.Unlock()
 		close(p.done)
 	}()
+	t.Cleanup(func() {
+		select {
+		case <-p.done:
+		default:
+			_ = p.kill()
+		}
+	})
 
 	// Wait for admin socket to respond 200 OK.
 	client := unixHTTPClient(adminSock)

@@ -461,6 +461,7 @@ func exportFromRawSegments(
 	dataRemote remote.RemoteStore,
 	logger *slog.Logger,
 ) (ExportReport, error) {
+	logger.Warn("exporting from raw segments cannot observe metadata tombstones; previously deleted snapshots and objects in uncompacted segments may reappear")
 	entries, err := dataRemote.List(ctx, "/segments")
 	if err != nil && !errors.Is(err, remote.ErrNotFound) {
 		return ExportReport{}, fmt.Errorf("list remote /segments/: %w", err)

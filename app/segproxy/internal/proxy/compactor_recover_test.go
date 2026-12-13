@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -1847,5 +1848,84 @@ func TestCompactOnceReportTracksSkippedSafetyGates(t *testing.T) {
 	}
 	if rep.CandidatesFound != 1 || rep.SegmentsRepacked != 1 || rep.DrainingDeleted != 0 || rep.SkippedDrainDelay != 1 {
 		t.Fatalf("repack report = %+v, want CandidatesFound=1 SegmentsRepacked=1 DrainingDeleted=0 SkippedDrainDelay=1", rep)
+	}
+}
+
+func TestRawRecoveryAndFallbackWarnOnDeletedSnapshots(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := newFullMemRemote()
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+
+	// Flush two snapshots into segment 1, then delete the second snapshot and publish meta-2.
+	stageTestObject(t, st, sb, format.TypeSnapshots, []byte("snap-1"))
+	delSnap := stageTestObject(t, st, sb, format.TypeSnapshots, []byte("snap-2"))
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DeleteObject(ctx, "", format.TypeSnapshots, delSnap, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	fl.MarkMetaDirty()
+	if err := fl.PublishMetaIfDirty(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) Export --from-segments warns loudly about tombstone resurrection.
+	var expLogs bytes.Buffer
+	if _, err := Export(ctx, ExportConfig{
+		DestDir:      filepath.Join(t.TempDir(), "out"),
+		DataRemote:   rem,
+		FromSegments: true,
+		Logger:       slog.New(slog.NewTextHandler(&expLogs, nil)),
+	}); err != nil {
+		t.Fatalf("Export(FromSegments) failed: %v", err)
+	}
+	if !strings.Contains(expLogs.String(), "previously deleted snapshots") {
+		t.Fatalf("Export(FromSegments) logs = %q, want deletion resurrection warning", expLogs.String())
+	}
+
+	// 2) RebuildFromSegments warns loudly about tombstone resurrection.
+	var rebuildLogs bytes.Buffer
+	if err := RebuildFromSegments(ctx, BootstrapConfig{
+		DataDir:    t.TempDir(),
+		DataRemote: rem,
+		DiskCap:    64 << 20,
+		StagingCap: 16 << 20,
+		Logger:     slog.New(slog.NewTextHandler(&rebuildLogs, nil)),
+	}); err != nil {
+		t.Fatalf("RebuildFromSegments failed: %v", err)
+	}
+	if !strings.Contains(rebuildLogs.String(), "previously deleted snapshots") {
+		t.Fatalf("RebuildFromSegments logs = %q, want deletion resurrection warning", rebuildLogs.String())
+	}
+
+	// 3) Bootstrap falling back from a corrupt latest meta snapshot warns loudly.
+	// Note: RebuildFromSegments published meta-3; corrupt it so Bootstrap falls back to meta-2.
+	corruptLatest := MetaSnapshotFilename(3, false)
+	if err := rem.Put(ctx, "/meta/"+corruptLatest, 4, func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader([]byte("bad!"))), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var bootLogs bytes.Buffer
+	if err := Bootstrap(ctx, BootstrapConfig{
+		DataDir:    t.TempDir(),
+		DataRemote: rem,
+		DiskCap:    64 << 20,
+		StagingCap: 16 << 20,
+		Logger:     slog.New(slog.NewTextHandler(&bootLogs, nil)),
+	}); err != nil {
+		t.Fatalf("Bootstrap fallback failed: %v", err)
+	}
+	if !strings.Contains(bootLogs.String(), "fell back to an older metadata snapshot") {
+		t.Fatalf("Bootstrap fallback logs = %q, want fallback warning", bootLogs.String())
 	}
 }

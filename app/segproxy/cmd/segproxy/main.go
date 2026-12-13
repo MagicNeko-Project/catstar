@@ -221,9 +221,17 @@ func runServe(args []string) int {
 		fmt.Fprintf(os.Stderr, "invalid --disk-cap: %v\n", err)
 		return 2
 	}
+	if diskCap <= 0 {
+		fmt.Fprintln(os.Stderr, "invalid --disk-cap: must be positive")
+		return 2
+	}
 	stagingCap, err := parseByteSize(cfg.stagingCap)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid --staging-cap: %v\n", err)
+		return 2
+	}
+	if stagingCap <= 0 {
+		fmt.Fprintln(os.Stderr, "invalid --staging-cap: must be positive")
 		return 2
 	}
 	cacheMaxPackSize, err := parseByteSize(cfg.cacheMaxPackSize)
@@ -673,9 +681,17 @@ func runBootstrap(args []string, rebuild bool) int {
 		fmt.Fprintf(os.Stderr, "invalid --disk-cap: %v\n", err)
 		return 2
 	}
+	if diskCap <= 0 {
+		fmt.Fprintln(os.Stderr, "invalid --disk-cap: must be positive")
+		return 2
+	}
 	stagingCap, err := parseByteSize(cfg.stagingCap)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid --staging-cap: %v\n", err)
+		return 2
+	}
+	if stagingCap <= 0 {
+		fmt.Fprintln(os.Stderr, "invalid --staging-cap: must be positive")
 		return 2
 	}
 	metaKey, err := store.ReadMetaKeyFile(cfg.metaKeyFile)

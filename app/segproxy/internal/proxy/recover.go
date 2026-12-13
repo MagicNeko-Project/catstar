@@ -693,6 +693,9 @@ func Bootstrap(ctx context.Context, cfg BootstrapConfig) error {
 	purgeTempFiles(tmpDir, false)
 	maxSeenSeq := restoredMeta.MaxSeenSeq
 	badMetaName := restoredMeta.BadNames
+	if len(badMetaName) > 0 {
+		logger.Warn("fell back to an older metadata snapshot; deletions recorded only in corrupt trailing snapshot(s) may reappear", "corrupt_snapshots", badMetaName)
+	}
 
 	st, err := store.Open(cfg.DataDir)
 	if err != nil {
@@ -840,6 +843,7 @@ func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) error {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	logger.Warn("rebuilding from raw segments cannot observe metadata tombstones; previously deleted snapshots and objects in uncompacted segments may reappear")
 
 	lock, err := store.AcquireLock(cfg.DataDir)
 	if err != nil {

@@ -71,6 +71,8 @@ func TestRunServeRejectsInvalidFlags(t *testing.T) {
 		{"--data-remote", "http://127.0.0.1:8081", "--compact-min-segment-age", "0s"},
 		{"--data-remote", "http://127.0.0.1:8081", "--compact-drain-delay", "0s"},
 		{"--data-remote", "http://127.0.0.1:8081", "--segment-size", "0"},
+		{"--data-remote", "http://127.0.0.1:8081", "--disk-cap", "0"},
+		{"--data-remote", "http://127.0.0.1:8081", "--staging-cap", "0"},
 		{"--data-remote", "http://127.0.0.1:8081", "--segment-size", "16MiB", "--segment-max-size", "8MiB"},
 		{"--data-remote", "http://127.0.0.1:8081", "--cache-max-pack-size", "0"},
 		{"--data-remote", "http://127.0.0.1:8081", "--cache-max-pack-size", "not-a-size"},
@@ -79,6 +81,14 @@ func TestRunServeRejectsInvalidFlags(t *testing.T) {
 	for _, args := range cases {
 		if code := runServe(args); code != 2 {
 			t.Fatalf("runServe(%v) = %d, want exit code 2", args, code)
+		}
+	}
+	for _, args := range [][]string{
+		{"--data-remote", "http://127.0.0.1:8081", "--disk-cap", "0"},
+		{"--data-remote", "http://127.0.0.1:8081", "--staging-cap", "0"},
+	} {
+		if code := runBootstrap(args, false); code != 2 {
+			t.Fatalf("runBootstrap(%v) = %d, want exit code 2", args, code)
 		}
 	}
 }
