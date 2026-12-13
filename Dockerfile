@@ -55,10 +55,30 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     go build -ldflags="-s -w -X main.version=${VERSION} -X main.gitCommit=${COMMIT} -X main.buildDate=${BUILD_DATE}" \
     -o /out/segproxy ./cmd/segproxy
 
+FROM --platform=$BUILDPLATFORM docker.io/library/golang:alpine AS builder-netheal
+
+WORKDIR /src/app/netheal
+COPY app/netheal/go.mod app/netheal/go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod \
+    go mod download
+
+COPY app/netheal/ ./
+ARG TARGETOS TARGETARCH TARGETVARIANT
+ARG VERSION COMMIT BUILD_DATE
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 \
+    GOOS=${TARGETOS} \
+    GOARCH=${TARGETARCH} \
+    GOARM=${TARGETVARIANT#v} \
+    go build -ldflags="-s -w -X main.version=${VERSION} -X main.gitCommit=${COMMIT} -X main.buildDate=${BUILD_DATE}" \
+    -o /out/netheal ./cmd/netheal
+
 FROM gcr.io/distroless/static-debian13:latest AS distroless
 COPY --from=builder-catstar-backup /out/catstar-backup /usr/local/bin/catstar-backup
 COPY --from=builder-rcrypt /out/rcrypt /usr/local/bin/rcrypt
 COPY --from=builder-segproxy /out/segproxy /usr/local/bin/segproxy
+COPY --from=builder-netheal /out/netheal /usr/local/bin/netheal
 
 FROM docker.io/library/debian:trixie-slim AS debian-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -67,6 +87,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder-catstar-backup /out/catstar-backup /usr/local/bin/catstar-backup
 COPY --from=builder-rcrypt /out/rcrypt /usr/local/bin/rcrypt
 COPY --from=builder-segproxy /out/segproxy /usr/local/bin/segproxy
+COPY --from=builder-netheal /out/netheal /usr/local/bin/netheal
 WORKDIR /app
 COPY . /app
 
@@ -84,6 +105,7 @@ RUN apk add --no-cache ca-certificates openssh-client bash
 COPY --from=builder-catstar-backup /out/catstar-backup /usr/local/bin/catstar-backup
 COPY --from=builder-rcrypt /out/rcrypt /usr/local/bin/rcrypt
 COPY --from=builder-segproxy /out/segproxy /usr/local/bin/segproxy
+COPY --from=builder-netheal /out/netheal /usr/local/bin/netheal
 WORKDIR /app
 COPY . /app
 
