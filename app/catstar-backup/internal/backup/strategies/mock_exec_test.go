@@ -4,9 +4,26 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 	"sync"
 )
+
+func discardLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+type processExitError struct {
+	code int
+}
+
+func (exitError processExitError) Error() string {
+	return fmt.Sprintf("exit status %d", exitError.code)
+}
+
+func (exitError processExitError) ExitCode() int {
+	return exitError.code
+}
 
 type MockCommandFactory struct {
 	mutex          sync.Mutex

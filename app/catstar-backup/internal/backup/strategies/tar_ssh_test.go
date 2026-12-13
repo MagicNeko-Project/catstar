@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,10 +24,6 @@ import (
 	"github.com/MagicNeko-Project/catstar-backup/internal/clock"
 	"github.com/MagicNeko-Project/catstar-backup/internal/config"
 )
-
-func discardLogger() *slog.Logger {
-	return slog.New(slog.NewTextHandler(io.Discard, nil))
-}
 
 func getTarSSHJobConfig() *config.TarSSHConfig {
 	return &config.TarSSHConfig{
@@ -163,18 +158,6 @@ func TestTarSSHPipeline_DataFlow(t *testing.T) {
 	if !strings.Contains(sshProcess.FullCommand, expectedSSHCommand) {
 		t.Errorf("expected ssh target filename to contain %q, got %q", expectedSSHCommand, sshProcess.FullCommand)
 	}
-}
-
-type processExitError struct {
-	code int
-}
-
-func (exitError processExitError) Error() string {
-	return fmt.Sprintf("exit status %d", exitError.code)
-}
-
-func (exitError processExitError) ExitCode() int {
-	return exitError.code
 }
 
 func TestTarSSHPipeline_ExitStatusPolicy(t *testing.T) {
