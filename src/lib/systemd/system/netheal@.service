@@ -1,0 +1,27 @@
+[Unit]
+Description=Network connectivity monitor and self-healing daemon (%i)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/netheal/%i.yaml
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/netheal run --config /etc/netheal/%i.yaml
+StateDirectory=netheal/%i
+StateDirectoryMode=0750
+ConfigurationDirectory=netheal
+WatchdogSec=120s
+Restart=on-failure
+RestartSec=10s
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ReadWritePaths=/run
+
+[Install]
+WantedBy=multi-user.target
