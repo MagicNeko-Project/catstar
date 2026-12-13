@@ -36,9 +36,29 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     go build -ldflags="-s -w -X main.version=${VERSION} -X main.gitCommit=${COMMIT} -X main.buildDate=${BUILD_DATE}" \
     -o /out/rcrypt ./cmd/rcrypt
 
+FROM --platform=$BUILDPLATFORM docker.io/library/golang:alpine AS builder-segproxy
+
+WORKDIR /src/app/segproxy
+COPY app/segproxy/go.mod app/segproxy/go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod \
+    go mod download
+
+COPY app/segproxy/ ./
+ARG TARGETOS TARGETARCH TARGETVARIANT
+ARG VERSION COMMIT BUILD_DATE
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 \
+    GOOS=${TARGETOS} \
+    GOARCH=${TARGETARCH} \
+    GOARM=${TARGETVARIANT#v} \
+    go build -ldflags="-s -w -X main.version=${VERSION} -X main.gitCommit=${COMMIT} -X main.buildDate=${BUILD_DATE}" \
+    -o /out/segproxy ./cmd/segproxy
+
 FROM gcr.io/distroless/static-debian13:latest AS distroless
 COPY --from=builder-catstar-backup /out/catstar-backup /usr/local/bin/catstar-backup
 COPY --from=builder-rcrypt /out/rcrypt /usr/local/bin/rcrypt
+COPY --from=builder-segproxy /out/segproxy /usr/local/bin/segproxy
 
 FROM docker.io/library/debian:trixie-slim AS debian-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -46,6 +66,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder-catstar-backup /out/catstar-backup /usr/local/bin/catstar-backup
 COPY --from=builder-rcrypt /out/rcrypt /usr/local/bin/rcrypt
+COPY --from=builder-segproxy /out/segproxy /usr/local/bin/segproxy
 WORKDIR /app
 COPY . /app
 
@@ -62,6 +83,7 @@ FROM docker.io/library/alpine:latest AS alpine-slim
 RUN apk add --no-cache ca-certificates openssh-client bash
 COPY --from=builder-catstar-backup /out/catstar-backup /usr/local/bin/catstar-backup
 COPY --from=builder-rcrypt /out/rcrypt /usr/local/bin/rcrypt
+COPY --from=builder-segproxy /out/segproxy /usr/local/bin/segproxy
 WORKDIR /app
 COPY . /app
 
