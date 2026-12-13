@@ -1157,3 +1157,96 @@ func TestHandlerMultiRepoRoutingAndPrivateRepos(t *testing.T) {
 		}
 	}
 }
+
+func TestSlowConfigHydrationDoesNotClobberNewerConfig(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := &blockingVerifyRangeRemote{
+		fullMemRemote: newFullMemRemote(),
+		entered:       make(chan struct{}, 1),
+		release:       make(chan struct{}),
+	}
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+	pins := NewReaderPins()
+	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+	h, err := NewHandler(HandlerConfig{
+		Store:      st,
+		DataRemote: rem,
+		Cache:      cm,
+		Staging:    sb,
+		Pins:       pins,
+		Flusher:    fl,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	// Upload and flush config v1, then remove meta/config so GET must hydrate from remote.
+	c1 := []byte(`{"id":"config-v1"}`)
+	c2 := []byte(`{"id":"config-v2"}`)
+	stageTestObject(t, st, sb, format.TypeConfig, c1)
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	metaPath := st.MetaPath("", format.TypeConfig, "config")
+	if err := os.Remove(metaPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start slow GET /config (v1) that pauses inside GetRange.
+	getDone := make(chan error, 1)
+	go func() {
+		resp, gerr := http.Get(srv.URL + "/config")
+		if gerr != nil {
+			getDone <- gerr
+			return
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		getDone <- nil
+	}()
+	<-rem.entered
+
+	// Concurrently DELETE /config, POST /config (v2), and flush v2 to remote.
+	delReq, _ := http.NewRequest(http.MethodDelete, srv.URL+"/config", nil)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = delResp.Body.Close()
+
+	postResp, err := http.Post(srv.URL+"/config", "application/octet-stream", bytes.NewReader(c2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = postResp.Body.Close()
+	if postResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /config v2 = %d, want 200", postResp.StatusCode)
+	}
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unblock slow v1 hydration and verify meta/config + subsequent GET still serve v2.
+	close(rem.release)
+	if err := <-getDone; err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Get(srv.URL + "/config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if !bytes.Equal(got, c2) {
+		t.Fatalf("GET /config after slow v1 hydration = %q, want %q", got, c2)
+	}
+}

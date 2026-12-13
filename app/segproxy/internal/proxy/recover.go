@@ -1047,22 +1047,28 @@ func Verify(ctx context.Context, cfg VerifyConfig) (VerifyReport, error) {
 			perm := rand.Perm(len(objs))
 			for i := 0; i < k; i++ {
 				obj := objs[perm[i]]
+				pinnedSegID := ""
 				if cfg.Pins != nil && obj.Size > 0 {
-					if !cfg.Pins.Acquire(obj.SegID) {
+					if cfg.Pins.Acquire(obj.SegID) {
+						pinnedSegID = obj.SegID
+					} else {
 						refreshed, ok, lerr := cfg.Store.LookupActiveObject(ctx, obj.Repo, obj.Type, obj.Name)
 						if lerr != nil || !ok || refreshed.SyncState != "REMOTE" || refreshed.SegID == "" {
 							continue
 						}
 						obj = refreshed
-						if !cfg.Pins.Acquire(obj.SegID) {
-							continue
+						if obj.Size > 0 {
+							if !cfg.Pins.Acquire(obj.SegID) {
+								continue
+							}
+							pinnedSegID = obj.SegID
 						}
 					}
 				}
 				report.SamplesAttempted++
 				verr := verifyRemoteObjectRange(ctx, cfg.DataRemote, obj)
-				if cfg.Pins != nil && obj.Size > 0 {
-					cfg.Pins.Release(obj.SegID)
+				if pinnedSegID != "" {
+					cfg.Pins.Release(pinnedSegID)
 				}
 				if verr != nil {
 					report.SamplesFailed = append(report.SamplesFailed, fmt.Sprintf("%s/%s: %v", obj.Type, obj.Name, verr))

@@ -773,11 +773,16 @@ func (h *Handler) fetchRemoteToFile(rec store.ObjectRecord, destPath string, add
 
 		now := time.Now()
 		_ = os.Chtimes(tmpPath, now, now)
-		if err := os.Rename(tmpPath, destPath); err != nil {
-			return nil, err
-		}
 		if addToCache {
+			if err := os.Rename(tmpPath, destPath); err != nil {
+				return nil, err
+			}
 			h.cache.Put(rec.Name, rec.Size, now)
+		} else {
+			// Non-clobbering install so a slow hydration of an older config never overwrites a newer meta/config.
+			if err := os.Link(tmpPath, destPath); err != nil && !errors.Is(err, os.ErrExist) {
+				return nil, err
+			}
 		}
 		return nil, nil
 	})

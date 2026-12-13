@@ -1591,3 +1591,58 @@ func TestCompactorFencesBeforeRepackUpload(t *testing.T) {
 		t.Fatalf("CompactOnce uploaded %d zombie segments before fencing", len(segsAfter)-len(segsBefore))
 	}
 }
+
+func TestVerifyDoesNotLeakPinOnZeroByteRefresh(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := newFullMemRemote()
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+	pins := NewReaderPins()
+	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+
+	// Flush non-empty config to seg1.
+	stageTestObject(t, st, sb, format.TypeConfig, []byte(`{"id":"v1"}`))
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rec1, ok, err := st.LookupActiveObject(ctx, "", format.TypeConfig, "config")
+	if err != nil || !ok {
+		t.Fatalf("LookupActiveObject v1 = (%+v, %v, %v)", rec1, ok, err)
+	}
+
+	// Replace config with 0-byte payload on seg2, then mark seg1 deleting in ReaderPins so Verify refreshes to seg2.
+	if _, err := st.DeleteObject(ctx, "", format.TypeConfig, "config", time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	stageTestObject(t, st, sb, format.TypeConfig, nil)
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rec2, ok, err := st.LookupActiveObject(ctx, "", format.TypeConfig, "config")
+	if err != nil || !ok || rec2.Size != 0 {
+		t.Fatalf("LookupActiveObject v2 = (%+v, %v, %v), want Size=0", rec2, ok, err)
+	}
+
+	// Verify with SampleCount=1 on the 0-byte refreshed config must not leak a pin on rec2.SegID.
+	if !pins.TryMarkDeleting(rec1.SegID) {
+		t.Fatal("failed to mark seg1 deleting")
+	}
+	rep, err := Verify(ctx, VerifyConfig{
+		Store:       st,
+		DataRemote:  rem,
+		Pins:        pins,
+		SampleCount: 1,
+	})
+	if err != nil || len(rep.SamplesFailed) != 0 {
+		t.Fatalf("Verify = (%+v, %v), want 0 failures", rep, err)
+	}
+	if !pins.TryMarkDeleting(rec2.SegID) {
+		t.Fatalf("ReaderPins leaked on %s after 0-byte Verify sample", rec2.SegID)
+	}
+}
