@@ -28,8 +28,8 @@ const (
 	// RMETMagic is the 8-byte file header magic for metadata snapshots.
 	RMETMagic     = "RMET\x00\x00\x00\x00"
 	rmetVersion   = uint16(1)
-	RMETChunkSize  = 64 * 1024
-	RMETNonceSize  = 24
+	RMETChunkSize = 64 * 1024
+	RMETNonceSize = 24
 )
 
 // ObjectType enumerates restic repository object categories.
