@@ -213,14 +213,48 @@ func checkRemoteMetaFence(ctx context.Context, st *store.Store, metaRemote remot
 	return checkRemoteMetaFenceWithOpts(ctx, st, metaRemote, false)
 }
 
-func isTruncatedRangeErr(err error) bool {
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return true
+type remoteMetaHeaderState int
+
+const (
+	metaHeaderValid remoteMetaHeaderState = iota
+	metaHeaderPartial
+	metaHeaderUnsupported
+)
+
+func readRemoteMetaHeader(ctx context.Context, metaRemote remote.RemoteStore, e MetaSnapshotEntry) (format.RMETHeader, remoteMetaHeaderState, error) {
+	if e.Size >= 0 && e.Size < int64(format.RMETHeaderSize) {
+		return format.RMETHeader{}, metaHeaderPartial, nil
 	}
-	msg := err.Error()
-	return strings.Contains(msg, "HTTP 416") ||
-		strings.Contains(msg, "short 200 response") ||
-		strings.Contains(msg, "got Content-Length")
+	rc, err := metaRemote.GetRange(ctx, "/meta/"+e.Name, 0, int64(format.RMETHeaderSize-1))
+	if err != nil {
+		if ctx.Err() != nil {
+			return format.RMETHeader{}, 0, ctx.Err()
+		}
+		if errors.Is(err, remote.ErrRangeUnsatisfiable) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return format.RMETHeader{}, metaHeaderPartial, nil
+		}
+		return format.RMETHeader{}, 0, fmt.Errorf("read remote snapshot %s: %w", e.Name, err)
+	}
+	var raw [format.RMETHeaderSize]byte
+	_, rerr := io.ReadFull(rc, raw[:])
+	_ = rc.Close()
+	if rerr != nil {
+		if ctx.Err() != nil {
+			return format.RMETHeader{}, 0, ctx.Err()
+		}
+		if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
+			return format.RMETHeader{}, metaHeaderPartial, nil
+		}
+		return format.RMETHeader{}, 0, fmt.Errorf("read snapshot header %s: %w", e.Name, rerr)
+	}
+	hdr, herr := format.DecodeRMETHeader(raw[:])
+	if herr != nil {
+		if errors.Is(herr, format.ErrInvalidRMETMagic) {
+			return format.RMETHeader{}, metaHeaderPartial, nil
+		}
+		return format.RMETHeader{}, metaHeaderUnsupported, nil
+	}
+	return hdr, metaHeaderValid, nil
 }
 
 // checkRemoteMetaFenceWithOpts lists /meta, enforces single-writer sequence and writer_id fencing,
@@ -267,27 +301,11 @@ func checkRemoteMetaFenceWithOpts(ctx context.Context, st *store.Store, metaRemo
 				if e.Seq != remoteMaxSeq {
 					continue
 				}
-				rc, err := metaRemote.GetRange(ctx, "/meta/"+e.Name, 0, int64(format.RMETHeaderSize-1))
+				hdr, state, err := readRemoteMetaHeader(ctx, metaRemote, e)
 				if err != nil {
-					if isTruncatedRangeErr(err) {
-						return fenceCheckResult{}, fmt.Errorf("%w: remote=%d corrupt header %s", ErrSplitBrainFence, remoteMaxSeq, e.Name)
-					}
-					return fenceCheckResult{}, fmt.Errorf("verify snapshot owner %s: %w", e.Name, err)
+					return fenceCheckResult{}, err
 				}
-				var raw [format.RMETHeaderSize]byte
-				_, rerr := io.ReadFull(rc, raw[:])
-				_ = rc.Close()
-				if rerr != nil {
-					if ctx.Err() != nil {
-						return fenceCheckResult{}, ctx.Err()
-					}
-					if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
-						return fenceCheckResult{}, fmt.Errorf("%w: remote=%d truncated header %s", ErrSplitBrainFence, remoteMaxSeq, e.Name)
-					}
-					return fenceCheckResult{}, fmt.Errorf("read snapshot header %s: %w", e.Name, rerr)
-				}
-				hdr, herr := format.DecodeRMETHeader(raw[:])
-				if herr != nil || hdr.WriterID != writerID || hdr.MetaSeq != remoteMaxSeq {
+				if state != metaHeaderValid || hdr.WriterID != writerID || hdr.MetaSeq != remoteMaxSeq {
 					return fenceCheckResult{}, fmt.Errorf("%w: remote=%d writer mismatch on %s", ErrSplitBrainFence, remoteMaxSeq, e.Name)
 				}
 			}
@@ -309,48 +327,21 @@ func checkRemoteMetaFenceWithOpts(ctx context.Context, st *store.Store, metaRemo
 		if e.Seq != remoteMaxSeq {
 			continue
 		}
-		if e.Size >= 0 && e.Size < int64(format.RMETHeaderSize) {
-			brokenNames = append(brokenNames, e.Name)
-			continue
-		}
-		rc, err := metaRemote.GetRange(ctx, "/meta/"+e.Name, 0, int64(format.RMETHeaderSize-1))
+		hdr, state, err := readRemoteMetaHeader(ctx, metaRemote, e)
 		if err != nil {
-			if ctx.Err() != nil {
-				return fenceCheckResult{}, ctx.Err()
-			}
-			if isTruncatedRangeErr(err) {
-				brokenNames = append(brokenNames, e.Name)
-				continue
-			}
-			return fenceCheckResult{}, fmt.Errorf("verify inflight snapshot %s: %w", e.Name, err)
+			return fenceCheckResult{}, err
 		}
-		var raw [format.RMETHeaderSize]byte
-		_, rerr := io.ReadFull(rc, raw[:])
-		_ = rc.Close()
-		if rerr != nil {
-			if ctx.Err() != nil {
-				return fenceCheckResult{}, ctx.Err()
-			}
-			if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
-				brokenNames = append(brokenNames, e.Name)
-				continue
-			}
-			return fenceCheckResult{}, fmt.Errorf("read inflight snapshot header %s: %w", e.Name, rerr)
-		}
-		hdr, herr := format.DecodeRMETHeader(raw[:])
-		if herr != nil {
-			// Invalid RMET magic indicates a corrupt/partial upload from our interrupted PUT;
-			// valid magic with an unsupported version or flags may belong to a newer writer.
-			if string(raw[0:8]) != format.RMETMagic {
-				brokenNames = append(brokenNames, e.Name)
-				continue
-			}
+		switch state {
+		case metaHeaderPartial:
+			brokenNames = append(brokenNames, e.Name)
+		case metaHeaderUnsupported:
 			return fenceCheckResult{}, fmt.Errorf("%w: remote=%d > local=%d", ErrSplitBrainFence, remoteMaxSeq, localSeq)
+		case metaHeaderValid:
+			if hdr.WriterID != writerID || hdr.MetaSeq != remoteMaxSeq {
+				return fenceCheckResult{}, fmt.Errorf("%w: remote=%d > local=%d", ErrSplitBrainFence, remoteMaxSeq, localSeq)
+			}
+			matched++
 		}
-		if hdr.WriterID != writerID || hdr.MetaSeq != remoteMaxSeq {
-			return fenceCheckResult{}, fmt.Errorf("%w: remote=%d > local=%d", ErrSplitBrainFence, remoteMaxSeq, localSeq)
-		}
-		matched++
 	}
 	if matched == 0 && len(brokenNames) == 0 {
 		return fenceCheckResult{}, fmt.Errorf("%w: remote=%d > local=%d", ErrSplitBrainFence, remoteMaxSeq, localSeq)

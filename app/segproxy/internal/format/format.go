@@ -14,6 +14,9 @@ import (
 	"time"
 )
 
+// ErrInvalidRMETMagic indicates a metadata snapshot header does not begin with RMETMagic.
+var ErrInvalidRMETMagic = errors.New("invalid RMET magic")
+
 const (
 	// RSEGHeaderSize is the fixed 48-byte big-endian record header prefix in .seg files.
 	RSEGHeaderSize = 48
@@ -324,7 +327,7 @@ func DecodeRMETHeader(raw []byte) (RMETHeader, error) {
 		return RMETHeader{}, fmt.Errorf("invalid RMET header length %d", len(raw))
 	}
 	if string(raw[0:8]) != RMETMagic {
-		return RMETHeader{}, fmt.Errorf("invalid RMET magic")
+		return RMETHeader{}, ErrInvalidRMETMagic
 	}
 	ver := binary.BigEndian.Uint16(raw[8:10])
 	if ver != rmetVersion {

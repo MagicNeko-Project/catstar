@@ -21,6 +21,9 @@ import (
 // ErrNotFound indicates a missing remote path (HTTP 404).
 var ErrNotFound = errors.New("remote resource not found")
 
+// ErrRangeUnsatisfiable indicates a byte-range request exceeded or did not match the remote object size.
+var ErrRangeUnsatisfiable = errors.New("remote byte range unsatisfiable")
+
 // RemoteEntry describes an object returned by a WebDAV directory listing.
 // Size is -1 when the server omits or fails to report getcontentlength.
 type RemoteEntry struct {
@@ -191,29 +194,21 @@ func (c *WebDAVClient) Put(ctx context.Context, remotePath string, size int64, g
 	}
 
 	target := c.targetURL(remotePath, false)
-	var lastErr error
-	attempts := max(1, c.maxRetries)
-
-	for attempt := 0; attempt < attempts; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
+	resp, err := c.doWithRetry(ctx, "PUT "+remotePath, func() (*http.Request, error) {
 		var body io.ReadCloser
 		if size == 0 {
 			body = http.NoBody
 		} else {
-			var err error
-			body, err = getBody()
-			if err != nil {
-				return fmt.Errorf("PUT %s open body: %w", remotePath, err)
+			var berr error
+			body, berr = getBody()
+			if berr != nil {
+				return nil, fmt.Errorf("PUT %s open body: %w", remotePath, berr)
 			}
 		}
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodPut, target, body)
-		if err != nil {
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodPut, target, body)
+		if rerr != nil {
 			_ = body.Close()
-			return err
+			return nil, rerr
 		}
 		req.ContentLength = size
 		req.TransferEncoding = nil
@@ -222,29 +217,17 @@ func (c *WebDAVClient) Put(ctx context.Context, remotePath string, size int64, g
 		} else {
 			req.GetBody = getBody
 		}
-
-		resp, err := c.client.Do(req)
-		if err == nil {
-			drainAndClose(resp.Body)
-
-			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				return nil
-			}
-			lastErr = fmt.Errorf("PUT %s: HTTP %s", remotePath, resp.Status)
-			if !isRetryableStatus(resp.StatusCode) {
-				return lastErr
-			}
-		} else {
-			lastErr = fmt.Errorf("PUT %s: %w", remotePath, err)
-		}
-
-		if attempt+1 < attempts {
-			if sleepErr := sleepWithJitter(ctx, baseRetryDelay<<attempt); sleepErr != nil {
-				return lastErr
-			}
-		}
+		return req, nil
+	})
+	if err != nil {
+		return err
 	}
-	return lastErr
+	drainAndClose(resp.Body)
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return nil
+	}
+	return fmt.Errorf("PUT %s: HTTP %s", remotePath, resp.Status)
 }
 
 func isRetryableStatus(code int) bool {
@@ -308,11 +291,15 @@ func (c *WebDAVClient) GetRange(ctx context.Context, remotePath string, start, e
 		drainAndClose(resp.Body)
 		return nil, fmt.Errorf("GET Range %s: %w", remotePath, ErrNotFound)
 	}
+	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+		drainAndClose(resp.Body)
+		return nil, fmt.Errorf("GET Range %s: %w (HTTP %s)", remotePath, ErrRangeUnsatisfiable, resp.Status)
+	}
 
 	if resp.StatusCode == http.StatusPartialContent {
 		if resp.ContentLength >= 0 && resp.ContentLength != expected {
 			drainAndClose(resp.Body)
-			return nil, fmt.Errorf("GET Range %s: got Content-Length %d, want %d", remotePath, resp.ContentLength, expected)
+			return nil, fmt.Errorf("GET Range %s: %w (got Content-Length %d, want %d)", remotePath, ErrRangeUnsatisfiable, resp.ContentLength, expected)
 		}
 		if resp.ContentLength < 0 {
 			return &limitedReadCloser{
@@ -326,7 +313,7 @@ func (c *WebDAVClient) GetRange(ctx context.Context, remotePath string, start, e
 	if resp.StatusCode == http.StatusOK && start == 0 {
 		if resp.ContentLength >= 0 && resp.ContentLength < expected {
 			drainAndClose(resp.Body)
-			return nil, fmt.Errorf("GET Range %s: short 200 response %d < %d", remotePath, resp.ContentLength, expected)
+			return nil, fmt.Errorf("GET Range %s: %w (short 200 response %d < %d)", remotePath, ErrRangeUnsatisfiable, resp.ContentLength, expected)
 		}
 		return &limitedReadCloser{
 			Reader: io.LimitReader(resp.Body, expected),
