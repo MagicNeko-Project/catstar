@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"golang.org/x/sys/unix"
 	_ "modernc.org/sqlite"
@@ -20,6 +21,8 @@ const (
 	schemaVersionValue = "1"
 	MetaKeySize        = 32
 	maxSnapshotBytes   = 2 << 30 // 2 GiB decompression bomb guard
+
+	bumpMetaDirtySQL = `INSERT INTO kv(key, value) VALUES('meta_dirty', '1') ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`
 )
 
 // ErrKeyRequired indicates an encrypted snapshot cannot be decoded without a 32-byte key.
@@ -97,10 +100,11 @@ func EnsureLayout(dataDir string) error {
 
 // Store owns meta.db (dual writer/reader pools) and local directory path helpers.
 type Store struct {
-	dataDir string
-	dbPath  string
-	writer  *sql.DB
-	reader  *sql.DB
+	dataDir  string
+	dbPath   string
+	writer   *sql.DB
+	reader   *sql.DB
+	segIDGen format.ULIDGenerator
 }
 
 type rowScanner interface {
@@ -136,12 +140,29 @@ func Open(dataDir string) (*Store, error) {
 	reader.SetMaxOpenConns(4)
 	reader.SetMaxIdleConns(4)
 
-	return &Store{
+	st := &Store{
 		dataDir: dataDir,
 		dbPath:  dbPath,
 		writer:  writer,
 		reader:  reader,
-	}, nil
+	}
+	var maxSegID string
+	if err := reader.QueryRow(`SELECT COALESCE(MAX(seg_id), '') FROM segments`).Scan(&maxSegID); err != nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("read max segment id: %w", err)
+	}
+	if maxSegID != "" {
+		if err := st.segIDGen.Seed(maxSegID); err != nil {
+			_ = st.Close()
+			return nil, fmt.Errorf("seed segment ULID from %q: %w", maxSegID, err)
+		}
+	}
+	return st, nil
+}
+
+// NewSegmentID mints a strictly monotonic segment ULID seeded from this store's history.
+func (s *Store) NewSegmentID() string {
+	return s.segIDGen.Next(time.Now().UTC())
 }
 
 func buildSQLiteDSN(dbPath string, readOnly bool) string {
@@ -291,19 +312,24 @@ func (s *Store) InflightMetaSeq(ctx context.Context) (uint64, error) {
 	return s.getKVUint64(ctx, "inflight_meta_seq")
 }
 
-func (s *Store) IsMetaDirty(ctx context.Context) (bool, error) {
+func (s *Store) MetaDirtyGen(ctx context.Context) (uint64, error) {
 	v, err := s.getKV(ctx, "meta_dirty")
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return 0, nil
 	}
 	if err != nil {
-		return false, err
+		return 0, err
 	}
-	return v == "1", nil
+	gen, err := strconv.ParseUint(v, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse kv meta_dirty=%q: %w", v, err)
+	}
+	return gen, nil
 }
 
-func (s *Store) MarkMetaDirtyKV(ctx context.Context) error {
-	return s.setKV(ctx, "meta_dirty", "1")
+func (s *Store) IsMetaDirty(ctx context.Context) (bool, error) {
+	gen, err := s.MetaDirtyGen(ctx)
+	return gen > 0, err
 }
 
 func (s *Store) WriterID(ctx context.Context) (string, error) {
@@ -344,8 +370,9 @@ func (s *Store) AdvanceMetaSeq(ctx context.Context, seq uint64) error {
 	return tx.Commit()
 }
 
-// CommitMetaPublish updates meta_seq, clears inflight_meta_seq, and records publish timestamp.
-func (s *Store) CommitMetaPublish(ctx context.Context, seq uint64, nowUnix int64) error {
+// CommitMetaPublish updates meta_seq, clears inflight_meta_seq, records publish timestamp,
+// and resets meta_dirty to 0 only if no newer metadata mutation occurred since expectedDirtyGen.
+func (s *Store) CommitMetaPublish(ctx context.Context, seq uint64, expectedDirtyGen uint64, nowUnix int64) error {
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -355,13 +382,15 @@ func (s *Store) CommitMetaPublish(ctx context.Context, seq uint64, nowUnix int64
 	updates := map[string]string{
 		"meta_seq":             strconv.FormatUint(seq, 10),
 		"inflight_meta_seq":    "0",
-		"meta_dirty":           "0",
 		"last_meta_publish_at": strconv.FormatInt(nowUnix, 10),
 	}
 	for k, v := range updates {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO kv(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, k, v); err != nil {
 			return err
 		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE kv SET value = '0' WHERE key = 'meta_dirty' AND value = ?`, strconv.FormatUint(expectedDirtyGen, 10)); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

@@ -144,3 +144,35 @@ func TestULIDMonotonicAndTimestamp(t *testing.T) {
 		t.Fatalf("expected error for invalid ULID")
 	}
 }
+
+func TestULIDSeedEnforcesMonotonicityAcrossClockStepBack(t *testing.T) {
+	var futureGen ULIDGenerator
+	future := time.Date(2030, 1, 1, 0, 0, 0, 500000000, time.UTC)
+	futureID := futureGen.Next(future)
+
+	var bootedGen ULIDGenerator
+	if err := bootedGen.Seed(futureID); err != nil {
+		t.Fatalf("Seed(%q) failed: %v", futureID, err)
+	}
+	past := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	next1 := bootedGen.Next(past)
+	next2 := bootedGen.Next(past)
+	if strings.Compare(next1, futureID) <= 0 || strings.Compare(next2, next1) <= 0 {
+		t.Fatalf("seeded ULID not strictly monotonic across backward clock step: future=%s next1=%s next2=%s", futureID, next1, next2)
+	}
+
+	// Seeding with an older ULID must not regress the floor.
+	var pastGen ULIDGenerator
+	olderID := pastGen.Next(past)
+	if err := bootedGen.Seed(olderID); err != nil {
+		t.Fatalf("Seed older failed: %v", err)
+	}
+	next3 := bootedGen.Next(past)
+	if strings.Compare(next3, next2) <= 0 {
+		t.Fatalf("older seed regressed ULID floor: next2=%s next3=%s", next2, next3)
+	}
+
+	if err := bootedGen.Seed("bad"); err == nil {
+		t.Fatal("expected error seeding invalid ULID")
+	}
+}

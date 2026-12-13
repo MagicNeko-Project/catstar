@@ -1,6 +1,7 @@
 package format
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
@@ -375,22 +376,60 @@ func encodeULID(raw [16]byte) string {
 	return string(out[:])
 }
 
+// Seed advances the generator's monotonic floor to at least id if id exceeds its current state.
+func (g *ULIDGenerator) Seed(id string) error {
+	ms, randBytes, err := decodeULID(id)
+	if err != nil {
+		return err
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.seeded || ms > g.lastMS || (ms == g.lastMS && bytes.Compare(randBytes[:], g.lastRand[:]) > 0) {
+		g.seeded = true
+		g.lastMS = ms
+		g.lastRand = randBytes
+	}
+	return nil
+}
+
 // ParseULIDTime validates a 26-character ULID and extracts its UTC timestamp.
 func ParseULIDTime(id string) (time.Time, error) {
+	ms, _, err := decodeULID(id)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return time.UnixMilli(int64(ms)).UTC(), nil
+}
+
+func decodeULID(id string) (uint64, [10]byte, error) {
+	var randBytes [10]byte
 	if len(id) != 26 {
-		return time.Time{}, fmt.Errorf("invalid ULID length %d", len(id))
+		return 0, randBytes, fmt.Errorf("invalid ULID length %d", len(id))
 	}
 	for i := 0; i < 26; i++ {
 		if crockfordDec[id[i]] < 0 {
-			return time.Time{}, fmt.Errorf("invalid ULID character %q", id[i])
+			return 0, randBytes, fmt.Errorf("invalid ULID character %q", id[i])
 		}
 	}
 	if crockfordDec[id[0]] > 7 {
-		return time.Time{}, errors.New("ULID timestamp overflow")
+		return 0, randBytes, errors.New("ULID timestamp overflow")
 	}
 	var ms uint64
 	for i := 0; i < 10; i++ {
 		ms = (ms << 5) | uint64(crockfordDec[id[i]])
 	}
-	return time.UnixMilli(int64(ms)).UTC(), nil
+	for group := 0; group < 2; group++ {
+		var v uint64
+		base := 10 + group*8
+		for i := 0; i < 8; i++ {
+			v = (v << 5) | uint64(crockfordDec[id[base+i]])
+		}
+		off := group * 5
+		randBytes[off] = byte(v >> 32)
+		randBytes[off+1] = byte(v >> 24)
+		randBytes[off+2] = byte(v >> 16)
+		randBytes[off+3] = byte(v >> 8)
+		randBytes[off+4] = byte(v)
+	}
+	return ms, randBytes, nil
 }

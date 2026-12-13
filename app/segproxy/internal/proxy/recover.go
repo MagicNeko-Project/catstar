@@ -393,7 +393,7 @@ func Bootstrap(ctx context.Context, cfg BootstrapConfig) error {
 	if _, err := st.RotateWriterID(ctx); err != nil {
 		return err
 	}
-	if err := st.CommitMetaPublish(ctx, maxSeenSeq, time.Now().Unix()); err != nil {
+	if err := st.AdvanceMetaSeq(ctx, maxSeenSeq); err != nil {
 		return err
 	}
 
@@ -584,7 +584,7 @@ func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) error {
 	if _, err := st.RotateWriterID(ctx); err != nil {
 		return err
 	}
-	if err := st.CommitMetaPublish(ctx, maxRemoteSeq, time.Now().Unix()); err != nil {
+	if err := st.AdvanceMetaSeq(ctx, maxRemoteSeq); err != nil {
 		return err
 	}
 

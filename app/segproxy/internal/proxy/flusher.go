@@ -440,7 +440,7 @@ func (f *Flusher) flushBatchesLocked(ctx context.Context, forceAll bool, metadat
 }
 
 func (f *Flusher) uploadAndCommitBatch(ctx context.Context, batch []store.ObjectRecord) (bool, error) {
-	segID := format.NewULID()
+	segID := f.store.NewSegmentID()
 	entries := make([]segmentStreamEntry, 0, len(batch))
 	placements := make([]store.FlushedItemPlacement, 0, len(batch))
 	sizeByKey := make(map[string]int64, len(batch))
@@ -600,7 +600,11 @@ func (f *Flusher) publishMetaLocked(ctx context.Context) error {
 		}
 	}
 
-	// Capture dirty generation before ExportSnapshot so concurrent MarkMetaDirty() updates are never lost.
+	// Capture dirty generations before ExportSnapshot so concurrent writes are never lost.
+	dbDirtyGen, err := f.store.MetaDirtyGen(ctx)
+	if err != nil {
+		return err
+	}
 	f.stateMu.Lock()
 	snapshotGen := f.metaDirtyGen
 	segsAtSnapshot := f.segsSincePublish
@@ -635,7 +639,7 @@ func (f *Flusher) publishMetaLocked(ctx context.Context) error {
 	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postUploadCommitGrace)
 	defer cancel()
 
-	if err := f.store.CommitMetaPublish(commitCtx, newSeq, time.Now().Unix()); err != nil {
+	if err := f.store.CommitMetaPublish(commitCtx, newSeq, dbDirtyGen, time.Now().Unix()); err != nil {
 		return err
 	}
 

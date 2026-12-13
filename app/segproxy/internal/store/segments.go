@@ -216,9 +216,13 @@ func (s *Store) CommitFlushedSegment(ctx context.Context, segID string, totalByt
 			LiveState:            liveState,
 		})
 	}
+	if _, err := tx.ExecContext(ctx, bumpMetaDirtySQL); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	_ = s.segIDGen.Seed(segID)
 	return outcomes, nil
 }
 
@@ -393,13 +397,16 @@ func (s *Store) CommitCompaction(
 	_ = localRows.Close()
 
 	if len(newSegments) > 0 || len(sourceSegIDs) > 0 || len(purged) > 0 {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO kv(key, value) VALUES('meta_dirty', '1') ON CONFLICT(key) DO UPDATE SET value='1'`); err != nil {
+		if _, err := tx.ExecContext(ctx, bumpMetaDirtySQL); err != nil {
 			return nil, err
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		return nil, err
+	}
+	for _, seg := range newSegments {
+		_ = s.segIDGen.Seed(seg.SegID)
 	}
 	return purged, nil
 }
@@ -426,10 +433,24 @@ func (s *Store) DrainingSegmentsReady(ctx context.Context, nowUnix int64) ([]str
 	return out, rows.Err()
 }
 
-// MarkSegmentDeleted sets segment state to DELETED.
+// MarkSegmentDeleted sets segment state to DELETED and marks metadata dirty.
 func (s *Store) MarkSegmentDeleted(ctx context.Context, segID string) error {
-	_, err := s.writer.ExecContext(ctx, `UPDATE segments SET state = 'DELETED' WHERE seg_id = ?`, segID)
-	return err
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `UPDATE segments SET state = 'DELETED' WHERE seg_id = ? AND state != 'DELETED'`, segID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		if _, err := tx.ExecContext(ctx, bumpMetaDirtySQL); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // KnownSegmentIDs returns all segment IDs recorded in segments table regardless of state.
@@ -524,5 +545,9 @@ func (s *Store) ApplyRecoveredSegment(ctx context.Context, segID string, totalBy
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	_ = s.segIDGen.Seed(segID)
+	return nil
 }

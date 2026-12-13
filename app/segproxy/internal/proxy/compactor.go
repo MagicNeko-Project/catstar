@@ -262,7 +262,7 @@ func (c *Compactor) repackCandidates(ctx context.Context, candidates []store.Com
 	}
 
 	openNextOut := func() error {
-		segID := format.NewULID()
+		segID := c.store.NewSegmentID()
 		fp := filepath.Join(c.store.TmpDir(), "compact-"+segID+".seg")
 		f, err := os.OpenFile(fp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if err != nil {

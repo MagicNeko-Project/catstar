@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/MagicNeko-Project/segproxy/internal/format"
 )
@@ -360,5 +361,119 @@ func TestEncryptDecryptExactChunkMultipleAndEmpty(t *testing.T) {
 		if !bytes.Equal(out.Bytes(), plain) {
 			t.Fatalf("size %d round-trip mismatch: got len %d", sz, out.Len())
 		}
+	}
+}
+
+func TestDurableMetaDirtyAcrossMutationsAndConcurrentPublish(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. CommitFlushedSegment persists meta_dirty across reopen.
+	d := sha256.Sum256([]byte("dirty-flush-pack"))
+	name := hex.EncodeToString(d[:])
+	if _, err := st.UpsertStagedObject(ctx, format.TypeData, name, 16, d, "data-"+name+".1", 100); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := st.ClaimStagedBatch(ctx, 1<<20, false)
+	if err != nil || len(batch) != 1 {
+		t.Fatalf("ClaimStagedBatch = %d, err=%v", len(batch), err)
+	}
+	segID := st.NewSegmentID()
+	if _, err := st.CommitFlushedSegment(ctx, segID, 64, 101, []FlushedItemPlacement{
+		{Type: format.TypeData, Name: name, Gen: batch[0].Gen, StagingName: batch[0].StagingName, PayloadOffset: 48},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	st, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	dirty, err := st.IsMetaDirty(ctx)
+	if err != nil || !dirty {
+		t.Fatalf("expected meta_dirty=true after CommitFlushedSegment reopen, got %v err=%v", dirty, err)
+	}
+
+	// 2. Concurrent DeleteObject during publish prevents CommitMetaPublish from clearing meta_dirty.
+	snapDirtyGen, err := st.MetaDirtyGen(ctx)
+	if err != nil || snapDirtyGen == 0 {
+		t.Fatalf("MetaDirtyGen = %d, err=%v", snapDirtyGen, err)
+	}
+	if _, err := st.DeleteObject(ctx, format.TypeData, name, 200); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CommitMetaPublish(ctx, 1, snapDirtyGen, 201); err != nil {
+		t.Fatal(err)
+	}
+	if dirty, err := st.IsMetaDirty(ctx); err != nil || !dirty {
+		t.Fatalf("expected meta_dirty preserved when DeleteObject raced publish, got %v err=%v", dirty, err)
+	}
+
+	// Publishing with current dirty gen clears meta_dirty.
+	curGen, _ := st.MetaDirtyGen(ctx)
+	if err := st.CommitMetaPublish(ctx, 2, curGen, 202); err != nil {
+		t.Fatal(err)
+	}
+	if dirty, err := st.IsMetaDirty(ctx); err != nil || dirty {
+		t.Fatalf("expected meta_dirty=false after clean CommitMetaPublish, got %v err=%v", dirty, err)
+	}
+
+	// 3. Undelete persists meta_dirty atomically.
+	if revived, err := st.Undelete(ctx, 150, nil); err != nil || revived != 1 {
+		t.Fatalf("Undelete = (%d, %v), want (1, nil)", revived, err)
+	}
+	if dirty, err := st.IsMetaDirty(ctx); err != nil || !dirty {
+		t.Fatalf("expected meta_dirty=true after Undelete, got %v err=%v", dirty, err)
+	}
+	curGen, _ = st.MetaDirtyGen(ctx)
+	_ = st.CommitMetaPublish(ctx, 3, curGen, 203)
+
+	// 4. MarkSegmentDeleted persists meta_dirty atomically.
+	if err := st.MarkSegmentDeleted(ctx, segID); err != nil {
+		t.Fatal(err)
+	}
+	if dirty, err := st.IsMetaDirty(ctx); err != nil || !dirty {
+		t.Fatalf("expected meta_dirty=true after MarkSegmentDeleted, got %v err=%v", dirty, err)
+	}
+}
+
+func TestStoreNewSegmentIDSeededAcrossReopen(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var futureGen format.ULIDGenerator
+	futureSegID := futureGen.Next(time.Now().UTC().Add(2 * time.Hour))
+	d := sha256.Sum256([]byte("future-seg-pack"))
+	name := hex.EncodeToString(d[:])
+	if _, err := st.UpsertStagedObject(ctx, format.TypeData, name, 15, d, "data-"+name+".1", 100); err != nil {
+		t.Fatal(err)
+	}
+	batch, _ := st.ClaimStagedBatch(ctx, 1<<20, false)
+	if _, err := st.CommitFlushedSegment(ctx, futureSegID, 63, 101, []FlushedItemPlacement{
+		{Type: format.TypeData, Name: name, Gen: batch[0].Gen, StagingName: batch[0].StagingName, PayloadOffset: 48},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	st2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st2.Close() }()
+
+	nextID := st2.NewSegmentID()
+	if nextID <= futureSegID {
+		t.Fatalf("NewSegmentID() after reopen = %s, want > %s", nextID, futureSegID)
 	}
 }

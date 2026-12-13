@@ -694,43 +694,37 @@ func runUndelete(args []string) int {
 		fmt.Fprintf(os.Stderr, "undelete failed: %v\n", err)
 		return 1
 	}
-	if revived > 0 {
-		if err := st.MarkMetaDirtyKV(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "mark meta dirty failed: %v\n", err)
+	if revived > 0 && cfg.dataRemoteURL != "" {
+		metaKey, err := store.ReadMetaKeyFile(cfg.metaKeyFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
 			return 1
 		}
-		if cfg.dataRemoteURL != "" {
-			metaKey, err := store.ReadMetaKeyFile(cfg.metaKeyFile)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "%v\n", err)
-				return 1
-			}
-			dataRemote, metaRemote, err := buildRemotes(cfg.dataRemoteURL, cfg.metaRemoteURL)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "%v\n", err)
-				return 1
-			}
-			cm, err := proxy.NewCacheManager(st, 0)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "%v\n", err)
-				return 1
-			}
-			fl, err := proxy.NewFlusher(proxy.FlusherConfig{
-				Store:      st,
-				DataRemote: dataRemote,
-				MetaRemote: metaRemote,
-				Cache:      cm,
-				Staging:    proxy.NewStagingBudget(0, 0),
-				MetaKey:    metaKey,
-			})
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "%v\n", err)
-				return 1
-			}
-			if err := fl.PublishMetaIfDirty(ctx); err != nil {
-				fmt.Fprintf(os.Stderr, "publish meta after undelete failed: %v\n", err)
-				return 1
-			}
+		dataRemote, metaRemote, err := buildRemotes(cfg.dataRemoteURL, cfg.metaRemoteURL)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+		cm, err := proxy.NewCacheManager(st, 0)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+		fl, err := proxy.NewFlusher(proxy.FlusherConfig{
+			Store:      st,
+			DataRemote: dataRemote,
+			MetaRemote: metaRemote,
+			Cache:      cm,
+			Staging:    proxy.NewStagingBudget(0, 0),
+			MetaKey:    metaKey,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+		if err := fl.PublishMetaIfDirty(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "publish meta after undelete failed: %v\n", err)
+			return 1
 		}
 	}
 	fmt.Printf("revived %d object(s)\n", revived)

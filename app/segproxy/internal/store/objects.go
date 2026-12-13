@@ -132,7 +132,7 @@ func (s *Store) UpsertStagedObject(ctx context.Context, objType format.ObjectTyp
 		if err != nil {
 			return UpsertResult{}, err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO kv(key, value) VALUES('meta_dirty', '1') ON CONFLICT(key) DO UPDATE SET value='1'`); err != nil {
+		if _, err := tx.ExecContext(ctx, bumpMetaDirtySQL); err != nil {
 			return UpsertResult{}, err
 		}
 		if err := tx.Commit(); err != nil {
@@ -303,7 +303,7 @@ func (s *Store) DeleteObject(ctx context.Context, objType format.ObjectType, nam
 		WHERE type = ? AND name = ?`, nowUnix, string(objType), name); err != nil {
 		return DeleteResult{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO kv(key, value) VALUES('meta_dirty', '1') ON CONFLICT(key) DO UPDATE SET value='1'`); err != nil {
+	if _, err := tx.ExecContext(ctx, bumpMetaDirtySQL); err != nil {
 		return DeleteResult{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -453,6 +453,11 @@ func (s *Store) Undelete(ctx context.Context, sinceUnix int64, types []format.Ob
 			}
 			n, _ := res.RowsAffected()
 			count += n
+		}
+	}
+	if count > 0 {
+		if _, err := tx.ExecContext(ctx, bumpMetaDirtySQL); err != nil {
+			return 0, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
