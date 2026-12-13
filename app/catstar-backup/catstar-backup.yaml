@@ -1,5 +1,5 @@
 app:
-  machine_name: "Catstar-Node-01"
+  machine_name: "backup-node-01"
   timezone: "Asia/Shanghai"
   log_level: "debug"
 
@@ -13,7 +13,7 @@ notifications:
     skip_summary: false
   discord:
     webhook_url: "${DISCORD_WEBHOOK_URL}"
-    username: "Catstar Backup Bot"
+    username: "Backup Bot"
     skip_summary: true
   debug:
     enabled: true
@@ -28,6 +28,8 @@ telemetry:
 jobs:
   - name: "Test Execution Job"
     type: "test"
+    test:
+      exit_code: 0
 
   - name: "System Root Restic"
     type: "restic"
@@ -35,8 +37,8 @@ jobs:
       root: "/mnt/root_mount"
       repository: "sftp:user@host:/backups/root"
       password: "${RESTIC_PASSWORD}"
-      pack_size: "64"
-      cache_dir: "/tmp/restic-cache"
+      pack_size: 64
+      one_file_system: true
 
   - name: "Docker Volumes BTRFS"
     type: "btrfs_restic"
@@ -44,16 +46,16 @@ jobs:
       snapshots_root: "/mnt/btrfs_snapshots"
       repository: "sftp:user@host:/backups/docker"
       password: "${RESTIC_PASSWORD}"
-      cache_dir: "/tmp/restic-cache"
       subvolumes:
         docker_data: "/var/lib/docker/volumes"
         app_configs: "/etc/opt"
 
-  - name: "Legacy Tar Streaming"
+  - name: "Tar SSH Streaming"
     type: "tar_ssh"
     tar_ssh:
       target: "/"
-      ssh_server: "user@legacy-nas.local"
-      openssl_type: "aes-128-cbc"
+      ssh_server: "user@backup-nas.local"
+      openssl_type: "aes-256-cbc"
       openssl_password: "${TAR_OPENSSL_PASSWORD}"
-      file_name: "/data/backup-%(%F_%H%M%S)T.tar.zstd.aes-128-cbc"
+      file_name: "/data/backup-{timestamp}.tar.zst.enc"
+      timestamp_format: "2006-01-02_150405"
