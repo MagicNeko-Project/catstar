@@ -1,10 +1,12 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/MagicNeko-Project/segproxy/internal/format"
 )
@@ -68,8 +70,14 @@ type RecoveredSegmentObject struct {
 	PayloadOffset int64
 }
 
-// ClaimStagedBatch selects STAGED objects in RSEG priority order up to maxSegmentBytes and marks them FLUSHING.
+// ClaimStagedBatch selects STAGED objects up to maxSegmentBytes and marks them FLUSHING.
 func (s *Store) ClaimStagedBatch(ctx context.Context, maxSegmentBytes int64, metadataOnly bool) ([]ObjectRecord, error) {
+	return s.ClaimStagedBatchWithMin(ctx, 0, maxSegmentBytes, metadataOnly)
+}
+
+// ClaimStagedBatchWithMin packs STAGED objects by descending size up to maxSegmentBytes, refuses
+// batches smaller than minSegmentBytes, and transitions claimed rows to FLUSHING in RSEG order.
+func (s *Store) ClaimStagedBatchWithMin(ctx context.Context, minSegmentBytes, maxSegmentBytes int64, metadataOnly bool) ([]ObjectRecord, error) {
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -83,34 +91,20 @@ func (s *Store) ClaimStagedBatch(ctx context.Context, maxSegmentBytes int64, met
 	if metadataOnly {
 		query += ` AND type != 'data'`
 	}
-	query += `
-		ORDER BY CASE type
-			WHEN 'config' THEN 1
-			WHEN 'keys' THEN 2
-			WHEN 'data' THEN 3
-			WHEN 'index' THEN 4
-			WHEN 'snapshots' THEN 5
-		END, created_at ASC, name ASC`
 
 	rows, err := tx.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
 
-	var candidates []ObjectRecord
-	var total int64
+	var staged []ObjectRecord
 	for rows.Next() {
 		rec, err := scanObjectRow(rows)
 		if err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
-		recSize := int64(format.RSEGHeaderSize) + rec.Size
-		if len(candidates) > 0 && maxSegmentBytes > 0 && total+recSize > maxSegmentBytes {
-			break
-		}
-		candidates = append(candidates, rec)
-		total += recSize
+		staged = append(staged, rec)
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -118,6 +112,7 @@ func (s *Store) ClaimStagedBatch(ctx context.Context, maxSegmentBytes int64, met
 	}
 	_ = rows.Close()
 
+	candidates := selectStagedBatch(staged, minSegmentBytes, maxSegmentBytes)
 	if len(candidates) == 0 {
 		return nil, nil
 	}
@@ -136,6 +131,101 @@ func (s *Store) ClaimStagedBatch(ctx context.Context, maxSegmentBytes int64, met
 		return nil, err
 	}
 	return candidates, nil
+}
+
+func rsegTypeRank(t format.ObjectType) int {
+	switch t {
+	case format.TypeConfig:
+		return 1
+	case format.TypeKeys:
+		return 2
+	case format.TypeData:
+		return 3
+	case format.TypeIndex:
+		return 4
+	case format.TypeSnapshots:
+		return 5
+	default:
+		return 6
+	}
+}
+
+func sortBySizeDesc(items []ObjectRecord) {
+	slices.SortFunc(items, func(a, b ObjectRecord) int {
+		if c := cmp.Compare(b.Size, a.Size); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.CreatedAt, b.CreatedAt); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(rsegTypeRank(a.Type), rsegTypeRank(b.Type)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
+}
+
+func sortRSEGOrder(items []ObjectRecord) {
+	slices.SortFunc(items, func(a, b ObjectRecord) int {
+		if c := cmp.Compare(rsegTypeRank(a.Type), rsegTypeRank(b.Type)); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.CreatedAt, b.CreatedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
+}
+
+// selectStagedBatch packs staged objects largest-first so oversized items flush solo without blocking
+// smaller objects, keeps index/snapshots behind any deferred data/config/keys objects, enforces
+// minSegmentBytes when positive, and returns the batch sorted in canonical RSEG record order.
+func selectStagedBatch(staged []ObjectRecord, minSegmentBytes, maxSegmentBytes int64) []ObjectRecord {
+	if len(staged) == 0 {
+		return nil
+	}
+
+	var preIndex, indexItems, snapshotItems []ObjectRecord
+	for _, rec := range staged {
+		switch rec.Type {
+		case format.TypeIndex:
+			indexItems = append(indexItems, rec)
+		case format.TypeSnapshots:
+			snapshotItems = append(snapshotItems, rec)
+		default:
+			preIndex = append(preIndex, rec)
+		}
+	}
+
+	tiers := [][]ObjectRecord{preIndex, indexItems, snapshotItems}
+	var chosen []ObjectRecord
+	var total int64
+	for _, tier := range tiers {
+		if len(tier) == 0 {
+			continue
+		}
+		sortBySizeDesc(tier)
+		tierSkipped := false
+		for _, rec := range tier {
+			recSize := int64(format.RSEGHeaderSize) + rec.Size
+			if len(chosen) > 0 && maxSegmentBytes > 0 && recSize > maxSegmentBytes-total {
+				tierSkipped = true
+				continue
+			}
+			chosen = append(chosen, rec)
+			total += recSize
+		}
+		// Never advance to dependent metadata tiers (index, snapshots) if earlier objects remain unbatched.
+		if tierSkipped {
+			break
+		}
+	}
+
+	if len(chosen) == 0 || (minSegmentBytes > 0 && total < minSegmentBytes) {
+		return nil
+	}
+	sortRSEGOrder(chosen)
+	return chosen
 }
 
 // RevertFlushingToStaged rolls claimed items back to STAGED after an upload failure.

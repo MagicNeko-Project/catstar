@@ -477,3 +477,138 @@ func TestStoreNewSegmentIDSeededAcrossReopen(t *testing.T) {
 		t.Fatalf("NewSegmentID() after reopen = %s, want > %s", nextID, futureSegID)
 	}
 }
+
+func TestSelectStagedBatchSizePackingAndMinGate(t *testing.T) {
+	rec := func(typ format.ObjectType, name string, payloadSize int64, createdAt int64) ObjectRecord {
+		return ObjectRecord{Type: typ, Name: name, Size: payloadSize, CreatedAt: createdAt}
+	}
+	hdr := int64(format.RSEGHeaderSize)
+
+	// 1. Oversized data flushes solo ahead of older config + small data, leaving small objects staged under minSegmentBytes.
+	items1 := []ObjectRecord{
+		rec(format.TypeConfig, "config", 100, 1),
+		rec(format.TypeData, "small-old", 500, 2),
+		rec(format.TypeData, "oversized", 2000, 3),
+		rec(format.TypeIndex, "idx-1", 100, 4),
+		rec(format.TypeSnapshots, "snap-1", 100, 5),
+	}
+	batch1 := selectStagedBatch(items1, 1000, 1500)
+	if len(batch1) != 1 || batch1[0].Name != "oversized" {
+		t.Fatalf("batch1 = %+v, want solo [oversized]", batch1)
+	}
+	// Remaining small objects total < minSegmentBytes (1000) -> nil under auto-flush, full RSEG batch under force flush.
+	rem1 := append(append([]ObjectRecord(nil), items1[0:2]...), items1[3:]...)
+	if got := selectStagedBatch(rem1, 1000, 1500); got != nil {
+		t.Fatalf("expected nil under minSegmentBytes for remaining small items, got %+v", got)
+	}
+	// Solo oversized data followed directly by index/snapshots still isolates oversized without pulling index.
+	soloAndMeta := selectStagedBatch([]ObjectRecord{items1[2], items1[3], items1[4]}, 1000, 1500)
+	if len(soloAndMeta) != 1 || soloAndMeta[0].Name != "oversized" {
+		t.Fatalf("soloAndMeta = %+v, want solo [oversized]", soloAndMeta)
+	}
+	if got := selectStagedBatch(nil, 1000, 1500); got != nil {
+		t.Fatalf("nil input got %+v, want nil", got)
+	}
+	force1 := selectStagedBatch(rem1, 0, 1500)
+	if len(force1) != 4 || force1[0].Type != format.TypeConfig || force1[1].Type != format.TypeData || force1[2].Type != format.TypeIndex || force1[3].Type != format.TypeSnapshots {
+		t.Fatalf("unexpected force flush RSEG order: %+v", force1)
+	}
+
+	// 2. Non-FIFO size packing: skips 500B item that doesn't fit with 600B item and packs 200B item instead,
+	// without pulling dependent index/snapshots while 500B data remains deferred.
+	items2 := []ObjectRecord{
+		rec(format.TypeData, "mid", 500-hdr, 1),
+		rec(format.TypeData, "big", 600-hdr, 2),
+		rec(format.TypeData, "fit", 200-hdr, 3),
+		rec(format.TypeIndex, "idx", 50-hdr, 4),
+		rec(format.TypeSnapshots, "snap", 50-hdr, 5),
+	}
+	batch2 := selectStagedBatch(items2, 400, 900)
+	if len(batch2) != 2 || batch2[0].Name != "big" || batch2[1].Name != "fit" {
+		t.Fatalf("batch2 = %+v, want [big, fit] in RSEG order (no dependent index/snap)", batch2)
+	}
+
+	// 3. Deferred index prevents snapshots from flushing ahead of remaining index.
+	items3 := []ObjectRecord{
+		rec(format.TypeIndex, "idx-large", 600-hdr, 1),
+		rec(format.TypeIndex, "idx-mid", 500-hdr, 2),
+		rec(format.TypeSnapshots, "snap-small", 50-hdr, 3),
+	}
+	batch3 := selectStagedBatch(items3, 0, 800)
+	if len(batch3) != 1 || batch3[0].Name != "idx-large" {
+		t.Fatalf("batch3 = %+v, want [idx-large] without snap-small while idx-mid deferred", batch3)
+	}
+
+	// 4. All pre-index fit + partial index fits -> RSEG order preserved.
+	items4 := []ObjectRecord{
+		rec(format.TypeSnapshots, "snap", 40-hdr, 5),
+		rec(format.TypeIndex, "idx", 60-hdr, 4),
+		rec(format.TypeData, "d1", 500-hdr, 3),
+		rec(format.TypeKeys, "k1", 40-hdr, 2),
+		rec(format.TypeConfig, "config", 40-hdr, 1),
+	}
+	batch4 := selectStagedBatch(items4, 600, 900)
+	if len(batch4) != 5 {
+		t.Fatalf("batch4 len = %d, want 5", len(batch4))
+	}
+	wantTypes := []format.ObjectType{format.TypeConfig, format.TypeKeys, format.TypeData, format.TypeIndex, format.TypeSnapshots}
+	for i, wt := range wantTypes {
+		if batch4[i].Type != wt {
+			t.Fatalf("batch4[%d].Type = %s, want %s", i, batch4[i].Type, wt)
+		}
+	}
+
+	// 5. Pathological max < 2*min pair refuses underfilled auto-flush cleanly until fitting item or force flush.
+	items5 := []ObjectRecord{
+		rec(format.TypeData, "d1", 200-hdr, 1),
+		rec(format.TypeData, "d2", 200-hdr, 2),
+	}
+	if got := selectStagedBatch(items5, 256, 300); got != nil {
+		t.Fatalf("expected nil for un-packable < minSegmentBytes pair, got %+v", got)
+	}
+	if got := selectStagedBatch(items5, 0, 300); len(got) != 1 {
+		t.Fatalf("expected force flush to claim 1 item, got %+v", got)
+	}
+}
+
+func TestStoreClaimStagedBatchWithMinPersistence(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	small := []byte("small")
+	smallSum := sha256.Sum256(small)
+	smallName := hex.EncodeToString(smallSum[:])
+	if _, err := st.UpsertStagedObject(ctx, format.TypeData, smallName, int64(len(small)), smallSum, "data-"+smallName+".1", 10); err != nil {
+		t.Fatal(err)
+	}
+
+	oversized := bytes.Repeat([]byte("O"), 512)
+	overSum := sha256.Sum256(oversized)
+	overName := hex.EncodeToString(overSum[:])
+	if _, err := st.UpsertStagedObject(ctx, format.TypeData, overName, int64(len(oversized)), overSum, "data-"+overName+".1", 20); err != nil {
+		t.Fatal(err)
+	}
+
+	// Auto-flush with min=200, max=300 claims ONLY oversized (size 512+48=560) and leaves small STAGED.
+	claimed, err := st.ClaimStagedBatchWithMin(ctx, 200, 300, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(claimed) != 1 || claimed[0].Name != overName || claimed[0].SyncState != "FLUSHING" {
+		t.Fatalf("claimed = %+v, want solo [%s]", claimed, overName)
+	}
+
+	// Second auto-flush refuses small-only batch (< min=200).
+	next, err := st.ClaimStagedBatchWithMin(ctx, 200, 300, false)
+	if err != nil || next != nil {
+		t.Fatalf("expected nil on under-min auto-flush, got %+v err=%v", next, err)
+	}
+	smallRec, ok, err := st.LookupActiveObject(ctx, format.TypeData, smallName)
+	if err != nil || !ok || smallRec.SyncState != "STAGED" {
+		t.Fatalf("small object state = %+v ok=%v err=%v, want STAGED", smallRec, ok, err)
+	}
+}
