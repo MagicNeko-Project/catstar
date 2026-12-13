@@ -10,6 +10,7 @@ import (
 	"runtime/debug"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/MagicNeko-Project/catstar-backup/internal/clock"
 	"github.com/MagicNeko-Project/catstar-backup/internal/config"
