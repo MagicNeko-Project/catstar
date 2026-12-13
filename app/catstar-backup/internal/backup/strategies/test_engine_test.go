@@ -2,7 +2,6 @@ package strategies
 
 import (
 	"context"
-	"errors"
 	"testing"
 )
 
@@ -25,8 +24,7 @@ func TestTestEngine_FailureInjection(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for non-zero test exit_code")
 	}
-	var exitStatus interface{ ExitCode() int }
-	if !errors.As(err, &exitStatus) || exitStatus.ExitCode() != 42 {
+	if code, ok := exitCodeOf(err); !ok || code != 42 {
 		t.Fatalf("expected exit code 42, got %v", err)
 	}
 }

@@ -160,23 +160,21 @@ func TestDebugNotifier(t *testing.T) {
 }
 
 func TestNewCompositeNotifier_Builder(t *testing.T) {
-	testConfig := &config.Config{
-		Notifications: config.NotificationsConfig{
-			Telegram: &config.TelegramConfig{
-				BotToken: "test",
-			},
-			Discord: &config.DiscordConfig{
-				WebhookURL: "http://test",
-			},
-			Debug: &config.DebugConfig{
-				Enabled: true,
-			},
+	notificationsConfig := config.NotificationsConfig{
+		Telegram: &config.TelegramConfig{
+			BotToken: "test",
+		},
+		Discord: &config.DiscordConfig{
+			WebhookURL: "http://test",
+		},
+		Debug: &config.DebugConfig{
+			Enabled: true,
 		},
 	}
 
 	discardLogger := slog.New(slog.DiscardHandler)
 	dummyHTTP := &http.Client{}
-	composite := NewCompositeNotifier(testConfig, discardLogger, dummyHTTP)
+	composite := NewCompositeNotifier(notificationsConfig, discardLogger, dummyHTTP)
 
 	if len(composite.notifiers) != 3 {
 		t.Fatalf("expected 3 notifiers based on config, got %d", len(composite.notifiers))

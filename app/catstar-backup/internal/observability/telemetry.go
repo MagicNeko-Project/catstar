@@ -386,17 +386,14 @@ type HTTPDoer interface {
 
 // TelemetryClient handles start/stop HTTP pings and log uploads.
 type TelemetryClient struct {
-	config     *config.Config
+	config     config.TelemetryConfig
 	httpClient HTTPDoer
 	redactor   *SecretRedactor
 }
 
-func NewTelemetryClient(configuration *config.Config, httpClient HTTPDoer, redactor *SecretRedactor) *TelemetryClient {
-	if redactor == nil {
-		redactor = NewSecretRedactorFromConfig(configuration)
-	}
+func NewTelemetryClient(telemetryConfig config.TelemetryConfig, httpClient HTTPDoer, redactor *SecretRedactor) *TelemetryClient {
 	return &TelemetryClient{
-		config:     configuration,
+		config:     telemetryConfig,
 		httpClient: httpClient,
 		redactor:   redactor,
 	}
@@ -404,11 +401,11 @@ func NewTelemetryClient(configuration *config.Config, httpClient HTTPDoer, redac
 
 // PingStart sends the initialization telemetry payload.
 func (telemetry *TelemetryClient) PingStart(ctx context.Context, message string) error {
-	if telemetry.config.Telemetry.PingStartURL == "" {
+	if telemetry.config.PingStartURL == "" {
 		return nil
 	}
 
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, telemetry.config.Telemetry.PingStartURL, strings.NewReader(telemetry.redactor.Redact(message)))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, telemetry.config.PingStartURL, strings.NewReader(telemetry.redactor.Redact(message)))
 	if err != nil {
 		return fmt.Errorf("failed to create start ping request: %w", SanitizeRequestError(err))
 	}
@@ -429,12 +426,12 @@ func (telemetry *TelemetryClient) PingStart(ctx context.Context, message string)
 
 // PingEnd sends the completion telemetry payload.
 func (telemetry *TelemetryClient) PingEnd(ctx context.Context, statusCode int, logText string) error {
-	if telemetry.config.Telemetry.PingEndURL == "" {
+	if telemetry.config.PingEndURL == "" {
 		return nil
 	}
 
-	endpointURL := telemetry.config.Telemetry.PingEndURL
-	if telemetry.config.Telemetry.PingAppendStatus {
+	endpointURL := telemetry.config.PingEndURL
+	if telemetry.config.PingAppendStatus {
 		joinedURL, err := url.JoinPath(endpointURL, strconv.Itoa(statusCode))
 		if err != nil {
 			return fmt.Errorf("failed to construct end ping URL: %w", SanitizeRequestError(err))
@@ -465,7 +462,7 @@ func (telemetry *TelemetryClient) PingEnd(ctx context.Context, statusCode int, l
 // On failure, it returns the redacted inline log along with a sanitized error.
 func (telemetry *TelemetryClient) UploadLogs(ctx context.Context, logText string) (string, error) {
 	redactedLog := telemetry.redactor.Redact(logText)
-	if telemetry.config.Telemetry.JournalUploadURL == "" {
+	if telemetry.config.JournalUploadURL == "" {
 		return redactedLog, nil
 	}
 
@@ -483,7 +480,7 @@ func (telemetry *TelemetryClient) UploadLogs(ctx context.Context, logText string
 		return redactedLog, fmt.Errorf("failed to finalize log upload payload: %w", err)
 	}
 
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, telemetry.config.Telemetry.JournalUploadURL, &payloadBuffer)
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, telemetry.config.JournalUploadURL, &payloadBuffer)
 	if err != nil {
 		return redactedLog, fmt.Errorf("failed to create log upload request: %w", SanitizeRequestError(err))
 	}

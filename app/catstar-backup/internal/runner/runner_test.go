@@ -352,7 +352,6 @@ func TestApp_Run_PartialSuccessNotification(t *testing.T) {
 }
 
 func TestNewApp_WiresResticMaintenanceJobs(t *testing.T) {
-	keep := 7
 	cfg := &config.Config{
 		App: config.AppConfig{MachineName: "NodeMaint", LogLevel: "info"},
 		Jobs: []config.JobConfig{
@@ -362,7 +361,7 @@ func TestNewApp_WiresResticMaintenanceJobs(t *testing.T) {
 				ResticForget: &config.ResticForgetConfig{
 					Repository: "/tmp/repo",
 					Password:   "pw",
-					KeepDaily:  &keep,
+					KeepDaily:  new(7),
 				},
 			},
 			{

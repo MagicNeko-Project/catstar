@@ -421,8 +421,7 @@ func TestTarSSHPipeline_DownstreamNonZeroExitPreservesExitCode_RealProcesses(t *
 		t.Fatal("expected failure when ssh exits 255")
 	}
 
-	var exitStatus interface{ ExitCode() int }
-	if !errors.As(err, &exitStatus) || exitStatus.ExitCode() != 255 {
+	if code, ok := exitCodeOf(err); !ok || code != 255 {
 		t.Fatalf("expected preserved ssh exit code 255, got err=%v", err)
 	}
 }
@@ -531,8 +530,7 @@ func TestTarSSHPipeline_MockOpenSSLFailsWithoutDrainingBackpressure(t *testing.T
 	if err == nil {
 		t.Fatal("expected failure when openssl exits 1 without draining stdin")
 	}
-	var exitStatus interface{ ExitCode() int }
-	if !errors.As(err, &exitStatus) || exitStatus.ExitCode() != 1 {
+	if code, ok := exitCodeOf(err); !ok || code != 1 {
 		t.Fatalf("expected openssl exit code 1 to be preserved, got: %v", err)
 	}
 }
@@ -736,8 +734,7 @@ func TestTarSSHPipeline_AgeErrorAndExitPolicy(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected tar exit 2 to fail")
 		}
-		var exitStatus interface{ ExitCode() int }
-		if !errors.As(err, &exitStatus) || exitStatus.ExitCode() != 2 {
+		if code, ok := exitCodeOf(err); !ok || code != 2 {
 			t.Fatalf("expected exit code 2, got: %v", err)
 		}
 	})
@@ -753,8 +750,7 @@ func TestTarSSHPipeline_AgeErrorAndExitPolicy(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected ssh exit 255 to fail")
 		}
-		var exitStatus interface{ ExitCode() int }
-		if !errors.As(err, &exitStatus) || exitStatus.ExitCode() != 255 {
+		if code, ok := exitCodeOf(err); !ok || code != 255 {
 			t.Fatalf("expected ssh exit code 255 to be preserved, got: %v", err)
 		}
 	})

@@ -69,7 +69,7 @@ func TestTelemetryClient_Ping(t *testing.T) {
 		},
 	}
 
-	telemetryClient := NewTelemetryClient(testConfig, mockServer.Client(), nil)
+	telemetryClient := NewTelemetryClient(testConfig.Telemetry, mockServer.Client(), NewSecretRedactorFromConfig(testConfig))
 	ctx := context.Background()
 
 	t.Run("PingStart Success", func(subtest *testing.T) {
@@ -176,7 +176,7 @@ func TestSecretRedactor_AndUploadLogsBounds(t *testing.T) {
 		}
 	}
 
-	client := NewTelemetryClient(cfg, mockServer.Client(), nil)
+	client := NewTelemetryClient(cfg.Telemetry, mockServer.Client(), redactor)
 	res, err := client.UploadLogs(context.Background(), rawLog)
 	if err != nil || res != "日志：https://paste.example.com/ok" {
 		t.Fatalf("unexpected upload result: %q, err=%v", res, err)
@@ -185,13 +185,13 @@ func TestSecretRedactor_AndUploadLogsBounds(t *testing.T) {
 		t.Errorf("UploadLogs leaked secret in uploaded body: %s", uploadedBody)
 	}
 
-	cfg.Telemetry.JournalUploadURL = mockServer.URL + "/upload-empty"
-	if got, err := client.UploadLogs(context.Background(), rawLog); err == nil || strings.HasPrefix(got, "日志：") || strings.Contains(got, "111:TG_SECRET") {
+	emptyClient := NewTelemetryClient(config.TelemetryConfig{JournalUploadURL: mockServer.URL + "/upload-empty"}, mockServer.Client(), redactor)
+	if got, err := emptyClient.UploadLogs(context.Background(), rawLog); err == nil || strings.HasPrefix(got, "日志：") || strings.Contains(got, "111:TG_SECRET") {
 		t.Errorf("empty 200 upload response should error and fall back to redacted log, got %q err=%v", got, err)
 	}
 
-	cfg.Telemetry.JournalUploadURL = mockServer.URL + "/upload-huge"
-	if got, err := client.UploadLogs(context.Background(), rawLog); err == nil || strings.HasPrefix(got, "日志：") || len(got) > len(rawLog)+64 {
+	hugeClient := NewTelemetryClient(config.TelemetryConfig{JournalUploadURL: mockServer.URL + "/upload-huge"}, mockServer.Client(), redactor)
+	if got, err := hugeClient.UploadLogs(context.Background(), rawLog); err == nil || strings.HasPrefix(got, "日志：") || len(got) > len(rawLog)+64 {
 		t.Errorf("oversized 200 upload response should error and fall back to redacted log, got len=%d err=%v", len(got), err)
 	}
 }
@@ -212,7 +212,7 @@ func TestUploadLogs_ValidatesSingleLineHTTPURL(t *testing.T) {
 			JournalUploadURL: mockServer.URL + "/upload",
 		},
 	}
-	client := NewTelemetryClient(cfg, mockServer.Client(), nil)
+	client := NewTelemetryClient(cfg.Telemetry, mockServer.Client(), NewSecretRedactorFromConfig(cfg))
 	rawLog := "backup failed token=111:TG_SECRET"
 
 	// Valid URL with trailing CRLF succeeds and strips trailing whitespace.
@@ -279,7 +279,7 @@ func TestTelemetry_SanitizesPingErrorsAndRedactsEscapedSlog(t *testing.T) {
 		},
 	}
 
-	client := NewTelemetryClient(cfg, &http.Client{Timeout: time.Second}, nil)
+	client := NewTelemetryClient(cfg.Telemetry, &http.Client{Timeout: time.Second}, NewSecretRedactorFromConfig(cfg))
 	if err := client.PingStart(context.Background(), "start"); err == nil || strings.Contains(err.Error(), pingUUID) {
 		t.Errorf("PingStart error should be non-nil and not leak UUID, got: %v", err)
 	}
@@ -397,7 +397,7 @@ func TestTelemetryClient_PingEndJoinsPathBeforeQuery(t *testing.T) {
 		},
 	}
 
-	client := NewTelemetryClient(cfg, mockServer.Client(), nil)
+	client := NewTelemetryClient(cfg.Telemetry, mockServer.Client(), NewSecretRedactorFromConfig(cfg))
 	if err := client.PingEnd(context.Background(), 7, "done"); err != nil {
 		t.Fatalf("PingEnd failed: %v", err)
 	}

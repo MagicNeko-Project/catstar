@@ -5,6 +5,7 @@ A strongly-typed Go backup orchestrator supporting Restic, BTRFS snapshot + Rest
 ## Architecture & Modules
 
 * **`cmd/catstar-backup/`**: Entry point that loads YAML configuration, wires dependencies, handles signals, and exits with the aggregated status code.
+* **`internal/clock/`**: Timezone-aware `Provider` abstraction (`RealClock`, `MockClock`) for deterministic timestamp and summary-hour testing.
 * **`internal/config/`**: Parses and strictly validates YAML configuration (`KnownFields`, `${VAR}` braced environment expansion with fail-closed unset-variable checks, unique job names, and strategy invariants).
 * **`internal/backup/`**:
   * **`orchestrator.go`**: Executes configured backup and maintenance jobs sequentially and aggregates outcomes.

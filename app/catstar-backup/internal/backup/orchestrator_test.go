@@ -3,7 +3,6 @@ package backup
 import (
 	"context"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"testing"
@@ -46,24 +45,16 @@ func (e fakePartialError) ExitCode() int          { return e.code }
 func (e fakePartialError) IsPartialSuccess() bool { return true }
 
 func TestOrchestrator_Run(t *testing.T) {
-	testConfig := &config.Config{
-		App: config.AppConfig{
-			MachineName: "TestHost",
-		},
-		Notifications: config.NotificationsConfig{
-			SendVerbose: true,
-		},
-	}
-	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	discardLogger := slog.New(slog.DiscardHandler)
 	dummyHTTP := &http.Client{}
-	compositeNotifier := notify.NewCompositeNotifier(testConfig, discardLogger, dummyHTTP)
+	compositeNotifier := notify.NewCompositeNotifier(config.NotificationsConfig{SendVerbose: true}, discardLogger, dummyHTTP)
 	mockClock := clock.NewMockClock(time.Date(2026, 8, 29, 12, 0, 0, 0, time.UTC))
 
 	t.Run("All Engines Succeed", func(subtest *testing.T) {
 		engineA := &MockEngine{name: "EngineA"}
 		engineB := &MockEngine{name: "EngineB"}
 
-		orchestrator := NewOrchestrator(testConfig, discardLogger, compositeNotifier, []Engine{engineA, engineB}, mockClock)
+		orchestrator := NewOrchestrator("TestHost", true, discardLogger, compositeNotifier, []Engine{engineA, engineB}, mockClock)
 
 		res := orchestrator.Run(context.Background())
 		if res.Err != nil || res.ExitCode != 0 || res.PartialOnly {
@@ -78,7 +69,7 @@ func TestOrchestrator_Run(t *testing.T) {
 		engineA := &MockEngine{name: "EngineA", shouldFail: true}
 		engineB := &MockEngine{name: "EngineB"}
 
-		orchestrator := NewOrchestrator(testConfig, discardLogger, compositeNotifier, []Engine{engineA, engineB}, mockClock)
+		orchestrator := NewOrchestrator("TestHost", true, discardLogger, compositeNotifier, []Engine{engineA, engineB}, mockClock)
 
 		res := orchestrator.Run(context.Background())
 		if res.Err == nil || res.ExitCode != 1 || res.PartialOnly {
@@ -92,7 +83,7 @@ func TestOrchestrator_Run(t *testing.T) {
 
 	t.Run("Partial Success Only", func(subtest *testing.T) {
 		engineA := &MockEngine{name: "Restic", err: fakePartialError{code: 3}}
-		orchestrator := NewOrchestrator(testConfig, discardLogger, compositeNotifier, []Engine{engineA}, mockClock)
+		orchestrator := NewOrchestrator("TestHost", true, discardLogger, compositeNotifier, []Engine{engineA}, mockClock)
 
 		res := orchestrator.Run(context.Background())
 		if res.Err == nil || res.ExitCode != 3 || !res.PartialOnly {
@@ -103,7 +94,7 @@ func TestOrchestrator_Run(t *testing.T) {
 	t.Run("Fatal Overrides Partial And Preserves Real Exit Code", func(subtest *testing.T) {
 		engineA := &MockEngine{name: "Restic", err: fakePartialError{code: 3}}
 		engineB := &MockEngine{name: "SSH", err: fmt.Errorf("ssh failed: %w", fakeExitError{code: 255})}
-		orchestrator := NewOrchestrator(testConfig, discardLogger, compositeNotifier, []Engine{engineA, engineB}, mockClock)
+		orchestrator := NewOrchestrator("TestHost", true, discardLogger, compositeNotifier, []Engine{engineA, engineB}, mockClock)
 
 		res := orchestrator.Run(context.Background())
 		if res.Err == nil || res.ExitCode != 255 || res.PartialOnly {

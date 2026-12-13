@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/MagicNeko-Project/catstar-backup/internal/clock"
-	"github.com/MagicNeko-Project/catstar-backup/internal/config"
 	"github.com/MagicNeko-Project/catstar-backup/internal/notify"
 )
 
@@ -29,7 +28,8 @@ type RunResult struct {
 
 // Orchestrator coordinates sequential execution of backup engines.
 type Orchestrator struct {
-	config        *config.Config
+	machineName   string
+	sendVerbose   bool
 	logger        *slog.Logger
 	notifier      *notify.CompositeNotifier
 	engines       []Engine
@@ -38,14 +38,16 @@ type Orchestrator struct {
 
 // NewOrchestrator constructs an orchestrator with configured engines and clock provider.
 func NewOrchestrator(
-	configuration *config.Config,
+	machineName string,
+	sendVerbose bool,
 	logger *slog.Logger,
 	notifier *notify.CompositeNotifier,
 	engines []Engine,
 	clockProvider clock.Provider,
 ) *Orchestrator {
 	return &Orchestrator{
-		config:        configuration,
+		machineName:   machineName,
+		sendVerbose:   sendVerbose,
 		logger:        logger,
 		notifier:      notifier,
 		engines:       engines,
@@ -70,9 +72,9 @@ type exitCodeError interface {
 func (orchestrator *Orchestrator) Run(ctx context.Context) RunResult {
 	orchestrator.logger.Info("Starting backup orchestration")
 
-	if orchestrator.config.Notifications.SendVerbose {
+	if orchestrator.sendVerbose {
 		startTimestamp := orchestrator.clockProvider.Now().Format(time.DateTime)
-		startMessage := fmt.Sprintf("%s 开始备份时间: %s", orchestrator.config.App.MachineName, startTimestamp)
+		startMessage := fmt.Sprintf("%s 开始备份时间: %s", orchestrator.machineName, startTimestamp)
 		orchestrator.notifier.Send(ctx, startMessage)
 	}
 
@@ -86,8 +88,8 @@ func (orchestrator *Orchestrator) Run(ctx context.Context) RunResult {
 
 	for _, engine := range orchestrator.engines {
 		orchestrator.logger.Info("Executing engine", "engine", engine.Name())
-		if orchestrator.config.Notifications.SendVerbose {
-			orchestrator.notifier.Send(ctx, fmt.Sprintf("%s 开始备份 (%s)", orchestrator.config.App.MachineName, engine.Name()))
+		if orchestrator.sendVerbose {
+			orchestrator.notifier.Send(ctx, fmt.Sprintf("%s 开始备份 (%s)", orchestrator.machineName, engine.Name()))
 		}
 
 		if err := engine.Execute(ctx); err != nil {
@@ -122,12 +124,12 @@ func (orchestrator *Orchestrator) Run(ctx context.Context) RunResult {
 		}
 	}
 
-	if orchestrator.config.Notifications.SendVerbose {
+	if orchestrator.sendVerbose {
 		endCtx, cancelEnd := context.WithTimeout(context.WithoutCancel(ctx), defaultEndNotificationTimeout)
 		defer cancelEnd()
 
 		endTimestamp := orchestrator.clockProvider.Now().Format(time.DateTime)
-		endMessage := fmt.Sprintf("%s 结束备份时间: %s", orchestrator.config.App.MachineName, endTimestamp)
+		endMessage := fmt.Sprintf("%s 结束备份时间: %s", orchestrator.machineName, endTimestamp)
 		orchestrator.notifier.Send(endCtx, endMessage)
 	}
 

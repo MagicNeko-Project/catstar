@@ -35,31 +35,31 @@ type CompositeNotifier struct {
 	logger    *slog.Logger
 }
 
-// NewCompositeNotifier builds a composite notifier based on configuration.
-func NewCompositeNotifier(configuration *config.Config, logger *slog.Logger, httpClient HTTPDoer) *CompositeNotifier {
+// NewCompositeNotifier builds a composite notifier based on notification configuration.
+func NewCompositeNotifier(notifications config.NotificationsConfig, logger *slog.Logger, httpClient HTTPDoer) *CompositeNotifier {
 	var notifiers []Notifier
 
-	if configuration.Notifications.Telegram != nil {
+	if notifications.Telegram != nil {
 		notifiers = append(notifiers, &telegramNotifier{
-			token:       configuration.Notifications.Telegram.BotToken,
-			chatID:      configuration.Notifications.Telegram.ChatID,
-			skipSummary: configuration.Notifications.Telegram.SkipSummary,
+			token:       notifications.Telegram.BotToken,
+			chatID:      notifications.Telegram.ChatID,
+			skipSummary: notifications.Telegram.SkipSummary,
 			client:      httpClient,
 		})
 	}
 
-	if configuration.Notifications.Discord != nil {
+	if notifications.Discord != nil {
 		notifiers = append(notifiers, &discordNotifier{
-			webhookURL:  configuration.Notifications.Discord.WebhookURL,
-			username:    configuration.Notifications.Discord.Username,
-			skipSummary: configuration.Notifications.Discord.SkipSummary,
+			webhookURL:  notifications.Discord.WebhookURL,
+			username:    notifications.Discord.Username,
+			skipSummary: notifications.Discord.SkipSummary,
 			client:      httpClient,
 		})
 	}
 
-	if configuration.Notifications.Debug != nil && configuration.Notifications.Debug.Enabled {
+	if notifications.Debug != nil && notifications.Debug.Enabled {
 		notifiers = append(notifiers, &debugNotifier{
-			skipSummary: configuration.Notifications.Debug.SkipSummary,
+			skipSummary: notifications.Debug.SkipSummary,
 			logger:      logger,
 		})
 	}

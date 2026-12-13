@@ -58,8 +58,8 @@ func NewApp(configuration *config.Config, outputStream io.Writer, clockProvider 
 	telemetryHTTPClient := observability.NewHardenedHTTPClient(defaultTelemetryTimeout)
 	notificationHTTPClient := observability.NewHardenedHTTPClient(defaultNotificationTimeout)
 
-	telemetryClient := observability.NewTelemetryClient(configuration, telemetryHTTPClient, secretRedactor)
-	compositeNotifier := notify.NewCompositeNotifier(configuration, logger, notificationHTTPClient)
+	telemetryClient := observability.NewTelemetryClient(configuration.Telemetry, telemetryHTTPClient, secretRedactor)
+	compositeNotifier := notify.NewCompositeNotifier(configuration.Notifications, logger, notificationHTTPClient)
 	commandFactory := strategies.NewDefaultCommandFactory(logger)
 
 	var engines []backup.Engine
@@ -120,7 +120,7 @@ func (app *App) Run(ctx context.Context) int {
 		return 0
 	}
 
-	orchestrator := backup.NewOrchestrator(app.config, app.logger, app.notifier, app.engines, app.clockProvider)
+	orchestrator := backup.NewOrchestrator(app.config.App.MachineName, app.config.Notifications.SendVerbose, app.logger, app.notifier, app.engines, app.clockProvider)
 
 	backupStartTime := app.clockProvider.Now()
 
