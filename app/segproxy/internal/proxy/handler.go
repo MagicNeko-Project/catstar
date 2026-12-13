@@ -585,17 +585,17 @@ func (h *Handler) handleGet(w http.ResponseWriter, r *http.Request, repo string,
 			return
 		}
 
-		// 1. Check local storage paths first.
-		if rec.PinnedLocal {
-			metaPath := h.store.MetaPath(repo, objType, name)
-			if f, err := os.Open(metaPath); err == nil {
+		// 1. Check local storage paths first (prefer staging over pinned meta so mutable config replacements never read stale meta/config).
+		if rec.StagingName != "" {
+			if f, err := os.Open(h.store.StagingPath(rec.StagingName)); err == nil {
 				defer func() { _ = f.Close() }()
 				http.ServeContent(w, r, "", time.Unix(0, 0), f)
 				return
 			}
 		}
-		if rec.StagingName != "" {
-			if f, err := os.Open(h.store.StagingPath(rec.StagingName)); err == nil {
+		if rec.PinnedLocal {
+			metaPath := h.store.MetaPath(repo, objType, name)
+			if f, err := os.Open(metaPath); err == nil {
 				defer func() { _ = f.Close() }()
 				http.ServeContent(w, r, "", time.Unix(0, 0), f)
 				return

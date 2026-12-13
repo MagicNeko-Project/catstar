@@ -154,7 +154,11 @@ func reconcileOrphanStagingFiles(ctx context.Context, st *store.Store, cacheMgr 
 					}
 				} else if format.IsPinnedMetadata(objType) && rec.LiveState == "ACTIVE" {
 					metaPath := st.MetaPath(repo, objType, objName)
-					if _, serr := os.Stat(metaPath); errors.Is(serr, os.ErrNotExist) {
+					if objType == format.TypeConfig {
+						if fileMatchesSHA256(stagingPath, rec.SHA256) && !fileMatchesSHA256(metaPath, rec.SHA256) {
+							_ = linkMetaFile(stagingPath, metaPath)
+						}
+					} else if _, serr := os.Stat(metaPath); errors.Is(serr, os.ErrNotExist) {
 						_ = linkMetaFile(stagingPath, metaPath)
 					}
 				}
@@ -443,6 +447,21 @@ func restoreLatestMetaSnapshot(
 	return restoredMetaSnapshot{}, errors.New("no valid meta snapshot could be restored")
 }
 
+func fileMatchesSHA256(filePath string, expected [32]byte) bool {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return false
+	}
+	var got [32]byte
+	h.Sum(got[:0])
+	return got == expected
+}
+
 func hydrateMissingPinnedMeta(ctx context.Context, st *store.Store, dataRemote remote.RemoteStore, logger *slog.Logger) error {
 	pinned, err := st.ActivePinnedObjects(ctx)
 	if err != nil {
@@ -451,7 +470,16 @@ func hydrateMissingPinnedMeta(ctx context.Context, st *store.Store, dataRemote r
 	for _, rec := range pinned {
 		metaPath := st.MetaPath(rec.Repo, rec.Type, rec.Name)
 		if _, err := os.Stat(metaPath); err == nil {
-			continue
+			if rec.Type != format.TypeConfig || fileMatchesSHA256(metaPath, rec.SHA256) {
+				continue
+			}
+		}
+		if rec.StagingName != "" {
+			stagingPath := st.StagingPath(rec.StagingName)
+			if _, serr := os.Stat(stagingPath); serr == nil {
+				_ = linkMetaFile(stagingPath, metaPath)
+				continue
+			}
 		}
 		if rec.SyncState != "REMOTE" || rec.SegID == "" {
 			continue

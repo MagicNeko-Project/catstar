@@ -1152,3 +1152,75 @@ func TestInflightPartialMetaSelfHealing(t *testing.T) {
 		}
 	})
 }
+
+func TestMutableConfigPinIntegrity(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := newFullMemRemote()
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+
+	c1 := []byte(`{"id":"config-v1"}`)
+	c2 := []byte(`{"id":"config-v2"}`)
+
+	// Flush C1 to remote and pin meta/config = C1.
+	stageTestObject(t, st, sb, format.TypeConfig, c1)
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Delete config (meta/config still holds C1 on disk) and stage C2 WITHOUT updating meta/config.
+	if _, err := st.DeleteObject(ctx, "", format.TypeConfig, "config", time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	stageTestObject(t, st, sb, format.TypeConfig, c2)
+	// Replace meta/config with a separate inode holding stale C1 to simulate linkMetaFile crash/delay.
+	metaPath := st.MetaPath("", format.TypeConfig, "config")
+	_ = os.Remove(metaPath)
+	if err := os.WriteFile(metaPath, c1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Flush must replace stale meta/config with C2.
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(metaPath)
+	if err != nil || !bytes.Equal(got, c2) {
+		t.Fatalf("meta/config after flush = %q err=%v, want %q", got, err, c2)
+	}
+
+	// StartupRecover must replace stale meta/config (C1) with remote C2.
+	if err := os.WriteFile(metaPath, c1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := StartupRecover(ctx, st, rem, rem, cm, sb, nil); err != nil {
+		t.Fatalf("StartupRecover (stale meta/config) failed: %v", err)
+	}
+	got, err = os.ReadFile(metaPath)
+	if err != nil || !bytes.Equal(got, c2) {
+		t.Fatalf("meta/config after StartupRecover = %q err=%v, want %q", got, err, c2)
+	}
+
+	// Missing meta/config + orphan staging file holding stale C1 must NOT link C1.
+	if err := os.Remove(metaPath); err != nil {
+		t.Fatal(err)
+	}
+	orphanStaging := st.StagingPath(formatStagingFilename("", format.TypeConfig, "config"))
+	if err := os.WriteFile(orphanStaging, c1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := StartupRecover(ctx, st, rem, rem, cm, sb, nil); err != nil {
+		t.Fatalf("StartupRecover (orphan config) failed: %v", err)
+	}
+	got, err = os.ReadFile(metaPath)
+	if err != nil || !bytes.Equal(got, c2) {
+		t.Fatalf("meta/config after orphan StartupRecover = %q err=%v, want %q", got, err, c2)
+	}
+}
