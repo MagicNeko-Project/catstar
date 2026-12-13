@@ -155,4 +155,11 @@ func TestInitServeRemotesFreshVsInitializedDegradedStartup(t *testing.T) {
 	if _, err := initServeRemotes(ctx, st, upData, downMeta, cm, sb, logger); err == nil {
 		t.Fatal("expected initServeRemotes to fail closed when meta-remote is down")
 	}
+
+	// 5. Expired probe deadline during HydrateMissingPinnedMetaBestEffort must degrade rather than fail startup.
+	expiredCtx, cancelExpired := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer cancelExpired()
+	if _, _, herr := proxy.HydrateMissingPinnedMetaBestEffort(expiredCtx, st, downData, logger); herr != nil {
+		t.Fatalf("HydrateMissingPinnedMetaBestEffort with expired deadline returned fatal err: %v", herr)
+	}
 }

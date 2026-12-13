@@ -512,7 +512,12 @@ func HydrateMissingPinnedMetaBestEffort(
 	if logger == nil {
 		logger = slog.Default()
 	}
-	pinned, err := st.ActivePinnedObjects(ctx)
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return 0, nil, ctx.Err()
+	}
+	// Detach the local SQLite query from remote probe deadlines so local staging->meta links
+	// still run even if a preceding data-remote probe already timed out.
+	pinned, err := st.ActivePinnedObjects(context.WithoutCancel(ctx))
 	if err != nil {
 		return 0, nil, err
 	}
@@ -537,6 +542,15 @@ func HydrateMissingPinnedMetaBestEffort(
 	for i, rec := range missingRemote {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return unhydrated, firstRemoteErr, ctx.Err()
+		}
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			if firstRemoteErr == nil {
+				firstRemoteErr = ctx.Err()
+			}
+			unhydrated += len(missingRemote) - i
+			logger.Warn("deferred pinned metadata hydration after data-remote probe deadline",
+				"remaining", len(missingRemote)-i, "err", ctx.Err())
+			return unhydrated, firstRemoteErr, nil
 		}
 		metaPath := st.MetaPath(rec.Repo, rec.Type, rec.SHA256)
 		if ferr := fetchAndVerifyToPath(ctx, dataRemote, rec, metaPath); ferr != nil {
