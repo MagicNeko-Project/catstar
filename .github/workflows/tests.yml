@@ -74,6 +74,9 @@ jobs:
       matrix:
         go-version: ["1.27"]
         app: ["app/catstar-backup", "app/rcrypt", "app/segproxy"]
+        include:
+          - app: app/segproxy
+            apt-packages: restic rclone
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -83,6 +86,10 @@ jobs:
         with:
           go-version: ${{ matrix.go-version }}
           cache-dependency-path: ${{ matrix.app }}/go.sum
+
+      - name: Install System Dependencies
+        if: matrix.apt-packages != ''
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ${{ matrix.apt-packages }}
 
       - name: Run Go Unit Tests
         working-directory: ${{ matrix.app }}
