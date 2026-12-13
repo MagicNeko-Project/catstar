@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"sync"
 	"syscall"
 
 	"github.com/MagicNeko-Project/rcrypt/internal/cli"
@@ -46,11 +47,44 @@ func init() {
 	}
 }
 
-func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+// signalContext returns a context canceled on the first matching OS signal.
+// Default OS signal disposition is restored synchronously before ctx is canceled,
+// guaranteeing that a second signal terminates immediately.
+func signalContext(parent context.Context, signals ...os.Signal) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, signals...)
+	done := make(chan struct{})
+	go func() {
+		defer signal.Stop(sigCh)
+		select {
+		case <-sigCh:
+			signal.Stop(sigCh)
+			cancel()
+		case <-parent.Done():
+			cancel()
+		case <-done:
+		}
+	}()
+	var once sync.Once
+	return ctx, func() {
+		once.Do(func() {
+			signal.Stop(sigCh)
+			close(done)
+			cancel()
+		})
+	}
+}
+
+func run() int {
+	ctx, stop := signalContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	verString := fmt.Sprintf("%s (commit: %s, built: %s)", version, gitCommit, buildDate)
 	app := cli.NewDefaultApp(verString)
-	os.Exit(app.Run(ctx, os.Args[1:]))
+	return app.Run(ctx, os.Args[1:])
+}
+
+func main() {
+	os.Exit(run())
 }

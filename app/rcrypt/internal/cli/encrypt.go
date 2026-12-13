@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/MagicNeko-Project/rcrypt/internal/crypt"
 )
@@ -243,16 +242,17 @@ func (a *App) streamTransform(
 		inInfo   os.FileInfo
 	)
 	if useStdin {
-		inReader = a.Stdin
-		if f, ok := a.Stdin.(*os.File); ok {
-			stopDeadline := context.AfterFunc(ctx, func() {
-				_ = f.SetReadDeadline(time.Now())
-			})
-			defer stopDeadline()
-		}
+		var stopIn func()
+		inReader, stopIn = cancelableReader(ctx, a.Stdin)
+		defer stopIn()
 	} else {
-		f, err := os.Open(inputArg)
+		f, err := openFileWithContext(ctx, func() (*os.File, error) {
+			return os.Open(inputArg)
+		})
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return fmt.Errorf("failed to open input %q: %w", inputArg, err)
 		}
 		info, statErr := f.Stat()
@@ -265,13 +265,11 @@ func (a *App) streamTransform(
 			return fmt.Errorf("input path %q is a directory", inputArg)
 		}
 		inFile = f
-		inReader = f
 		inInfo = info
-		stopDeadline := context.AfterFunc(ctx, func() {
-			_ = f.SetReadDeadline(time.Now())
-		})
+		var stopIn func()
+		inReader, stopIn = cancelableReader(ctx, f)
 		defer func() {
-			stopDeadline()
+			stopIn()
 			if inFile != nil {
 				_ = inFile.Close()
 			}
@@ -318,19 +316,24 @@ func (a *App) streamTransform(
 	}
 
 	if toStdout {
-		return copyWithContext(ctx, a.Stdout, transformed)
+		outWriter, stopOut := cancelableWriter(ctx, a.Stdout)
+		defer stopOut()
+		return copyWithContext(ctx, outWriter, transformed)
 	}
 
 	if streamDirect {
-		outFile, err := os.OpenFile(outputPath, os.O_WRONLY, 0)
+		outFile, err := openFileWithContext(ctx, func() (*os.File, error) {
+			return os.OpenFile(outputPath, os.O_WRONLY, 0)
+		})
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return fmt.Errorf("failed to open output %q: %w", outputPath, err)
 		}
-		stopWriteDeadline := context.AfterFunc(ctx, func() {
-			_ = outFile.SetWriteDeadline(time.Now())
-		})
-		copyErr := copyWithContext(ctx, outFile, transformed)
-		stopWriteDeadline()
+		outWriter, stopOut := cancelableWriter(ctx, outFile)
+		copyErr := copyWithContext(ctx, outWriter, transformed)
+		stopOut()
 		closeErr := outFile.Close()
 		if copyErr != nil {
 			return copyErr

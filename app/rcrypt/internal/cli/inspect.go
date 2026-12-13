@@ -22,7 +22,7 @@ Exits with status 0 if the header and framing are valid, or 1 otherwise.
 Flags:
 `
 
-func (a *App) runInspect(_ context.Context, args []string) int {
+func (a *App) runInspect(ctx context.Context, args []string) int {
 	fs := newFlagSet("inspect", a.Stderr)
 	var (
 		mf      magicFlags
@@ -42,6 +42,9 @@ func (a *App) runInspect(_ context.Context, args []string) int {
 	}
 	if fs.Changed("keyfile") && keyfile == "" {
 		return a.fail(errUsage("--keyfile must not be empty"))
+	}
+	if err := ctx.Err(); err != nil {
+		return a.fail(err)
 	}
 
 	var keyfileMagic crypt.Magic
@@ -65,12 +68,21 @@ func (a *App) runInspect(_ context.Context, args []string) int {
 	}
 
 	var (
-		in        io.Reader = a.Stdin
-		totalSize int64     = -1
+		in        io.Reader
+		totalSize int64 = -1
 	)
-	if !useStdin {
-		f, err := os.Open(inputArg)
+	if useStdin {
+		var stopIn func()
+		in, stopIn = cancelableReader(ctx, a.Stdin)
+		defer stopIn()
+	} else {
+		f, err := openFileWithContext(ctx, func() (*os.File, error) {
+			return os.Open(inputArg)
+		})
 		if err != nil {
+			if ctx.Err() != nil {
+				return a.fail(ctx.Err())
+			}
 			return a.fail(fmt.Errorf("failed to open %q: %w", inputArg, err))
 		}
 		defer f.Close()
@@ -78,7 +90,9 @@ func (a *App) runInspect(_ context.Context, args []string) int {
 		if statErr == nil && info.IsDir() {
 			return a.fail(fmt.Errorf("input path %q is a directory", inputArg))
 		}
-		in = f
+		var stopIn func()
+		in, stopIn = cancelableReader(ctx, f)
+		defer stopIn()
 		if statErr == nil && info.Mode().IsRegular() {
 			totalSize = info.Size()
 		}
@@ -86,6 +100,9 @@ func (a *App) runInspect(_ context.Context, args []string) int {
 
 	res, err := crypt.Inspect(in, totalSize, expectedMagic)
 	if err != nil {
+		if ctx.Err() != nil {
+			return a.fail(ctx.Err())
+		}
 		return a.fail(err)
 	}
 
