@@ -514,8 +514,7 @@ func TestSelectStagedBatchSizePackingAndMinGate(t *testing.T) {
 		t.Fatalf("unexpected force flush RSEG order: %+v", force1)
 	}
 
-	// 2. Non-FIFO size packing: skips 500B item that doesn't fit with 600B item and packs 200B item instead,
-	// without pulling dependent index/snapshots while 500B data remains deferred.
+	// 2. Descending-size packing across types skips items exceeding remaining capacity to fill the segment.
 	items2 := []ObjectRecord{
 		rec(format.TypeData, "mid", 500-hdr, 1),
 		rec(format.TypeData, "big", 600-hdr, 2),
@@ -524,22 +523,22 @@ func TestSelectStagedBatchSizePackingAndMinGate(t *testing.T) {
 		rec(format.TypeSnapshots, "snap", 50-hdr, 5),
 	}
 	batch2 := selectStagedBatch(items2, 400, 900)
-	if len(batch2) != 2 || batch2[0].Name != "big" || batch2[1].Name != "fit" {
-		t.Fatalf("batch2 = %+v, want [big, fit] in RSEG order (no dependent index/snap)", batch2)
+	if len(batch2) != 4 || batch2[0].Name != "big" || batch2[1].Name != "fit" || batch2[2].Name != "idx" || batch2[3].Name != "snap" {
+		t.Fatalf("batch2 = %+v, want [big, fit, idx, snap] in RSEG order", batch2)
 	}
 
-	// 3. Deferred index prevents snapshots from flushing ahead of remaining index.
+	// 3. Oversized snapshot flushes solo while remaining smaller items fit in subsequent batch.
 	items3 := []ObjectRecord{
-		rec(format.TypeIndex, "idx-large", 600-hdr, 1),
-		rec(format.TypeIndex, "idx-mid", 500-hdr, 2),
-		rec(format.TypeSnapshots, "snap-small", 50-hdr, 3),
+		rec(format.TypeIndex, "idx-mid", 500-hdr, 1),
+		rec(format.TypeSnapshots, "snap-oversized", 950-hdr, 2),
+		rec(format.TypeData, "data-small", 200-hdr, 3),
 	}
-	batch3 := selectStagedBatch(items3, 0, 800)
-	if len(batch3) != 1 || batch3[0].Name != "idx-large" {
-		t.Fatalf("batch3 = %+v, want [idx-large] without snap-small while idx-mid deferred", batch3)
+	batch3 := selectStagedBatch(items3, 400, 800)
+	if len(batch3) != 1 || batch3[0].Name != "snap-oversized" {
+		t.Fatalf("batch3 = %+v, want solo [snap-oversized]", batch3)
 	}
 
-	// 4. All pre-index fit + partial index fits -> RSEG order preserved.
+	// 4. Multiple object types fitting in one batch preserve canonical RSEG order.
 	items4 := []ObjectRecord{
 		rec(format.TypeSnapshots, "snap", 40-hdr, 5),
 		rec(format.TypeIndex, "idx", 60-hdr, 4),

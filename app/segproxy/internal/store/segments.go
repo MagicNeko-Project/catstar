@@ -172,48 +172,26 @@ func sortRSEGOrder(items []ObjectRecord) {
 	})
 }
 
-// selectStagedBatch packs staged objects largest-first so oversized items flush solo without blocking
-// smaller objects, keeps index/snapshots behind any deferred data/config/keys objects, enforces
-// minSegmentBytes when positive, and returns the batch sorted in canonical RSEG record order.
+// selectStagedBatch packs staged objects purely by descending size up to maxSegmentBytes so
+// oversized items flush solo and smaller items fill remaining room regardless of age or type,
+// enforces minSegmentBytes when positive, and returns the batch sorted in canonical RSEG order.
 func selectStagedBatch(staged []ObjectRecord, minSegmentBytes, maxSegmentBytes int64) []ObjectRecord {
 	if len(staged) == 0 {
 		return nil
 	}
 
-	var preIndex, indexItems, snapshotItems []ObjectRecord
-	for _, rec := range staged {
-		switch rec.Type {
-		case format.TypeIndex:
-			indexItems = append(indexItems, rec)
-		case format.TypeSnapshots:
-			snapshotItems = append(snapshotItems, rec)
-		default:
-			preIndex = append(preIndex, rec)
-		}
-	}
+	sorted := append([]ObjectRecord(nil), staged...)
+	sortBySizeDesc(sorted)
 
-	tiers := [][]ObjectRecord{preIndex, indexItems, snapshotItems}
 	var chosen []ObjectRecord
 	var total int64
-	for _, tier := range tiers {
-		if len(tier) == 0 {
+	for _, rec := range sorted {
+		recSize := int64(format.RSEGHeaderSize) + rec.Size
+		if len(chosen) > 0 && maxSegmentBytes > 0 && recSize > maxSegmentBytes-total {
 			continue
 		}
-		sortBySizeDesc(tier)
-		tierSkipped := false
-		for _, rec := range tier {
-			recSize := int64(format.RSEGHeaderSize) + rec.Size
-			if len(chosen) > 0 && maxSegmentBytes > 0 && recSize > maxSegmentBytes-total {
-				tierSkipped = true
-				continue
-			}
-			chosen = append(chosen, rec)
-			total += recSize
-		}
-		// Never advance to dependent metadata tiers (index, snapshots) if earlier objects remain unbatched.
-		if tierSkipped {
-			break
-		}
+		chosen = append(chosen, rec)
+		total += recSize
 	}
 
 	if len(chosen) == 0 || (minSegmentBytes > 0 && total < minSegmentBytes) {
