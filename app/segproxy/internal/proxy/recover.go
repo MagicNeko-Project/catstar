@@ -139,7 +139,10 @@ func reconcileOrphanStagingFiles(ctx context.Context, st *store.Store, cacheMgr 
 		objType, objName, parsed := parseStagingFilename(name)
 		if parsed {
 			rec, found, lerr := st.LookupObjectAnyState(ctx, objType, objName)
-			if lerr == nil && found && rec.SyncState == "REMOTE" {
+			if lerr != nil {
+				return fmt.Errorf("lookup unreferenced staging file %s: %w", name, lerr)
+			}
+			if found && rec.SyncState == "REMOTE" {
 				if objType == format.TypeData && rec.LiveState == "ACTIVE" {
 					cachePath := st.CachePath(objName)
 					if _, serr := os.Stat(cachePath); errors.Is(serr, os.ErrNotExist) {

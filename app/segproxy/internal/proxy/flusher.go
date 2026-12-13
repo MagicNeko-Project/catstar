@@ -154,7 +154,11 @@ func NewFlusher(cfg FlusherConfig) (*Flusher, error) {
 		triggerCh:         make(chan struct{}, 1),
 		lastActivity:      time.Now(),
 	}
-	if dirty, err := cfg.Store.IsMetaDirty(context.Background()); err == nil && dirty {
+	dirty, err := cfg.Store.IsMetaDirty(context.Background())
+	if err != nil {
+		return nil, fmt.Errorf("read initial meta_dirty state: %w", err)
+	}
+	if dirty {
 		fl.metaDirtyGen = 1
 	}
 	return fl, nil

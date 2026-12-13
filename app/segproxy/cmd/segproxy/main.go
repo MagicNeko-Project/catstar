@@ -185,9 +185,21 @@ func runServe(args []string) int {
 		fmt.Fprintf(os.Stderr, "invalid --segment-size: %v\n", err)
 		return 2
 	}
+	if segSize <= 0 {
+		fmt.Fprintln(os.Stderr, "invalid --segment-size: must be positive")
+		return 2
+	}
 	segMaxSize, err := parseByteSize(cfg.segmentMaxSize)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid --segment-max-size: %v\n", err)
+		return 2
+	}
+	if segMaxSize <= 0 {
+		fmt.Fprintln(os.Stderr, "invalid --segment-max-size: must be positive")
+		return 2
+	}
+	if segMaxSize < segSize {
+		fmt.Fprintf(os.Stderr, "invalid --segment-max-size: must be >= --segment-size\n")
 		return 2
 	}
 	diskCap, err := parseByteSize(cfg.diskCap)
@@ -198,6 +210,22 @@ func runServe(args []string) int {
 	stagingCap, err := parseByteSize(cfg.stagingCap)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid --staging-cap: %v\n", err)
+		return 2
+	}
+	if cfg.flushMaxAge <= 0 {
+		fmt.Fprintln(os.Stderr, "invalid --flush-max-age: must be positive")
+		return 2
+	}
+	if cfg.tombstoneGrace <= 0 {
+		fmt.Fprintln(os.Stderr, "invalid --tombstone-grace: must be positive")
+		return 2
+	}
+	if math.IsNaN(cfg.compactThreshold) || math.IsInf(cfg.compactThreshold, 0) || cfg.compactThreshold <= 0 || cfg.compactThreshold >= 1 {
+		fmt.Fprintf(os.Stderr, "invalid --compact-threshold: must be in (0, 1), got %v\n", cfg.compactThreshold)
+		return 2
+	}
+	if cfg.compactInterval <= 0 {
+		fmt.Fprintln(os.Stderr, "invalid --compact-interval: must be positive")
 		return 2
 	}
 	metaKey, err := store.ReadMetaKeyFile(cfg.metaKeyFile)
@@ -342,7 +370,12 @@ func runServe(args []string) int {
 			logger.Error("listen admin socket failed", "path", cfg.adminSock, "err", err)
 			return 1
 		}
-		_ = os.Chmod(cfg.adminSock, 0o600)
+		if err := os.Chmod(cfg.adminSock, 0o600); err != nil {
+			_ = adminLn.Close()
+			_ = os.Remove(cfg.adminSock)
+			logger.Error("chmod admin socket failed", "path", cfg.adminSock, "err", err)
+			return 1
+		}
 		adminSrv = &http.Server{
 			Handler:           buildAdminMux(st, dataRemote, metaRemote, metaKey, cacheMgr, stagingBudget, flusher, compactor),
 			ReadHeaderTimeout: 10 * time.Second,
@@ -480,8 +513,16 @@ func buildAdminMux(
 		writeJSON(w, report)
 	})
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
-		seq, _ := st.MetaSeq(r.Context())
-		segs, _ := st.ActiveSegments(r.Context())
+		seq, err := st.MetaSeq(r.Context())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		segs, err := st.ActiveSegments(r.Context())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		writeJSON(w, map[string]any{
 			"meta_seq":        seq,
 			"staged_bytes":    staging.Used(),
@@ -653,7 +694,7 @@ func runUndelete(args []string) int {
 		if typeRaw != "" {
 			q.Set("type", typeRaw)
 		}
-		resp, err := client.Post("http://unix/undelete?"+q.Encode(), "", nil)
+		resp, err := postAdmin(ctx, client, "http://unix/undelete?"+q.Encode())
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "admin undelete failed: %v\n", err)
 			return 1
@@ -667,7 +708,10 @@ func runUndelete(args []string) int {
 		var out struct {
 			Revived int64 `json:"revived"`
 		}
-		_ = json.NewDecoder(resp.Body).Decode(&out)
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			fmt.Fprintf(os.Stderr, "decode admin undelete response: %v\n", err)
+			return 1
+		}
 		fmt.Printf("revived %d object(s)\n", out.Revived)
 		if out.Revived > 0 {
 			fmt.Println("hint: if you pruned data/index packs, run 'restic repair index' to rebuild restic indexes")
@@ -759,7 +803,7 @@ func runVerify(args []string) int {
 		q := url.Values{}
 		q.Set("sample", strconv.Itoa(sampleCount))
 		q.Set("sample_percent", strconv.FormatFloat(samplePct, 'f', 4, 64))
-		resp, err := client.Post("http://unix/verify?"+q.Encode(), "", nil)
+		resp, err := postAdmin(ctx, client, "http://unix/verify?"+q.Encode())
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "admin verify failed: %v\n", err)
 			return 1
@@ -834,8 +878,11 @@ func runAdminTrigger(args []string, endpoint string) int {
 		return 2
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	client := unixHTTPClient(adminSock)
-	resp, err := client.Post("http://unix"+endpoint, "", nil)
+	resp, err := postAdmin(ctx, client, "http://unix"+endpoint)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "admin %s failed: %v\n", endpoint, err)
 		return 1
@@ -862,6 +909,14 @@ func buildRemotes(dataURL, metaURL string) (remote.RemoteStore, remote.RemoteSto
 		return nil, nil, fmt.Errorf("meta-remote: %w", err)
 	}
 	return dataRem, metaRem, nil
+}
+
+func postAdmin(ctx context.Context, client *http.Client, rawURL string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	return client.Do(req)
 }
 
 func unixHTTPClient(sockPath string) *http.Client {

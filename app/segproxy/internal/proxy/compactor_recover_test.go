@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -653,5 +654,34 @@ func TestTransientGetRangeDuringInflightRecoveryDoesNotTriggerFence(t *testing.T
 	seq, _ := st.MetaSeq(ctx)
 	if seq != 2 {
 		t.Fatalf("meta_seq after recovery publish = %d, want 2", seq)
+	}
+}
+
+func TestNewCompactorRejectsInvalidConfig(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	rem := newFullMemRemote()
+	sb := NewStagingBudget(16<<20, 0)
+	cm, _ := NewCacheManager(st, 16<<20, sb)
+	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+	pins := NewReaderPins()
+
+	invalid := []CompactorConfig{
+		{Store: st, DataRemote: rem, Flusher: fl, Pins: pins, Staging: sb, TombstoneGrace: -time.Second},
+		{Store: st, DataRemote: rem, Flusher: fl, Pins: pins, Staging: sb, CompactThreshold: -0.1},
+		{Store: st, DataRemote: rem, Flusher: fl, Pins: pins, Staging: sb, CompactThreshold: 1.0},
+		{Store: st, DataRemote: rem, Flusher: fl, Pins: pins, Staging: sb, CompactThreshold: 35},
+		{Store: st, DataRemote: rem, Flusher: fl, Pins: pins, Staging: sb, CompactThreshold: math.NaN()},
+		{Store: st, DataRemote: rem, Flusher: fl, Pins: pins, Staging: sb, CompactThreshold: math.Inf(1)},
+		{Store: st, DataRemote: rem, Flusher: fl, Pins: pins, Staging: sb, CompactThreshold: math.Inf(-1)},
+	}
+	for i, cfg := range invalid {
+		if _, err := NewCompactor(cfg); err == nil {
+			t.Fatalf("case %d: NewCompactor succeeded for invalid config %+v", i, cfg)
+		}
 	}
 }

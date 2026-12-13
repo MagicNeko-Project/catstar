@@ -65,10 +65,10 @@ restic forget --keep-daily 14 --keep-weekly 8 --keep-monthly 12 --prune \
 
 ## Security, Reversible Deletes, and Escape Hatch
 
-- **Reversible `forget` and `forget --prune`:** Client `DELETE` requests mark objects `TOMBSTONED` in SQLite without reclaiming remote bytes until `--tombstone-grace` (default `336h` / 14 days) expires and compaction repacks the segment. To undo a `forget --prune` within the grace window:
+- **Reversible `forget` and `forget --prune`:** Client `DELETE` requests on flushed objects (and pinned metadata) mark rows `TOMBSTONED` in SQLite without reclaiming remote bytes until `--tombstone-grace` (default `336h` / 14 days) expires and compaction repacks the segment. Unflushed `STAGED` `data/` packs deleted before reaching a segment are freed immediately rather than tombstoned. To undo a `forget --prune` within the grace window:
   ```bash
   segproxy undelete --since 24h
-  restic repair index   # rebuilds indexes from local meta/index/ without downloading data/
+  restic repair index   # scans pack headers in data/ (fetches uncached <= 32 MiB packs into cache/)
   ```
 - **Proxy host hardening:** Client machines hold only the restic REST endpoint and htpasswd credentials, never backend storage credentials. Because the proxy host holds delete authority for compaction, harden it like a backup server: enable `--meta-key-file` (32-byte key for `XChaCha20-Poly1305` on `meta-{seq}`), restrict SSH/admin access, set `GOMEMLIMIT=192MiB` in the service unit, and enable provider-side bucket versioning or object lock (WORM retention >= `--tombstone-grace`) where the backend supports it.
 - **Migrating away (`segproxy export`):**

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -72,15 +73,18 @@ func NewCompactor(cfg CompactorConfig) (*Compactor, error) {
 	if segMax <= 0 {
 		segMax = defaultSegmentMaxSize
 	}
-	grace := cfg.TombstoneGrace
-	if grace < 0 {
-		grace = defaultTombstoneGrace
+	if cfg.TombstoneGrace < 0 {
+		return nil, fmt.Errorf("TombstoneGrace must be non-negative, got %v", cfg.TombstoneGrace)
 	}
+	grace := cfg.TombstoneGrace
 	if grace == 0 {
 		grace = defaultTombstoneGrace
 	}
+	if math.IsNaN(cfg.CompactThreshold) || math.IsInf(cfg.CompactThreshold, 0) || cfg.CompactThreshold < 0 || cfg.CompactThreshold >= 1 {
+		return nil, fmt.Errorf("CompactThreshold must be in [0, 1), got %v", cfg.CompactThreshold)
+	}
 	thresh := cfg.CompactThreshold
-	if thresh <= 0 {
+	if thresh == 0 {
 		thresh = defaultCompactThreshold
 	}
 	interval := cfg.CompactInterval

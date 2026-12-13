@@ -892,3 +892,28 @@ func TestHandlerGetReturns503OnRetryExhaustionForActiveObject(t *testing.T) {
 		t.Fatal("expected Retry-After header on 503 response")
 	}
 }
+
+func TestLoadHtpasswdFailFastValidation(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{"empty", "# comment only\n\n"},
+		{"malformed", "alice-no-colon\n"},
+		{"empty_hash", "alice:\n"},
+		{"unsupported_apr1", "alice:$apr1$xyz$hash\n"},
+		{"invalid_sha", "alice:{SHA}not-20-bytes\n"},
+		{"invalid_bcrypt", "alice:$2a$10$truncated\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "htpasswd")
+			if err := os.WriteFile(p, []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := loadHtpasswd(p); err == nil {
+				t.Fatalf("loadHtpasswd(%s) succeeded, want error", tc.name)
+			}
+		})
+	}
+}

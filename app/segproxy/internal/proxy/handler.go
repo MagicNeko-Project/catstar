@@ -898,16 +898,38 @@ func loadHtpasswd(path string) (*htpasswdValidator, error) {
 		return nil, err
 	}
 	users := make(map[string]string)
-	for _, rawLine := range strings.Split(string(data), "\n") {
+	for i, rawLine := range strings.Split(string(data), "\n") {
+		lineNo := i + 1
 		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		idx := strings.IndexByte(line, ':')
 		if idx <= 0 {
-			continue
+			return nil, fmt.Errorf("htpasswd %s:%d: malformed entry", path, lineNo)
 		}
-		users[strings.TrimSpace(line[:idx])] = strings.TrimSpace(line[idx+1:])
+		user := strings.TrimSpace(line[:idx])
+		hashed := strings.TrimSpace(line[idx+1:])
+		if user == "" || hashed == "" {
+			return nil, fmt.Errorf("htpasswd %s:%d: empty username or password hash", path, lineNo)
+		}
+		switch {
+		case strings.HasPrefix(hashed, "{SHA}"):
+			decoded, derr := base64.StdEncoding.DecodeString(hashed[5:])
+			if derr != nil || len(decoded) != sha1.Size {
+				return nil, fmt.Errorf("htpasswd %s:%d: invalid {SHA} hash for user %q", path, lineNo, user)
+			}
+		case strings.HasPrefix(hashed, "$2a$"), strings.HasPrefix(hashed, "$2b$"), strings.HasPrefix(hashed, "$2y$"):
+			if _, berr := bcrypt.Cost([]byte(hashed)); berr != nil {
+				return nil, fmt.Errorf("htpasswd %s:%d: invalid bcrypt hash for user %q: %w", path, lineNo, user, berr)
+			}
+		default:
+			return nil, fmt.Errorf("htpasswd %s:%d: unsupported password hash format for user %q (expected bcrypt or {SHA})", path, lineNo, user)
+		}
+		users[user] = hashed
+	}
+	if len(users) == 0 {
+		return nil, fmt.Errorf("htpasswd %s contains no valid user entries", path)
 	}
 	return &htpasswdValidator{
 		users: users,
