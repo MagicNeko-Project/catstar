@@ -1,0 +1,79 @@
+# Example configuration for netheal
+# Place at /etc/netheal/<instance>.yaml for use with netheal@<instance>.service.
+
+# Optional explicit state file path.
+# Precedence: --state > state_file > $STATE_DIRECTORY/state.json > /var/lib/netheal/state.json
+# state_file: /var/lib/netheal/default/state.json
+
+monitor:
+  interval: 30s          # Probe interval while healthy
+  retry_interval: 5s     # Probe interval while degraded
+  cooldown_interval: 5m  # Probe interval while circuit is open or reboot is deferred by min_gap
+  failure_threshold: 3   # Consecutive failed probe cycles before starting escalation
+  boot_grace: 2m         # Suppress failure counting until kernel uptime reaches this duration
+  quorum: any            # "any", "all", or an integer N (1..len(probes))
+
+probes:
+  - name: cloudflare-tcp
+    type: tcp
+    target: 1.1.1.1:443
+    timeout: 3s
+    family: any          # any | ipv4 | ipv6
+    # interface: eth0    # Optional Linux SO_BINDTODEVICE (requires CAP_NET_RAW)
+
+  - name: cloudflare-dns
+    type: dns
+    domain: one.one.one.one
+    server: 1.1.1.1:53
+    timeout: 3s
+    family: any
+
+  - name: connectivity-http
+    type: http
+    url: https://connectivitycheck.gstatic.com/generate_204
+    method: GET          # GET | HEAD
+    expected_status: 204 # 0 accepts any 2xx; redirects are never followed
+    timeout: 5s
+
+# Ordered recovery escalation ladder. Leave empty for alert-only monitoring.
+actions:
+  - name: restart-networkd
+    type: restart_unit
+    unit: systemd-networkd.service
+    timeout: 30s
+    soak: 30s
+
+  # Example argv-only command (no shell interpolation):
+  # - name: bounce-link
+  #   type: exec
+  #   argv: ["/usr/sbin/ip", "link", "set", "eth0", "up"]
+  #   timeout: 15s
+  #   soak: 20s
+
+  - name: system-reboot
+    type: reboot
+    timeout: 30s
+    soak: 60s
+
+# Protects against unattended reboot loops across restarts and NTP clock jumps.
+reboot_budget:
+  max_reboots: 3
+  window: 1h
+  min_gap: 15m
+
+# Deferred post-mortem notifications persisted across reboots and sent once connectivity returns.
+notifications: []
+  # - name: ops-ntfy
+  #   type: ntfy
+  #   url: https://ntfy.sh
+  #   topic: replace-with-private-topic
+  #   token_file: /etc/netheal/ntfy.token
+  #   timeout: 10s
+  #
+  # - name: ops-webhook
+  #   type: webhook
+  #   url: https://hooks.example.com/netheal
+  #   token_file: /etc/netheal/webhook.token
+  #   headers:
+  #     X-Source: netheal
+  #   timeout: 10s
