@@ -143,15 +143,6 @@ func (b *StagingBudget) Used() int64 {
 
 // Reserve blocks until n bytes fit within staging cap (triggering flusher), or returns ErrStagingFull/ctx.Err().
 func (b *StagingBudget) Reserve(ctx context.Context, n int64, trigger FlusherTrigger) error {
-	return b.reserve(ctx, n, 0, trigger)
-}
-
-// ReserveChunked reserves n additional bytes for a chunked upload already holding alreadyReserved bytes.
-func (b *StagingBudget) ReserveChunked(ctx context.Context, n int64, alreadyReserved int64, trigger FlusherTrigger) error {
-	return b.reserve(ctx, n, alreadyReserved, trigger)
-}
-
-func (b *StagingBudget) reserve(ctx context.Context, n int64, alreadyReserved int64, trigger FlusherTrigger) error {
 	if n <= 0 || b.cap <= 0 {
 		return nil
 	}
@@ -161,8 +152,8 @@ func (b *StagingBudget) reserve(ctx context.Context, n int64, alreadyReserved in
 
 	for {
 		b.mu.Lock()
-		// Allow a single oversized object when staging holds only this upload's bytes.
-		if b.used+n <= b.cap || b.used == alreadyReserved {
+		// Allow a single oversized object when staging is otherwise empty.
+		if b.used+n <= b.cap || b.used == 0 {
 			b.used += n
 			b.mu.Unlock()
 			return nil

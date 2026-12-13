@@ -386,17 +386,23 @@ func (h *Handler) handlePost(w http.ResponseWriter, r *http.Request, objType for
 	}
 
 	var reserved int64
-	if objType == format.TypeData && r.ContentLength > 0 {
-		if err := h.staging.Reserve(r.Context(), r.ContentLength, h.flusher); err != nil {
-			if errors.Is(err, ErrStagingFull) {
-				w.Header().Set("Retry-After", "5")
-				httpError(w, http.StatusServiceUnavailable)
-				return
-			}
-			httpError(w, http.StatusRequestTimeout)
+	if objType == format.TypeData {
+		if r.ContentLength < 0 {
+			httpError(w, http.StatusLengthRequired)
 			return
 		}
-		reserved = r.ContentLength
+		if r.ContentLength > 0 {
+			if err := h.staging.Reserve(r.Context(), r.ContentLength, h.flusher); err != nil {
+				if errors.Is(err, ErrStagingFull) {
+					w.Header().Set("Retry-After", "5")
+					httpError(w, http.StatusServiceUnavailable)
+					return
+				}
+				httpError(w, http.StatusRequestTimeout)
+				return
+			}
+			reserved = r.ContentLength
+		}
 	}
 
 	releaseReserved := func() {
@@ -409,19 +415,7 @@ func (h *Handler) handlePost(w http.ResponseWriter, r *http.Request, objType for
 	tmpPath := filepath.Join(h.store.StagingDir(), ".tmp-"+format.NewULID())
 	verifyHash := objType != format.TypeConfig
 
-	// When Content-Length is unknown on data uploads, reserve incrementally while copying.
-	var body io.Reader = r.Body
-	if objType == format.TypeData && r.ContentLength < 0 {
-		body = &budgetReader{
-			ctx:     r.Context(),
-			r:       r.Body,
-			budget:  h.staging,
-			trigger: h.flusher,
-			total:   &reserved,
-		}
-	}
-
-	digest, size, err := writeVerifiedTempFile(tmpPath, body, name, verifyHash)
+	digest, size, err := writeVerifiedTempFile(tmpPath, r.Body, name, verifyHash)
 	if err != nil {
 		_ = os.Remove(tmpPath)
 		releaseReserved()
@@ -848,9 +842,6 @@ func (h *Handler) writeUploadError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, errHashMismatch), errors.Is(err, io.ErrUnexpectedEOF):
 		httpError(w, http.StatusBadRequest)
-	case errors.Is(err, ErrStagingFull):
-		w.Header().Set("Retry-After", "5")
-		httpError(w, http.StatusServiceUnavailable)
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		httpError(w, http.StatusRequestTimeout)
 	default:
@@ -869,25 +860,6 @@ func httpError(w http.ResponseWriter, code int) {
 
 func subtleEqualHash(a, b []byte) bool {
 	return len(a) == len(b) && subtle.ConstantTimeCompare(a, b) == 1
-}
-
-type budgetReader struct {
-	ctx     context.Context
-	r       io.Reader
-	budget  *StagingBudget
-	trigger FlusherTrigger
-	total   *int64
-}
-
-func (br *budgetReader) Read(p []byte) (int, error) {
-	n, err := br.r.Read(p)
-	if n > 0 {
-		if rerr := br.budget.ReserveChunked(br.ctx, int64(n), *br.total, br.trigger); rerr != nil {
-			return 0, rerr
-		}
-		*br.total += int64(n)
-	}
-	return n, err
 }
 
 type authCacheEntry struct {

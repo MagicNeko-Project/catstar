@@ -647,3 +647,58 @@ func TestCacheManagerLRUEviction(t *testing.T) {
 		t.Fatalf("CacheBytes = %d, want 180", cm.CacheBytes())
 	}
 }
+
+func TestHandlerPostDataRequiresContentLength(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cm, err := NewCacheManager(st, 16<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewHandler(HandlerConfig{
+		Store:       st,
+		DataRemote:  newMemRemote(),
+		Cache:       cm,
+		Staging:     NewStagingBudget(16<<20, 0),
+		Pins:        NewReaderPins(),
+		MinFreeDisk: 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	// Unknown-length (chunked) POST /data/* must fail with 411 Length Required.
+	payload := []byte("chunked-data-pack")
+	sum := sha256.Sum256(payload)
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/data/"+hex.EncodeToString(sum[:]), io.NopCloser(bytes.NewReader(payload)))
+	req.ContentLength = -1
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusLengthRequired {
+		t.Fatalf("chunked POST /data status = %d, want 411", resp.StatusCode)
+	}
+
+	// Metadata uploads with unknown Content-Length remain permitted.
+	snap := []byte("chunked-snapshot")
+	snapSum := sha256.Sum256(snap)
+	snapReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/snapshots/"+hex.EncodeToString(snapSum[:]), io.NopCloser(bytes.NewReader(snap)))
+	snapReq.ContentLength = -1
+	snapResp, err := http.DefaultClient.Do(snapReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = snapResp.Body.Close()
+	if snapResp.StatusCode != http.StatusOK {
+		t.Fatalf("chunked POST /snapshots status = %d, want 200", snapResp.StatusCode)
+	}
+}

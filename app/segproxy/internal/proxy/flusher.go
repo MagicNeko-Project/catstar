@@ -67,6 +67,7 @@ type Flusher struct {
 	logger         *slog.Logger
 
 	opMu      sync.Mutex
+	fenceErr  error
 	triggerCh chan struct{}
 
 	stateMu          sync.Mutex
@@ -75,8 +76,8 @@ type Flusher struct {
 	segsSincePublish int
 	lastActivity     time.Time
 
-	fenced   atomic.Bool
-	pressure atomic.Bool
+	fenceNotified atomic.Bool
+	pressure      atomic.Bool
 }
 
 // NewFlusher constructs a Flusher.
@@ -189,24 +190,28 @@ func (f *Flusher) Run(ctx context.Context) {
 	}
 }
 
+func (f *Flusher) notifyFence(err error) {
+	if errors.Is(err, ErrSplitBrainFence) && f.onFatalFence != nil && f.fenceNotified.CompareAndSwap(false, true) {
+		f.onFatalFence(err)
+	}
+}
+
 func (f *Flusher) flushIfTriggered(ctx context.Context, checkIdle bool) error {
 	f.opMu.Lock()
-	err, fenceErr := f.flushIfTriggeredLocked(ctx, checkIdle)
+	err := f.flushIfTriggeredLocked(ctx, checkIdle)
 	f.opMu.Unlock()
-	if fenceErr != nil && f.onFatalFence != nil {
-		f.onFatalFence(fenceErr)
-	}
+	f.notifyFence(err)
 	return err
 }
 
-func (f *Flusher) flushIfTriggeredLocked(ctx context.Context, checkIdle bool) (error, error) {
-	if f.fenced.Load() {
-		return ErrSplitBrainFence, nil
+func (f *Flusher) flushIfTriggeredLocked(ctx context.Context, checkIdle bool) error {
+	if f.fenceErr != nil {
+		return f.fenceErr
 	}
 
 	totalSegBytes, oldestUnix, hasAny, _, err := f.store.StagedStats(ctx)
 	if err != nil {
-		return err, nil
+		return err
 	}
 
 	needFlush := false
@@ -228,57 +233,53 @@ func (f *Flusher) flushIfTriggeredLocked(ctx context.Context, checkIdle bool) (e
 	if needFlush {
 		highPriMeta, err = f.flushBatchesLocked(ctx, forceAll, false)
 		if err != nil {
-			return err, nil
+			return err
 		}
 	}
 
 	if f.shouldPublishMeta(highPriMeta, checkIdle) {
 		_, _, _, hasMeta, merr := f.store.StagedStats(ctx)
 		if merr != nil {
-			return merr, nil
+			return merr
 		}
 		if hasMeta {
 			if _, ferr := f.flushBatchesLocked(ctx, true, true); ferr != nil {
-				return ferr, nil
+				return ferr
 			}
 		}
 		return f.publishMetaLocked(ctx)
 	}
-	return nil, nil
+	return nil
 }
 
 // FlushAndPublish immediately flushes all staged objects and publishes a meta-{seq} snapshot.
 func (f *Flusher) FlushAndPublish(ctx context.Context) error {
 	f.opMu.Lock()
-	var err, fenceErr error
-	if f.fenced.Load() {
-		err = ErrSplitBrainFence
+	var err error
+	if f.fenceErr != nil {
+		err = f.fenceErr
 	} else if _, err = f.flushBatchesLocked(ctx, true, false); err == nil {
-		err, fenceErr = f.publishMetaLocked(ctx)
+		err = f.publishMetaLocked(ctx)
 	}
 	f.opMu.Unlock()
 
-	if fenceErr != nil && f.onFatalFence != nil {
-		f.onFatalFence(fenceErr)
-	}
+	f.notifyFence(err)
 	return err
 }
 
 // PublishMetaIfDirty flushes any remaining staged metadata and publishes a snapshot if metadata is dirty.
 func (f *Flusher) PublishMetaIfDirty(ctx context.Context) error {
 	f.opMu.Lock()
-	err, fenceErr := f.publishMetaIfDirtyLocked(ctx)
+	err := f.publishMetaIfDirtyLocked(ctx)
 	f.opMu.Unlock()
 
-	if fenceErr != nil && f.onFatalFence != nil {
-		f.onFatalFence(fenceErr)
-	}
+	f.notifyFence(err)
 	return err
 }
 
-func (f *Flusher) publishMetaIfDirtyLocked(ctx context.Context) (error, error) {
-	if f.fenced.Load() {
-		return ErrSplitBrainFence, nil
+func (f *Flusher) publishMetaIfDirtyLocked(ctx context.Context) error {
+	if f.fenceErr != nil {
+		return f.fenceErr
 	}
 
 	f.stateMu.Lock()
@@ -287,21 +288,21 @@ func (f *Flusher) publishMetaIfDirtyLocked(ctx context.Context) (error, error) {
 	if !dirty {
 		dbDirty, derr := f.store.IsMetaDirty(ctx)
 		if derr != nil {
-			return derr, nil
+			return derr
 		}
 		dirty = dbDirty
 	}
 	if !dirty {
-		return nil, nil
+		return nil
 	}
 
 	_, _, _, hasMeta, err := f.store.StagedStats(ctx)
 	if err != nil {
-		return err, nil
+		return err
 	}
 	if hasMeta {
 		if _, ferr := f.flushBatchesLocked(ctx, true, true); ferr != nil {
-			return ferr, nil
+			return ferr
 		}
 	}
 	return f.publishMetaLocked(ctx)
@@ -478,23 +479,23 @@ func (f *Flusher) uploadAndCommitBatch(ctx context.Context, batch []store.Object
 	return hadHighPri, nil
 }
 
-func (f *Flusher) publishMetaLocked(ctx context.Context) (error, error) {
+func (f *Flusher) publishMetaLocked(ctx context.Context) error {
 	localSeq, err := f.store.MetaSeq(ctx)
 	if err != nil {
-		return err, nil
+		return err
 	}
 	inflightSeq, err := f.store.InflightMetaSeq(ctx)
 	if err != nil {
-		return err, nil
+		return err
 	}
 	writerID, err := f.store.WriterID(ctx)
 	if err != nil {
-		return err, nil
+		return err
 	}
 
 	remoteEntries, err := f.listMetaDir(ctx)
 	if err != nil {
-		return fmt.Errorf("fence check list /meta/: %w", err), nil
+		return fmt.Errorf("fence check list /meta/: %w", err)
 	}
 	parsedMeta := ParseMetaEntries(remoteEntries)
 
@@ -505,13 +506,13 @@ func (f *Flusher) publishMetaLocked(ctx context.Context) (error, error) {
 			ownInflight := inflightSeq == remoteMaxSeq && f.allSeqEntriesMatchWriter(ctx, parsedMeta, remoteMaxSeq, writerID)
 			if !ownInflight {
 				fenceErr := fmt.Errorf("%w: remote=%d > local=%d", ErrSplitBrainFence, remoteMaxSeq, localSeq)
-				f.fenced.Store(true)
+				f.fenceErr = fenceErr
 				f.logger.Error("split-brain fence triggered", "err", fenceErr)
-				return fenceErr, fenceErr
+				return fenceErr
 			}
 			// Persist recovered meta_seq before overwriting inflight_meta_seq for the next publish.
 			if err := f.store.AdvanceMetaSeq(ctx, remoteMaxSeq); err != nil {
-				return err, nil
+				return err
 			}
 			localSeq = remoteMaxSeq
 		}
@@ -529,16 +530,16 @@ func (f *Flusher) publishMetaLocked(ctx context.Context) (error, error) {
 	defer func() { _ = os.Remove(tmpSnapPath) }()
 
 	if err := f.store.BeginMetaPublish(ctx, newSeq); err != nil {
-		return err, nil
+		return err
 	}
 	if err := f.store.ExportSnapshot(ctx, tmpSnapPath, remoteFilename, newSeq, f.metaKey); err != nil {
 		_ = f.store.AbortMetaPublish(context.Background())
-		return err, nil
+		return err
 	}
 	info, err := os.Stat(tmpSnapPath)
 	if err != nil {
 		_ = f.store.AbortMetaPublish(context.Background())
-		return err, nil
+		return err
 	}
 
 	// Keep inflight_meta_seq persisted across Put errors in case the server committed the upload before timeout.
@@ -546,14 +547,14 @@ func (f *Flusher) publishMetaLocked(ctx context.Context) (error, error) {
 		return os.Open(tmpSnapPath)
 	})
 	if err != nil {
-		return fmt.Errorf("upload %s: %w", remoteFilename, err), nil
+		return fmt.Errorf("upload %s: %w", remoteFilename, err)
 	}
 
 	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postUploadCommitGrace)
 	defer cancel()
 
 	if err := f.store.CommitMetaPublish(commitCtx, newSeq, time.Now().Unix()); err != nil {
-		return err, nil
+		return err
 	}
 
 	f.stateMu.Lock()
@@ -567,7 +568,7 @@ func (f *Flusher) publishMetaLocked(ctx context.Context) (error, error) {
 		f.logger.Warn("wal_checkpoint after meta publish failed", "err", err)
 	}
 	f.logger.Info("published metadata snapshot", "seq", newSeq, "file", remoteFilename, "bytes", info.Size())
-	return nil, nil
+	return nil
 }
 
 func (f *Flusher) listMetaDir(ctx context.Context) ([]remote.RemoteEntry, error) {

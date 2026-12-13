@@ -271,7 +271,6 @@ func runServe(args []string) int {
 	runCtx, cancelRun := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancelRun()
 
-	var fenceOnce sync.Once
 	var fencedErr error
 	var fencedMu sync.Mutex
 
@@ -286,12 +285,10 @@ func runServe(args []string) int {
 		SegmentMaxSize: segMaxSize,
 		FlushMaxAge:    cfg.flushMaxAge,
 		OnFatalFence: func(err error) {
-			fenceOnce.Do(func() {
-				fencedMu.Lock()
-				fencedErr = err
-				fencedMu.Unlock()
-				cancelRun()
-			})
+			fencedMu.Lock()
+			fencedErr = err
+			fencedMu.Unlock()
+			cancelRun()
 		},
 		Logger: logger,
 	})
