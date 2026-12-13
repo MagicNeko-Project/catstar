@@ -1,37 +1,80 @@
 #compdef git-push-archive
 
-__git_push_archive_remotes() {
-    command git rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 1
-    local raw_remotes
-    raw_remotes="$(command git remote 2>/dev/null)" || return 1
-    if [[ -n "$raw_remotes" ]]; then
-        local -a remote_names
-        remote_names=("${(@f)raw_remotes}")
-        _describe -t remotes 'remote' remote_names
+__git_push_archive_targets() {
+    local -a formatted_targets=()
+    local key url
+    while IFS=' ' read -r key url; do
+        [[ -z $key ]] && continue
+        formatted_targets+=("${${key#push-archive.}%.url}:${url}")
+    done < <(command git config --global --get-regexp '^push-archive\..*\.url$' 2>/dev/null)
+
+    (( ${#formatted_targets} > 0 )) && _describe -t archives 'archive target' formatted_targets
+}
+
+__git_push_archive_targets_or_config() {
+    local -i ret=1
+    if (( CURRENT == 2 )); then
+        local -a subcommands=('config:Manage configured archive targets')
+        _describe -t commands 'command' subcommands && ret=0
     fi
+    __git_push_archive_targets && ret=0
+    return ret
 }
 
 __git_push_archive_branches() {
     command git rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 1
-    local raw_branches
-    raw_branches="$(command git for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null)" || return 1
-    if [[ -n "$raw_branches" ]]; then
-        local -a branch_names
-        branch_names=("${(@f)raw_branches}")
-        _describe -t branches 'branch' branch_names
-    fi
+    local -a branch_names=(
+        ${(@f)"$(command git for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null)"}
+    )
+    (( ${#branch_names} > 0 )) && _describe -t branches 'branch' branch_names
 }
 
 _git-push-archive() {
-    local -a arguments=(
-        '(-p --prefix)'{-p,--prefix}'[Override computed repository path prefix]:prefix:'
-        '(-a --all)'{-a,--all}'[Push all local branches]'
-        '(-h --help)'{-h,--help}'[Display help menu]'
-        '1:destination remote:__git_push_archive_remotes'
-        '*:branch:__git_push_archive_branches'
-    )
+    local context state state_descr line
+    local -A opt_args
+    local -i ret=1
 
-    _arguments -s -S "${arguments[@]}"
+    if (( CURRENT > 2 )) && [[ ${words[2]} == config ]]; then
+        shift words
+        (( CURRENT-- ))
+        _arguments -C \
+            '(-h --help)'{-h,--help}'[Display help menu]' \
+            '1: :->config_cmd' \
+            '*:: :->config_args' && ret=0
+
+        case "$state" in
+            config_cmd)
+                local -a config_commands=(
+                    'list:List configured archive targets'
+                    'set:Save or update an archive target URL'
+                    'delete:Remove a configured archive target'
+                )
+                _describe -t config-commands 'config command' config_commands && ret=0
+                ;;
+            config_args)
+                case "$words[1]" in
+                    set)
+                        _arguments \
+                            '1:archive target:__git_push_archive_targets' \
+                            '2:archive url:' && ret=0
+                        ;;
+                    delete)
+                        _arguments \
+                            '1:archive target:__git_push_archive_targets' && ret=0
+                        ;;
+                esac
+                ;;
+        esac
+        return ret
+    fi
+
+    _arguments -s -S \
+        '(-p --prefix)'{-p,--prefix}'[Override computed repository path prefix]:prefix:' \
+        '(-a --all)'{-a,--all}'[Push all local branches]' \
+        '(-h --help)'{-h,--help}'[Display help menu]' \
+        '1:archive target or config:__git_push_archive_targets_or_config' \
+        '(-a --all)*:branch:__git_push_archive_branches' && ret=0
+    return ret
 }
 
 _git-push-archive "$@"
