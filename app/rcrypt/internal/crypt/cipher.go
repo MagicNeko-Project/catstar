@@ -1,14 +1,11 @@
 package crypt
 
 import (
-	"bytes"
 	"crypto/aes"
 	gocipher "crypto/cipher"
-	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"strings"
 
@@ -17,6 +14,8 @@ import (
 )
 
 const (
+	// DefaultMagic is the standard 8-byte rclone crypt file header magic.
+	DefaultMagic = "RCLONE\x00\x00"
 	// BlockDataSize is the maximum plaintext size per encrypted chunk (64 KiB).
 	BlockDataSize = 64 * 1024
 	// BlockOverhead is the Poly1305 authentication tag size per chunk (16 bytes).
@@ -33,9 +32,6 @@ const (
 )
 
 var (
-	// DefaultMagic is the standard 8-byte rclone crypt file header magic.
-	DefaultMagic = []byte("RCLONE\x00\x00")
-
 	defaultSalt = []byte{
 		0xA8, 0x0D, 0xF4, 0x3A, 0x8F, 0xBD, 0x03, 0x08,
 		0xA7, 0xCA, 0xB8, 0x3E, 0x58, 0x1F, 0x86, 0xB1,
@@ -111,7 +107,7 @@ func (m Magic) Len() int {
 // For 0-byte magic it returns a non-nil empty slice ([]byte{}).
 func (m Magic) Bytes() []byte {
 	if !m.custom {
-		return bytes.Clone(DefaultMagic)
+		return []byte(DefaultMagic)
 	}
 	if len(m.raw) == 0 {
 		return []byte{}
@@ -122,7 +118,7 @@ func (m Magic) Bytes() []byte {
 // Hex returns the lowercase hex encoding of the effective magic bytes.
 func (m Magic) Hex() string {
 	if !m.custom {
-		return hex.EncodeToString(DefaultMagic)
+		return hex.EncodeToString([]byte(DefaultMagic))
 	}
 	return hex.EncodeToString([]byte(m.raw))
 }
@@ -150,7 +146,6 @@ type Cipher struct {
 	dirNameEncrypt bool
 	suffix         string
 	emptyPassword  bool
-	rng            io.Reader
 }
 
 // NewCipher derives keys via scrypt and initializes a Cipher.
@@ -207,7 +202,6 @@ func NewCipher(opts Options) (*Cipher, error) {
 		dirNameEncrypt: dirNameEncrypt,
 		suffix:         suffix,
 		emptyPassword:  opts.Password == "",
-		rng:            rand.Reader,
 	}
 	copy(c.dataKey[:], derived[:32])
 	copy(c.nameKey[:], derived[32:64])
@@ -234,6 +228,16 @@ func ValidateSuffix(s string) error {
 	return err
 }
 
+func hasDisallowedNameByte(s string) bool {
+	for i := range len(s) {
+		b := s[i]
+		if b == '/' || b == '\\' || b == 0 || b < 0x20 || b == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 func normalizeSuffix(s string) (string, error) {
 	if s == "" {
 		return defaultEncryptedSuffix, nil
@@ -241,11 +245,8 @@ func normalizeSuffix(s string) (string, error) {
 	if strings.EqualFold(s, "none") {
 		return "", nil
 	}
-	for i := 0; i < len(s); i++ {
-		b := s[i]
-		if b == '/' || b == '\\' || b == 0 || b < 0x20 || b == 0x7f {
-			return "", fmt.Errorf("invalid suffix %q: contains disallowed character", s)
-		}
+	if hasDisallowedNameByte(s) {
+		return "", fmt.Errorf("invalid suffix %q: contains disallowed character", s)
 	}
 	if !strings.HasPrefix(s, ".") {
 		return "." + s, nil

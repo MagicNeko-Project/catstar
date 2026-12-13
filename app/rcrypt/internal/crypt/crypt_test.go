@@ -33,7 +33,7 @@ func TestNewCipherValidation(t *testing.T) {
 	}
 
 	// Zero value Magic selects DefaultMagic.
-	if cNonEmpty.Magic().IsCustom() || !bytes.Equal(cNonEmpty.Magic().Bytes(), DefaultMagic) || cNonEmpty.Magic().Len() != len(DefaultMagic) {
+	if cNonEmpty.Magic().IsCustom() || !bytes.Equal(cNonEmpty.Magic().Bytes(), []byte(DefaultMagic)) || cNonEmpty.Magic().Len() != len(DefaultMagic) {
 		t.Fatalf("default magic unexpected: %+v", cNonEmpty.Magic())
 	}
 
@@ -396,7 +396,7 @@ func TestStreamFixedNonceKnownAnswer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadAll: %v", err)
 	}
-	if !bytes.HasPrefix(ct, DefaultMagic) {
+	if !bytes.HasPrefix(ct, []byte(DefaultMagic)) {
 		t.Fatalf("missing default magic")
 	}
 	if !bytes.Equal(ct[len(DefaultMagic):len(DefaultMagic)+NonceSize], nonce[:]) {
@@ -421,7 +421,7 @@ func TestStreamCustomMagicLengths(t *testing.T) {
 		{},
 		{0x42},
 		[]byte("CAT!"),
-		DefaultMagic,
+		[]byte(DefaultMagic),
 		bytes.Repeat([]byte{0xAB, 0xCD}, 32),
 		bytes.Repeat([]byte{0x5A}, MaxMagicSize),
 	}
@@ -469,7 +469,7 @@ func TestStreamCustomMagicLengths(t *testing.T) {
 		}
 
 		// Default-magic cipher must reject non-default magic.
-		if !bytes.Equal(rawMagic, DefaultMagic) {
+		if !bytes.Equal(rawMagic, []byte(DefaultMagic)) {
 			if _, err := defC.NewDecryptReader(bytes.NewReader(ct)); !errors.Is(err, ErrBadMagic) {
 				t.Fatalf("magic len=%d default cipher err = %v, want ErrBadMagic", len(rawMagic), err)
 			}

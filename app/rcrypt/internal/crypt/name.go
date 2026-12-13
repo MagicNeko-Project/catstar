@@ -65,11 +65,12 @@ func ParseNameEncoding(s string) (NameEncoding, error) {
 	}
 }
 
+var base32HexNoPadding = base32.HexEncoding.WithPadding(base32.NoPadding)
+
 func encodeNameBytes(enc NameEncoding, raw []byte) string {
 	switch enc {
 	case NameEncodingBase32:
-		s := base32.HexEncoding.EncodeToString(raw)
-		return strings.ToLower(strings.TrimRight(s, "="))
+		return strings.ToLower(base32HexNoPadding.EncodeToString(raw))
 	case NameEncodingBase64:
 		return base64.RawURLEncoding.EncodeToString(raw)
 	case NameEncodingBase32768:
@@ -82,12 +83,7 @@ func encodeNameBytes(enc NameEncoding, raw []byte) string {
 func decodeNameBytes(enc NameEncoding, s string) ([]byte, error) {
 	switch enc {
 	case NameEncodingBase32:
-		if strings.HasSuffix(s, "=") {
-			return nil, fmt.Errorf("%w: unexpected '=' padding", ErrNotEncryptedName)
-		}
-		padLen := (8 - (len(s) % 8)) % 8
-		padded := strings.ToUpper(s) + "========"[:padLen]
-		return base32.HexEncoding.DecodeString(padded)
+		return base32HexNoPadding.DecodeString(strings.ToUpper(s))
 	case NameEncodingBase64:
 		return base64.RawURLEncoding.DecodeString(s)
 	case NameEncodingBase32768:
@@ -378,11 +374,8 @@ func ValidateSafeBaseName(name string) error {
 	if name == "" || name == "." || name == ".." {
 		return fmt.Errorf("%w: %q", ErrUnsafeDecryptedName, name)
 	}
-	for i := 0; i < len(name); i++ {
-		b := name[i]
-		if b == '/' || b == '\\' || b == 0 || b < 0x20 || b == 0x7f {
-			return fmt.Errorf("%w: contains disallowed character in %q", ErrUnsafeDecryptedName, name)
-		}
+	if hasDisallowedNameByte(name) {
+		return fmt.Errorf("%w: contains disallowed character in %q", ErrUnsafeDecryptedName, name)
 	}
 	return nil
 }

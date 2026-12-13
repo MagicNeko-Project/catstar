@@ -25,6 +25,9 @@ type Keyfile struct {
 
 // Validate checks that all optional fields in Keyfile are well-formed.
 func (k *Keyfile) Validate() error {
+	if k == nil {
+		return errors.New("keyfile is nil")
+	}
 	if k.MagicHex != nil {
 		if _, err := crypt.ParseMagicHex(*k.MagicHex); err != nil {
 			return err
@@ -52,7 +55,7 @@ func (k *Keyfile) Validate() error {
 // (DefaultMagic) when MagicHex is omitted/nil. An explicit empty string ("")
 // returns crypt.NoMagic() (0-byte header magic).
 func (k *Keyfile) Magic() (crypt.Magic, error) {
-	if k.MagicHex == nil {
+	if k == nil || k.MagicHex == nil {
 		return crypt.Magic{}, nil
 	}
 	return crypt.ParseMagicHex(*k.MagicHex)

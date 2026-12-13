@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 
 	"github.com/spf13/pflag"
@@ -39,8 +40,7 @@ func errUsagef(format string, args ...any) error {
 
 func (a *App) fail(err error) int {
 	_, _ = fmt.Fprintf(a.Stderr, "error: %v\n", err)
-	var ue *usageError
-	if errors.As(err, &ue) {
+	if _, ok := errors.AsType[*usageError](err); ok {
 		return exitUsage
 	}
 	return exitErr
@@ -115,6 +115,8 @@ func (a *App) readPasswordFromTTY(ctx context.Context, prompt string) (string, e
 	}
 	ch := make(chan result, 1)
 	go func() {
+		// Pin tty until term.ReadPassword returns so GC cannot close fd on cancel.
+		defer runtime.KeepAlive(tty)
 		if ctx.Err() != nil {
 			ch <- result{err: ctx.Err()}
 			return

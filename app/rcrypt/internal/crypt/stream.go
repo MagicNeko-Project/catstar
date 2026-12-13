@@ -2,6 +2,7 @@ package crypt
 
 import (
 	"bytes"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -26,7 +27,7 @@ type EncryptReader struct {
 
 // NewEncryptReader constructs a streaming encrypter over src.
 func (c *Cipher) NewEncryptReader(src io.Reader) (*EncryptReader, error) {
-	nonce, err := readNonce(c.rng)
+	nonce, err := readNonce(rand.Reader)
 	if err != nil {
 		return nil, err
 	}

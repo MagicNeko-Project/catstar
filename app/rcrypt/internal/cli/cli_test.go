@@ -571,14 +571,7 @@ func TestCLIHardeningRegressions(t *testing.T) {
 
 	// dec -N where decrypted basename is "-" in CWD writes file "./-", NOT stdout.
 	subDir := t.TempDir()
-	origWD, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("Getwd: %v", err)
-	}
-	if err := os.Chdir(subDir); err != nil {
-		t.Fatalf("Chdir: %v", err)
-	}
-	defer func() { _ = os.Chdir(origWD) }()
+	t.Chdir(subDir)
 
 	if err := os.WriteFile(filepath.Join(subDir, "-"), []byte("dash-file-body"), 0o600); err != nil {
 		t.Fatalf("WriteFile '-': %v", err)
@@ -634,7 +627,7 @@ func TestZeroByteMagicCLI(t *testing.T) {
 			t.Fatalf("%s: ct len = %d, want %d", w.name, len(ct), wantCTLen)
 		}
 		if i == 0 {
-			firstCT = append([]byte(nil), ct...)
+			firstCT = bytes.Clone(ct)
 		}
 
 		// Decrypt via --no-magic succeeds.
@@ -661,7 +654,7 @@ func TestZeroByteMagicCLI(t *testing.T) {
 	if code := hNoOp.app.Run(context.Background(), []string{"enc", "--no-magic=false"}); code != exitOK {
 		t.Fatalf("enc --no-magic=false failed: %s", hNoOp.stderr.String())
 	}
-	if !bytes.HasPrefix(hNoOp.stdout.Bytes(), crypt.DefaultMagic) {
+	if !bytes.HasPrefix(hNoOp.stdout.Bytes(), []byte(crypt.DefaultMagic)) {
 		t.Fatal("enc --no-magic=false did not use DefaultMagic")
 	}
 	hNoOpEnv := newHarness(map[string]string{"RCRYPT_PASSWORD": "pw", "RCRYPT_SALT": "salt", "RCRYPT_MAGIC": "ENV!"})
