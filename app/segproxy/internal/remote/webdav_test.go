@@ -206,8 +206,31 @@ func TestWebDAVClientEdgeCases(t *testing.T) {
 	}
 }
 
+type countingReadCloser struct {
+	remaining int64
+	readBytes int64
+	closed    bool
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	if c.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := int64(len(p))
+	if n > c.remaining {
+		n = c.remaining
+	}
+	c.remaining -= n
+	c.readBytes += n
+	return int(n), nil
+}
+
+func (c *countingReadCloser) Close() error {
+	c.closed = true
+	return nil
+}
+
 func TestWebDAVClientPropfindParsingAndDrainCap(t *testing.T) {
-	var streamedBytes atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == "PROPFIND":
@@ -246,17 +269,7 @@ func TestWebDAVClientPropfindParsingAndDrainCap(t *testing.T) {
 </D:multistatus>`)
 		case r.Method == http.MethodGet && r.URL.Path == "/huge200":
 			w.WriteHeader(http.StatusOK)
-			chunk := bytes.Repeat([]byte("Z"), 32*1024)
-			for i := 0; i < 64; i++ { // 2 MiB total
-				n, err := w.Write(chunk)
-				streamedBytes.Add(int64(n))
-				if fl, ok := w.(http.Flusher); ok {
-					fl.Flush()
-				}
-				if err != nil {
-					return
-				}
-			}
+			_, _ = w.Write(bytes.Repeat([]byte("Z"), 128*1024))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -280,8 +293,11 @@ func TestWebDAVClientPropfindParsingAndDrainCap(t *testing.T) {
 	if _, err := client.GetRange(ctx, "/huge200", 10, 20); err == nil {
 		t.Fatal("expected error for 200 OK on start>0 range request")
 	}
-	if got := streamedBytes.Load(); got >= 1024*1024 {
-		t.Fatalf("drainAndClose consumed %d bytes on unexpected 200 OK, expected bounded drain", got)
+
+	body := &countingReadCloser{remaining: 4 * 1024 * 1024}
+	drainAndClose(body)
+	if !body.closed || body.readBytes != maxDrainBytes {
+		t.Fatalf("drainAndClose read=%d closed=%v, want read=%d closed=true", body.readBytes, body.closed, maxDrainBytes)
 	}
 }
 
