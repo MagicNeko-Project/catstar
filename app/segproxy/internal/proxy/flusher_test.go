@@ -816,3 +816,218 @@ func TestFlusherExpiredAgeForcesRemainingSmallObjectsWhenOversizedPresent(t *tes
 		t.Fatalf("expected 2 segments ([oversized] + [small]), got %d", len(segs))
 	}
 }
+
+type barrierPutRemote struct {
+	*fullMemRemote
+	entered  chan struct{}
+	release  chan struct{}
+	active   atomic.Int32
+	maxSeen  atomic.Int32
+	failCall atomic.Int32
+	calls    atomic.Int32
+}
+
+func newBarrierPutRemote(buf int) *barrierPutRemote {
+	return &barrierPutRemote{
+		fullMemRemote: newFullMemRemote(),
+		entered:       make(chan struct{}, buf),
+		release:       make(chan struct{}),
+	}
+}
+
+func (b *barrierPutRemote) Put(ctx context.Context, p string, size int64, getBody func() (io.ReadCloser, error)) error {
+	if !strings.HasPrefix(p, "/segments/") {
+		return b.fullMemRemote.Put(ctx, p, size, getBody)
+	}
+	callNum := b.calls.Add(1)
+	cur := b.active.Add(1)
+	for {
+		prev := b.maxSeen.Load()
+		if cur <= prev || b.maxSeen.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer b.active.Add(-1)
+
+	b.entered <- struct{}{}
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	if fc := b.failCall.Load(); fc > 0 && callNum == fc {
+		return errors.New("injected parallel segment PUT failure")
+	}
+	return b.fullMemRemote.Put(ctx, p, size, getBody)
+}
+
+func TestNewFlusherRejectsInvalidConcurrency(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	sb := NewStagingBudget(16<<20, 0)
+	cm, _ := NewCacheManager(st, 16<<20, sb)
+
+	if _, err := NewFlusher(FlusherConfig{
+		Store:            st,
+		DataRemote:       newFullMemRemote(),
+		Cache:            cm,
+		Staging:          sb,
+		FlushConcurrency: -1,
+	}); err == nil {
+		t.Fatal("expected NewFlusher to reject negative FlushConcurrency")
+	}
+}
+
+func TestFlusherParallelSegmentUploadsAndMidFlightTrigger(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := newBarrierPutRemote(4)
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+	fl, err := NewFlusher(FlusherConfig{
+		Store:            st,
+		DataRemote:       rem,
+		Cache:            cm,
+		Staging:          sb,
+		SegmentSize:      500,
+		SegmentMaxSize:   600,
+		FlushConcurrency: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Stage 1 segment initially so worker 1 starts alone.
+	name1 := stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("1"), 500))
+	done := make(chan error, 1)
+	go func() {
+		done <- fl.flushIfTriggered(ctx, false)
+	}()
+
+	select {
+	case <-rem.entered:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for worker 1 to enter Put")
+	}
+
+	// Stage a second segment while worker 1 is mid-PUT and wake triggerCh -> worker 2 must overlap!
+	name2 := stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("2"), 500))
+	fl.Trigger()
+
+	select {
+	case <-rem.entered:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for worker 2 to start concurrently on mid-flight Trigger")
+	}
+
+	if got := rem.maxSeen.Load(); got != 2 {
+		t.Fatalf("max concurrent segment PUTs = %d, want 2", got)
+	}
+
+	close(rem.release)
+	if err := <-done; err != nil {
+		t.Fatalf("parallel flushIfTriggered failed: %v", err)
+	}
+	if sb.Used() != 0 {
+		t.Fatalf("staging budget after parallel flush = %d, want 0", sb.Used())
+	}
+	for _, n := range []string{name1, name2} {
+		rec, ok, _ := st.LookupActiveObject(ctx, format.TypeData, n)
+		if !ok || rec.SyncState != "REMOTE" {
+			t.Fatalf("object %s state = %+v ok=%v, want REMOTE", n, rec, ok)
+		}
+	}
+}
+
+func TestFlusherParallelPartialFailureRevertsAndSingleStepBackoff(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := newBarrierPutRemote(4)
+	rem.failCall.Store(1) // Fail first upload, allow second concurrent upload to succeed.
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+	fl, err := NewFlusher(FlusherConfig{
+		Store:             st,
+		DataRemote:        rem,
+		Cache:             cm,
+		Staging:           sb,
+		SegmentSize:       500,
+		SegmentMaxSize:    600,
+		FlushConcurrency:  2,
+		OutageBackoffBase: 100 * time.Millisecond,
+		OutageBackoffMax:  800 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	n1 := stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("A"), 500))
+	n2 := stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("B"), 500))
+
+	done := make(chan error, 1)
+	go func() {
+		done <- fl.flushIfTriggered(ctx, false)
+	}()
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-rem.entered:
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for worker %d", i+1)
+		}
+	}
+	close(rem.release)
+
+	if err := <-done; err == nil {
+		t.Fatal("expected error from partial parallel upload failure")
+	}
+	if active := rem.active.Load(); active != 0 {
+		t.Fatalf("expected all workers drained on return, active=%d", active)
+	}
+
+	// Exactly one object committed REMOTE and one reverted cleanly to STAGED.
+	var remoteCount, stagedCount int
+	for _, n := range []string{n1, n2} {
+		rec, ok, _ := st.LookupActiveObject(ctx, format.TypeData, n)
+		if !ok {
+			t.Fatalf("missing object %s", n)
+		}
+		switch rec.SyncState {
+		case "REMOTE":
+			remoteCount++
+		case "STAGED":
+			stagedCount++
+		default:
+			t.Fatalf("unexpected sync_state %q for %s", rec.SyncState, n)
+		}
+	}
+	if remoteCount != 1 || stagedCount != 1 {
+		t.Fatalf("states remote=%d staged=%d, want 1 and 1", remoteCount, stagedCount)
+	}
+
+	// Backoff must advance only once (nextBackoff == 2*base == 200ms).
+	fl.opMu.Lock()
+	nextBackoff := fl.nextBackoff
+	fl.opMu.Unlock()
+	if nextBackoff != 200*time.Millisecond {
+		t.Fatalf("nextBackoff = %v, want 200ms (single step)", nextBackoff)
+	}
+}

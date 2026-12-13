@@ -28,6 +28,7 @@ const (
 	defaultMetaPublishSegs   = 16
 	defaultOutageBackoffBase = 15 * time.Second
 	defaultOutageBackoffMax  = 5 * time.Minute
+	defaultFlushConcurrency  = 2
 	keepMetaSnapshotsCount   = 5
 	postUploadCommitGrace    = 30 * time.Second
 )
@@ -46,6 +47,7 @@ type FlusherConfig struct {
 	SegmentSize             int64
 	SegmentMaxSize          int64
 	FlushMaxAge             time.Duration
+	FlushConcurrency        int
 	MetaPublishIdle         time.Duration
 	MetaPublishSegThreshold int
 	OutageBackoffBase       time.Duration
@@ -65,6 +67,7 @@ type Flusher struct {
 	segmentSize       int64
 	segmentMaxSize    int64
 	flushMaxAge       time.Duration
+	flushConcurrency  int
 	metaIdle          time.Duration
 	metaSegThresh     int
 	outageBackoffBase time.Duration
@@ -112,6 +115,13 @@ func NewFlusher(cfg FlusherConfig) (*Flusher, error) {
 	if maxAge <= 0 {
 		maxAge = defaultFlushMaxAge
 	}
+	if cfg.FlushConcurrency < 0 {
+		return nil, fmt.Errorf("FlushConcurrency must be non-negative, got %d", cfg.FlushConcurrency)
+	}
+	concurrency := cfg.FlushConcurrency
+	if concurrency == 0 {
+		concurrency = defaultFlushConcurrency
+	}
 	idle := cfg.MetaPublishIdle
 	if idle <= 0 {
 		idle = defaultMetaPublishIdle
@@ -145,6 +155,7 @@ func NewFlusher(cfg FlusherConfig) (*Flusher, error) {
 		segmentSize:       segSize,
 		segmentMaxSize:    segMax,
 		flushMaxAge:       maxAge,
+		flushConcurrency:  concurrency,
 		metaIdle:          idle,
 		metaSegThresh:     segThresh,
 		outageBackoffBase: backoffBase,
@@ -404,45 +415,95 @@ func (f *Flusher) shouldPublishMeta(highPriMeta bool, checkIdle bool) bool {
 	return false
 }
 
+type flushWorkerResult struct {
+	hadHighPri bool
+	err        error
+}
+
 func (f *Flusher) flushBatchesLocked(ctx context.Context, forceAll bool, metadataOnly bool) (bool, bool, error) {
-	var sawHighPriMeta bool
-	var flushedAny bool
+	var (
+		sawHighPriMeta bool
+		flushedAny     bool
+		firstErr       error
+		pressured      bool
+	)
 
-	minSegBytes := int64(0)
-	if !forceAll && !metadataOnly {
-		minSegBytes = f.segmentSize
-	}
+	doneCh := make(chan flushWorkerResult, f.flushConcurrency)
+	inFlight := 0
 
-	for {
-		if minSegBytes > 0 {
+	claimNext := func() ([]store.ObjectRecord, error) {
+		minSegBytes := int64(0)
+		if !forceAll && !metadataOnly {
+			minSegBytes = f.segmentSize
 			totalSegBytes, _, hasAny, _, err := f.store.StagedStats(ctx)
 			if err != nil {
-				return sawHighPriMeta, flushedAny, err
+				return nil, err
 			}
 			if !hasAny || totalSegBytes < minSegBytes {
-				break
+				return nil, nil
 			}
 		}
+		return f.store.ClaimStagedBatch(ctx, minSegBytes, f.segmentMaxSize, metadataOnly)
+	}
 
-		batch, err := f.store.ClaimStagedBatch(ctx, minSegBytes, f.segmentMaxSize, metadataOnly)
-		if err != nil {
-			return sawHighPriMeta, flushedAny, err
-		}
-		if len(batch) == 0 {
-			break
-		}
-
-		hadHighPri, err := f.uploadAndCommitBatch(ctx, batch)
-		if err != nil {
-			return sawHighPriMeta, flushedAny, err
+	recordResult := func(res flushWorkerResult) {
+		inFlight--
+		if res.err != nil {
+			if firstErr == nil {
+				firstErr = res.err
+			}
+			return
 		}
 		flushedAny = true
-		if hadHighPri {
+		if res.hadHighPri {
 			sawHighPriMeta = true
 		}
 	}
 
-	return sawHighPriMeta, flushedAny, nil
+	for {
+		for inFlight < f.flushConcurrency && firstErr == nil {
+			if err := ctx.Err(); err != nil {
+				firstErr = err
+				break
+			}
+			batch, err := claimNext()
+			if err != nil {
+				firstErr = err
+				break
+			}
+			if len(batch) == 0 {
+				break
+			}
+			inFlight++
+			go func(b []store.ObjectRecord) {
+				hadHighPri, uerr := f.uploadAndCommitBatch(ctx, b)
+				doneCh <- flushWorkerResult{hadHighPri: hadHighPri, err: uerr}
+			}(batch)
+		}
+
+		if inFlight == 0 {
+			break
+		}
+
+		if !forceAll && !metadataOnly && inFlight < f.flushConcurrency && firstErr == nil && ctx.Err() == nil {
+			select {
+			case res := <-doneCh:
+				recordResult(res)
+			case <-f.triggerCh:
+				if f.pressure.Swap(false) {
+					forceAll = true
+					pressured = true
+				}
+			}
+		} else {
+			recordResult(<-doneCh)
+		}
+	}
+
+	if pressured && firstErr != nil {
+		f.pressure.Store(true)
+	}
+	return sawHighPriMeta, flushedAny, firstErr
 }
 
 func (f *Flusher) uploadAndCommitBatch(ctx context.Context, batch []store.ObjectRecord) (bool, error) {
