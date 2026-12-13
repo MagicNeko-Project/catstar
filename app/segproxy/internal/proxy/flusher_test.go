@@ -1117,3 +1117,48 @@ func TestFlusherCommitErrorSignalsRevert(t *testing.T) {
 		t.Fatal("expected needsRevert=true when CommitFlushedSegment fails")
 	}
 }
+
+type delayedPutRemote struct {
+	*fullMemRemote
+	delay time.Duration
+}
+
+func (d *delayedPutRemote) Put(ctx context.Context, remotePath string, size int64, getBody func() (io.ReadCloser, error)) error {
+	if strings.HasPrefix(remotePath, "/segments/") {
+		time.Sleep(d.delay)
+	}
+	return d.fullMemRemote.Put(ctx, remotePath, size, getBody)
+}
+
+func TestFlusherSegmentCreatedAtUsesULIDMintTime(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := &delayedPutRemote{fullMemRemote: newFullMemRemote(), delay: 1100 * time.Millisecond}
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+
+	stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("M"), 128))
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatalf("FlushAndPublish failed: %v", err)
+	}
+	segs, err := st.ActiveSegments(ctx)
+	if err != nil || len(segs) != 1 {
+		t.Fatalf("ActiveSegments = (%d, %v), want 1", len(segs), err)
+	}
+	ulidUnix := func() int64 {
+		ts, err := format.ParseULIDTime(segs[0].SegID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ts.Unix()
+	}()
+	if segs[0].CreatedAt != ulidUnix {
+		t.Fatalf("segments.created_at = %d, want ULID mint time %d", segs[0].CreatedAt, ulidUnix)
+	}
+}

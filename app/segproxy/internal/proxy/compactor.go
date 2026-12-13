@@ -282,7 +282,7 @@ func (c *Compactor) repackCandidates(ctx context.Context, candidates []store.Com
 			SegID:      currOut.segID,
 			TotalBytes: totalSize,
 			State:      "ACTIVE",
-			CreatedAt:  nowUnix,
+			CreatedAt:  segmentCreatedAtUnix(currOut.segID),
 		})
 		currOut = nil
 		return nil

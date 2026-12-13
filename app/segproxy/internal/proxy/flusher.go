@@ -640,8 +640,8 @@ func (f *Flusher) uploadAndCommitBatchCore(ctx context.Context, batch []store.Ob
 	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postUploadCommitGrace)
 	defer cancel()
 
-	nowUnix := time.Now().Unix()
-	outcomes, err := f.store.CommitFlushedSegment(commitCtx, segID, totalBytes, nowUnix, placements)
+	createdAt := segmentCreatedAtUnix(segID)
+	outcomes, err := f.store.CommitFlushedSegment(commitCtx, segID, totalBytes, createdAt, placements)
 	if err != nil {
 		return segID, false, true, fmt.Errorf("commit flushed segment %s: %w", segID, err)
 	}
@@ -703,6 +703,13 @@ func (f *Flusher) uploadAndCommitBatchCore(ctx context.Context, batch []store.Ob
 
 	f.logger.Info("flushed segment", "seg_id", segID, "objects", committedCount, "bytes", totalBytes)
 	return segID, hadHighPri, false, nil
+}
+
+func segmentCreatedAtUnix(segID string) int64 {
+	if ts, err := format.ParseULIDTime(segID); err == nil {
+		return ts.Unix()
+	}
+	return time.Now().Unix()
 }
 
 func (f *Flusher) publishMetaLocked(ctx context.Context, allowSameSeqOwnerMismatch bool) error {
