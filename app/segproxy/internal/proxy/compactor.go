@@ -42,6 +42,7 @@ type CompactorConfig struct {
 	MinSegmentAge    time.Duration
 	DrainDelay       time.Duration
 	OrphanMinAge     time.Duration
+	MinFreeDisk      int64
 	Logger           *slog.Logger
 }
 
@@ -59,6 +60,7 @@ type Compactor struct {
 	minSegmentAge    time.Duration
 	drainDelay       time.Duration
 	orphanMinAge     time.Duration
+	minFreeDisk      int64
 	logger           *slog.Logger
 
 	opMu sync.Mutex
@@ -103,6 +105,13 @@ func NewCompactor(cfg CompactorConfig) (*Compactor, error) {
 	if orphanAge <= 0 {
 		orphanAge = defaultOrphanMinAge
 	}
+	if cfg.MinFreeDisk < 0 {
+		return nil, fmt.Errorf("MinFreeDisk must be non-negative, got %d", cfg.MinFreeDisk)
+	}
+	minFree := cfg.MinFreeDisk
+	if minFree == 0 {
+		minFree = minFreeDiskBytes
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -120,6 +129,7 @@ func NewCompactor(cfg CompactorConfig) (*Compactor, error) {
 		minSegmentAge:    minAge,
 		drainDelay:       drain,
 		orphanMinAge:     orphanAge,
+		minFreeDisk:      minFree,
 		logger:           logger,
 	}, nil
 }
@@ -135,7 +145,11 @@ func (c *Compactor) Run(ctx context.Context) {
 			return
 		case <-ticker.C:
 			if err := c.CompactOnce(ctx); err != nil && !errors.Is(err, context.Canceled) {
-				c.logger.Error("periodic compaction failed", "err", err)
+				if errors.Is(err, ErrInsufficientDisk) {
+					c.logger.Warn("periodic compaction skipped due to low disk headroom", "err", err)
+				} else {
+					c.logger.Error("periodic compaction failed", "err", err)
+				}
 			}
 		}
 	}
@@ -266,6 +280,13 @@ func (c *Compactor) repackCandidates(ctx context.Context, candidates []store.Com
 	}
 
 	openNextOut := func() error {
+		requiredFree := c.segmentMaxSize + c.minFreeDisk
+		if c.minFreeDisk > math.MaxInt64-c.segmentMaxSize {
+			requiredFree = math.MaxInt64
+		}
+		if err := CheckFreeDisk(c.store.DataDir(), requiredFree); err != nil {
+			return fmt.Errorf("compaction scratch headroom check: %w", err)
+		}
 		segID := c.store.NewSegmentID()
 		fp := filepath.Join(c.store.TmpDir(), "compact-"+segID+".seg")
 		f, err := os.OpenFile(fp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)

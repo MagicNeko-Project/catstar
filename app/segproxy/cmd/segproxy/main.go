@@ -126,6 +126,7 @@ type commonConfig struct {
 	flushOnSnapshot  bool
 	diskCap          string
 	stagingCap       string
+	cacheMaxPackSize string
 	tombstoneGrace   time.Duration
 	compactThreshold float64
 	compactInterval  time.Duration
@@ -143,6 +144,7 @@ func defaultCommonConfig() commonConfig {
 		flushMaxAge:      2 * time.Hour,
 		diskCap:          "13.5GiB",
 		stagingCap:       "3.5GiB",
+		cacheMaxPackSize: "32MiB",
 		tombstoneGrace:   336 * time.Hour,
 		compactThreshold: 0.35,
 		compactInterval:  24 * time.Hour,
@@ -166,6 +168,7 @@ func runServe(args []string) int {
 	fs.StringVar(&cfg.listenAddr, "listen", cfg.listenAddr, "Restic REST API listen address")
 	fs.StringVar(&cfg.segmentSize, "segment-size", cfg.segmentSize, "Target staged bytes to trigger flush")
 	fs.StringVar(&cfg.segmentMaxSize, "segment-max-size", cfg.segmentMaxSize, "Maximum bytes per uploaded segment")
+	fs.StringVar(&cfg.cacheMaxPackSize, "cache-max-pack-size", cfg.cacheMaxPackSize, "Maximum data pack size eligible for whole-pack cache coalescing")
 	fs.DurationVar(&cfg.flushMaxAge, "flush-max-age", cfg.flushMaxAge, "Maximum age of staged object before flush")
 	fs.BoolVar(&cfg.flushOnSnapshot, "flush-on-snapshot", cfg.flushOnSnapshot, "Flush and publish synchronously on snapshot upload")
 	fs.DurationVar(&cfg.tombstoneGrace, "tombstone-grace", cfg.tombstoneGrace, "Grace window after DELETE before compaction reclaims bytes")
@@ -210,6 +213,15 @@ func runServe(args []string) int {
 	stagingCap, err := parseByteSize(cfg.stagingCap)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid --staging-cap: %v\n", err)
+		return 2
+	}
+	cacheMaxPackSize, err := parseByteSize(cfg.cacheMaxPackSize)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid --cache-max-pack-size: %v\n", err)
+		return 2
+	}
+	if cacheMaxPackSize <= 0 {
+		fmt.Fprintln(os.Stderr, "invalid --cache-max-pack-size: must be positive")
 		return 2
 	}
 	if cfg.flushMaxAge <= 0 {
@@ -331,15 +343,16 @@ func runServe(args []string) int {
 	}
 
 	handler, err := proxy.NewHandler(proxy.HandlerConfig{
-		Store:           st,
-		DataRemote:      dataRemote,
-		Cache:           cacheMgr,
-		Staging:         stagingBudget,
-		Pins:            pins,
-		Flusher:         flusher,
-		FlushOnSnapshot: cfg.flushOnSnapshot,
-		HtpasswdPath:    cfg.htpasswdPath,
-		Logger:          logger,
+		Store:            st,
+		DataRemote:       dataRemote,
+		Cache:            cacheMgr,
+		Staging:          stagingBudget,
+		Pins:             pins,
+		Flusher:          flusher,
+		FlushOnSnapshot:  cfg.flushOnSnapshot,
+		HtpasswdPath:     cfg.htpasswdPath,
+		CacheMaxPackSize: cacheMaxPackSize,
+		Logger:           logger,
 	})
 	if err != nil {
 		logger.Error("init HTTP handler failed", "err", err)

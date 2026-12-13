@@ -30,40 +30,42 @@ import (
 )
 
 const (
-	mimeTypeAPIV1          = "application/vnd.x.restic.rest.v1"
-	mimeTypeAPIV2          = "application/vnd.x.restic.rest.v2"
-	cacheCoalesceMaxBytes  = 32 << 20 // 32 MiB
-	authCacheTTL           = time.Minute
-	maxSegmentLookupTrials = 4
+	mimeTypeAPIV1                = "application/vnd.x.restic.rest.v1"
+	mimeTypeAPIV2                = "application/vnd.x.restic.rest.v2"
+	defaultCacheCoalesceMaxBytes = 32 << 20 // 32 MiB
+	authCacheTTL                 = time.Minute
+	maxSegmentLookupTrials       = 4
 )
 
 // HandlerConfig configures the restic REST HTTP handler.
 type HandlerConfig struct {
-	Store           *store.Store
-	DataRemote      remote.RemoteStore
-	Cache           *CacheManager
-	Staging         *StagingBudget
-	Pins            *ReaderPins
-	Flusher         FlusherTrigger
-	FlushOnSnapshot bool
-	HtpasswdPath    string
-	MinFreeDisk     int64
-	Logger          *slog.Logger
+	Store            *store.Store
+	DataRemote       remote.RemoteStore
+	Cache            *CacheManager
+	Staging          *StagingBudget
+	Pins             *ReaderPins
+	Flusher          FlusherTrigger
+	FlushOnSnapshot  bool
+	HtpasswdPath     string
+	MinFreeDisk      int64
+	CacheMaxPackSize int64
+	Logger           *slog.Logger
 }
 
 // Handler implements the restic REST Backend API v1/v2.
 type Handler struct {
-	store           *store.Store
-	dataRemote      remote.RemoteStore
-	cache           *CacheManager
-	staging         *StagingBudget
-	pins            *ReaderPins
-	flusher         FlusherTrigger
-	flushOnSnapshot bool
-	minFreeDisk     int64
-	auth            *htpasswdValidator
-	sf              singleflight.Group
-	logger          *slog.Logger
+	store            *store.Store
+	dataRemote       remote.RemoteStore
+	cache            *CacheManager
+	staging          *StagingBudget
+	pins             *ReaderPins
+	flusher          FlusherTrigger
+	flushOnSnapshot  bool
+	minFreeDisk      int64
+	cacheMaxPackSize int64
+	auth             *htpasswdValidator
+	sf               singleflight.Group
+	logger           *slog.Logger
 }
 
 // NewHandler constructs a restic REST HTTP handler.
@@ -79,25 +81,36 @@ func NewHandler(cfg HandlerConfig) (*Handler, error) {
 			return nil, fmt.Errorf("load htpasswd: %w", err)
 		}
 	}
+	if cfg.MinFreeDisk < 0 {
+		return nil, fmt.Errorf("MinFreeDisk must be non-negative, got %d", cfg.MinFreeDisk)
+	}
 	minFree := cfg.MinFreeDisk
-	if minFree <= 0 {
+	if minFree == 0 {
 		minFree = minFreeDiskBytes
+	}
+	if cfg.CacheMaxPackSize < 0 {
+		return nil, fmt.Errorf("CacheMaxPackSize must be non-negative, got %d", cfg.CacheMaxPackSize)
+	}
+	cacheMaxPack := cfg.CacheMaxPackSize
+	if cacheMaxPack == 0 {
+		cacheMaxPack = defaultCacheCoalesceMaxBytes
 	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return &Handler{
-		store:           cfg.Store,
-		dataRemote:      cfg.DataRemote,
-		cache:           cfg.Cache,
-		staging:         cfg.Staging,
-		pins:            cfg.Pins,
-		flusher:         cfg.Flusher,
-		flushOnSnapshot: cfg.FlushOnSnapshot,
-		minFreeDisk:     minFree,
-		auth:            auth,
-		logger:          logger,
+		store:            cfg.Store,
+		dataRemote:       cfg.DataRemote,
+		cache:            cfg.Cache,
+		staging:          cfg.Staging,
+		pins:             cfg.Pins,
+		flusher:          cfg.Flusher,
+		flushOnSnapshot:  cfg.FlushOnSnapshot,
+		minFreeDisk:      minFree,
+		cacheMaxPackSize: cacheMaxPack,
+		auth:             auth,
+		logger:           logger,
 	}, nil
 }
 
@@ -579,7 +592,7 @@ func (h *Handler) serveRemoteObject(w http.ResponseWriter, r *http.Request, rec 
 		return
 	}
 
-	if rec.Size <= cacheCoalesceMaxBytes {
+	if rec.Size <= h.cacheMaxPackSize {
 		h.cache.Pin(rec.Name)
 		defer h.cache.Unpin(rec.Name)
 
@@ -597,7 +610,7 @@ func (h *Handler) serveRemoteObject(w http.ResponseWriter, r *http.Request, rec 
 		return
 	}
 
-	// Large pack (>32 MiB): direct pass-through without populating cache/.
+	// Large pack (> cacheMaxPackSize): direct pass-through without populating cache/.
 	h.serveRemotePassThrough(w, r, rec)
 }
 

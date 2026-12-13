@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
@@ -68,10 +69,15 @@ func NewWebDAVClient(rawURL string, httpClient *http.Client) (*WebDAVClient, err
 
 	if httpClient == nil {
 		transport := &http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			TLSHandshakeTimeout:   30 * time.Second,
 			MaxIdleConns:          32,
 			MaxIdleConnsPerHost:   16,
 			IdleConnTimeout:       90 * time.Second,
-			ResponseHeaderTimeout: 2 * time.Minute,
+			ResponseHeaderTimeout: 10 * time.Minute,
 			ExpectContinueTimeout: 2 * time.Second,
 		}
 		httpClient = &http.Client{Transport: transport}

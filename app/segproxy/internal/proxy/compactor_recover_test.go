@@ -40,11 +40,13 @@ func TestCompactorGraceRetentionDrainPinAndOrphanGC(t *testing.T) {
 		Flusher:          fl,
 		Pins:             pins,
 		Staging:          sb,
+		SegmentMaxSize:   1 << 20,
 		TombstoneGrace:   100 * time.Second,
 		CompactThreshold: 0.50,
 		MinSegmentAge:    time.Millisecond,
 		DrainDelay:       time.Millisecond,
 		OrphanMinAge:     24 * time.Hour,
+		MinFreeDisk:      1024,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -678,10 +680,68 @@ func TestNewCompactorRejectsInvalidConfig(t *testing.T) {
 		{Store: st, DataRemote: rem, Flusher: fl, Pins: pins, Staging: sb, CompactThreshold: math.NaN()},
 		{Store: st, DataRemote: rem, Flusher: fl, Pins: pins, Staging: sb, CompactThreshold: math.Inf(1)},
 		{Store: st, DataRemote: rem, Flusher: fl, Pins: pins, Staging: sb, CompactThreshold: math.Inf(-1)},
+		{Store: st, DataRemote: rem, Flusher: fl, Pins: pins, Staging: sb, MinFreeDisk: -1},
 	}
 	for i, cfg := range invalid {
 		if _, err := NewCompactor(cfg); err == nil {
 			t.Fatalf("case %d: NewCompactor succeeded for invalid config %+v", i, cfg)
 		}
+	}
+}
+
+func TestCompactorAbortsRepackWhenFreeDiskBelowHeadroom(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := newFullMemRemote()
+	sb := NewStagingBudget(16<<20, 0)
+	cm, _ := NewCacheManager(st, 16<<20, sb)
+	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+
+	// Flush 1 live pack + 2 expired packs into one segment so it qualifies for compaction with retained bytes.
+	stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("K"), 100))
+	d1 := stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("A"), 500))
+	d2 := stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("B"), 500))
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	oldTS := time.Now().Add(-500 * time.Hour).Unix()
+	if _, err := st.DeleteObject(ctx, format.TypeData, d1, oldTS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DeleteObject(ctx, format.TypeData, d2, oldTS); err != nil {
+		t.Fatal(err)
+	}
+
+	comp, err := NewCompactor(CompactorConfig{
+		Store:            st,
+		DataRemote:       rem,
+		Flusher:          fl,
+		Pins:             NewReaderPins(),
+		Staging:          sb,
+		SegmentMaxSize:   1 << 20,
+		TombstoneGrace:   100 * time.Hour,
+		CompactThreshold: 0.50,
+		MinSegmentAge:    time.Millisecond,
+		DrainDelay:       time.Millisecond,
+		MinFreeDisk:      1 << 60, // impossible headroom -> must refuse before writing tmp/compact-*.seg
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1100 * time.Millisecond)
+
+	err = comp.CompactOnce(ctx)
+	if !errors.Is(err, ErrInsufficientDisk) {
+		t.Fatalf("CompactOnce with insufficient disk headroom got %v, want ErrInsufficientDisk", err)
+	}
+	entries, _ := os.ReadDir(st.TmpDir())
+	if len(entries) != 0 {
+		t.Fatalf("expected no scratch files created in tmp/, got %d", len(entries))
 	}
 }

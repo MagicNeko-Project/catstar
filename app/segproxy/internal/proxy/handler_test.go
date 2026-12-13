@@ -494,7 +494,7 @@ func TestHandlerLargePackPassThroughAndRange416(t *testing.T) {
 	defer srv.Close()
 
 	// Create a >32 MiB object record in SQLite backed by memRemote (using sparse test slice of 33 MiB).
-	size := int64(cacheCoalesceMaxBytes + 1024)
+	size := int64(defaultCacheCoalesceMaxBytes + 1024)
 	payload := make([]byte, size)
 	copy(payload[100:], []byte("PASS_THROUGH_SLICE"))
 	sum := sha256.Sum256(payload)
@@ -928,5 +928,99 @@ func TestLoadHtpasswdFailFastValidation(t *testing.T) {
 				t.Fatalf("loadHtpasswd(%s) succeeded, want error", tc.name)
 			}
 		})
+	}
+}
+
+func TestHandlerCacheMaxPackSizeBoundary(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := newMemRemote()
+	sb := NewStagingBudget(16<<20, 0)
+	cm, _ := NewCacheManager(st, 16<<20, sb)
+
+	// Negative CacheMaxPackSize or MinFreeDisk must fail fast.
+	if _, err := NewHandler(HandlerConfig{
+		Store: st, DataRemote: rem, Cache: cm, Staging: sb, Pins: NewReaderPins(), CacheMaxPackSize: -1,
+	}); err == nil {
+		t.Fatal("expected error for negative CacheMaxPackSize")
+	}
+	if _, err := NewHandler(HandlerConfig{
+		Store: st, DataRemote: rem, Cache: cm, Staging: sb, Pins: NewReaderPins(), MinFreeDisk: -1,
+	}); err == nil {
+		t.Fatal("expected error for negative MinFreeDisk")
+	}
+
+	h, err := NewHandler(HandlerConfig{
+		Store:            st,
+		DataRemote:       rem,
+		Cache:            cm,
+		Staging:          sb,
+		Pins:             NewReaderPins(),
+		MinFreeDisk:      1024,
+		CacheMaxPackSize: 64,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	ctx := context.Background()
+	small := bytes.Repeat([]byte("S"), 64)
+	large := bytes.Repeat([]byte("L"), 65)
+	for _, payload := range [][]byte{small, large} {
+		sum := sha256.Sum256(payload)
+		name := hex.EncodeToString(sum[:])
+		if _, err := st.UpsertStagedObject(ctx, format.TypeData, name, int64(len(payload)), sum, "data-"+name+".1", 100); err != nil {
+			t.Fatal(err)
+		}
+		batch, _ := st.ClaimStagedBatch(ctx, 1<<20, false)
+		segID := st.NewSegmentID()
+		segBuf := append(make([]byte, 48), payload...)
+		_ = rem.Put(ctx, "/segments/"+segID+".seg", int64(len(segBuf)), func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(segBuf)), nil
+		})
+		if _, err := st.CommitFlushedSegment(ctx, segID, int64(len(segBuf)), 101, []store.FlushedItemPlacement{
+			{Type: format.TypeData, Name: name, Gen: batch[0].Gen, StagingName: batch[0].StagingName, PayloadOffset: 48},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Small pack (== CacheMaxPackSize) populates cache/.
+	smallSum := sha256.Sum256(small)
+	smallName := hex.EncodeToString(smallSum[:])
+	resp, err := http.Get(srv.URL + "/data/" + smallName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotSmall, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(gotSmall, small) {
+		t.Fatalf("small GET = (%d, len=%d)", resp.StatusCode, len(gotSmall))
+	}
+	if _, err := os.Stat(st.CachePath(smallName)); err != nil {
+		t.Fatalf("expected pack == CacheMaxPackSize to be cached: %v", err)
+	}
+
+	// Large pack (> CacheMaxPackSize) passes through without populating cache/.
+	largeSum := sha256.Sum256(large)
+	largeName := hex.EncodeToString(largeSum[:])
+	resp, err = http.Get(srv.URL + "/data/" + largeName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotLarge, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(gotLarge, large) {
+		t.Fatalf("large GET = (%d, len=%d)", resp.StatusCode, len(gotLarge))
+	}
+	if _, err := os.Stat(st.CachePath(largeName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected pack > CacheMaxPackSize to bypass cache/, stat err=%v", err)
 	}
 }
