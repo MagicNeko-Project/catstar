@@ -180,7 +180,7 @@ func TestBootstrapFallbackTailReplayAndRebuildFromSegments(t *testing.T) {
 	// Stage a second pack and flush ONLY the .seg (without publishing meta-2) to simulate tail segment,
 	// AND stage an un-uploaded third pack to verify bootstrap purges STAGED rows.
 	data2Name := stageTestObject(t, st, sb, format.TypeData, []byte("pack-two-tail"))
-	batchTail, _ := st.ClaimStagedBatch(ctx, 1<<20, false)
+	batchTail, _ := st.ClaimStagedBatch(ctx, 0, 1<<20, false)
 	if _, err := fl.uploadAndCommitBatch(ctx, batchTail); err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +293,7 @@ func TestStartupRecoverPromotesOrphanStagingAndEnforcesFence(t *testing.T) {
 	stagingName := "data-" + name + "." + format.NewULID()
 	_ = os.WriteFile(st.StagingPath(stagingName), data, 0o600)
 	_, _ = st.UpsertStagedObject(ctx, format.TypeData, name, int64(len(data)), sum, stagingName, time.Now().Unix())
-	batch, _ := st.ClaimStagedBatch(ctx, 1<<20, false)
+	batch, _ := st.ClaimStagedBatch(ctx, 0, 1<<20, false)
 	// Simulate CommitFlushedSegment succeeded, but process crashed BEFORE os.Rename(staging -> cache)!
 	segID := format.NewULID()
 	_ = rem.Put(ctx, "/segments/"+segID+".seg", 100, func() (io.ReadCloser, error) {

@@ -166,7 +166,7 @@ func runServe(args []string) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	registerRemoteFlags(fs, &cfg)
 	fs.StringVar(&cfg.listenAddr, "listen", cfg.listenAddr, "Restic REST API listen address")
-	fs.StringVar(&cfg.segmentSize, "segment-size", cfg.segmentSize, "Target staged bytes to trigger flush")
+	fs.StringVar(&cfg.segmentSize, "segment-size", cfg.segmentSize, "Minimum segment size to trigger auto-flush")
 	fs.StringVar(&cfg.segmentMaxSize, "segment-max-size", cfg.segmentMaxSize, "Maximum bytes per uploaded segment")
 	fs.StringVar(&cfg.cacheMaxPackSize, "cache-max-pack-size", cfg.cacheMaxPackSize, "Maximum data pack size eligible for whole-pack cache coalescing")
 	fs.DurationVar(&cfg.flushMaxAge, "flush-max-age", cfg.flushMaxAge, "Maximum age of staged object before flush")

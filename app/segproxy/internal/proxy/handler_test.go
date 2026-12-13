@@ -275,7 +275,7 @@ func TestHandlerResticRESTSurfaceAndCache(t *testing.T) {
 	if _, err := st.UpsertStagedObject(ctx, format.TypeData, remoteName, int64(len(remotePack)), remoteSum, "data-"+remoteName+".1", 100); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.ClaimStagedBatch(ctx, 1<<20, false); err != nil {
+	if _, err := st.ClaimStagedBatch(ctx, 0, 1<<20, false); err != nil {
 		t.Fatal(err)
 	}
 	segID := format.NewULID()
@@ -386,7 +386,7 @@ func TestHandlerSingleflightLeaderCancelAndCachePinning(t *testing.T) {
 	if _, err := st.UpsertStagedObject(ctx, format.TypeData, name, int64(len(pack)), sum, "data-"+name+".1", 100); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.ClaimStagedBatch(ctx, 1<<20, false); err != nil {
+	if _, err := st.ClaimStagedBatch(ctx, 0, 1<<20, false); err != nil {
 		t.Fatal(err)
 	}
 	segID := format.NewULID()
@@ -465,7 +465,7 @@ func TestHandlerStagingBudgetNoLeakOnRePostRevertedTombstone(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	batch, err := st.ClaimStagedBatch(ctx, 1<<20, false)
+	batch, err := st.ClaimStagedBatch(ctx, 0, 1<<20, false)
 	if err != nil || len(batch) != 1 {
 		t.Fatal(err)
 	}
@@ -504,7 +504,7 @@ func TestHandlerLargePackPassThroughAndRange416(t *testing.T) {
 	if _, err := st.UpsertStagedObject(ctx, format.TypeData, name, size, sum, "data-"+name+".1", 100); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.ClaimStagedBatch(ctx, size+1024, false); err != nil {
+	if _, err := st.ClaimStagedBatch(ctx, 0, size+1024, false); err != nil {
 		t.Fatal(err)
 	}
 	segID := format.NewULID()
@@ -877,7 +877,7 @@ func TestHandlerGetReturns503OnRetryExhaustionForActiveObject(t *testing.T) {
 	if _, err := st.UpsertStagedObject(ctx, format.TypeData, name, int64(len(payload)), sum, "data-"+name+".1", 100); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.ClaimStagedBatch(ctx, 1<<20, false); err != nil {
+	if _, err := st.ClaimStagedBatch(ctx, 0, 1<<20, false); err != nil {
 		t.Fatal(err)
 	}
 	segID := st.NewSegmentID()
@@ -979,7 +979,7 @@ func TestHandlerCacheMaxPackSizeBoundary(t *testing.T) {
 		if _, err := st.UpsertStagedObject(ctx, format.TypeData, name, int64(len(payload)), sum, "data-"+name+".1", 100); err != nil {
 			t.Fatal(err)
 		}
-		batch, _ := st.ClaimStagedBatch(ctx, 1<<20, false)
+		batch, _ := st.ClaimStagedBatch(ctx, 0, 1<<20, false)
 		segID := st.NewSegmentID()
 		segBuf := append(make([]byte, 48), payload...)
 		_ = rem.Put(ctx, "/segments/"+segID+".seg", int64(len(segBuf)), func() (io.ReadCloser, error) {

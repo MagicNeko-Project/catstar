@@ -70,14 +70,9 @@ type RecoveredSegmentObject struct {
 	PayloadOffset int64
 }
 
-// ClaimStagedBatch selects STAGED objects up to maxSegmentBytes and marks them FLUSHING.
-func (s *Store) ClaimStagedBatch(ctx context.Context, maxSegmentBytes int64, metadataOnly bool) ([]ObjectRecord, error) {
-	return s.ClaimStagedBatchWithMin(ctx, 0, maxSegmentBytes, metadataOnly)
-}
-
-// ClaimStagedBatchWithMin packs STAGED objects by descending size up to maxSegmentBytes, refuses
-// batches smaller than minSegmentBytes, and transitions claimed rows to FLUSHING in RSEG order.
-func (s *Store) ClaimStagedBatchWithMin(ctx context.Context, minSegmentBytes, maxSegmentBytes int64, metadataOnly bool) ([]ObjectRecord, error) {
+// ClaimStagedBatch packs STAGED objects by descending size up to maxSegmentBytes, refuses
+// batches smaller than minSegmentBytes when positive, and transitions claimed rows to FLUSHING in RSEG order.
+func (s *Store) ClaimStagedBatch(ctx context.Context, minSegmentBytes, maxSegmentBytes int64, metadataOnly bool) ([]ObjectRecord, error) {
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err

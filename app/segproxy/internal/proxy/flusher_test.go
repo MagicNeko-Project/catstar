@@ -286,7 +286,7 @@ func TestFlusherUnlinksMidflightTombstonedData(t *testing.T) {
 
 	ctx := context.Background()
 	dataName := stageTestObject(t, st, sb, format.TypeData, []byte("tombstone-midflight"))
-	batch, err := st.ClaimStagedBatch(ctx, 1<<20, false)
+	batch, err := st.ClaimStagedBatch(ctx, 0, 1<<20, false)
 	if err != nil || len(batch) != 1 {
 		t.Fatal(err)
 	}
@@ -321,7 +321,7 @@ func TestFlusherSupersedeWhileFlushingNoBudgetLeak(t *testing.T) {
 
 	// Gen 1 staged & claimed for flush.
 	stageTestObject(t, st, sb, format.TypeData, payload)
-	batch1, err := st.ClaimStagedBatch(ctx, 1<<20, false)
+	batch1, err := st.ClaimStagedBatch(ctx, 0, 1<<20, false)
 	if err != nil || len(batch1) != 1 {
 		t.Fatal(err)
 	}
@@ -363,7 +363,7 @@ func TestFlusherSupersedeWhileFlushingNoBudgetLeak(t *testing.T) {
 	}
 
 	// Test B: repeat with gen=2 claimed & superseded by gen=3, then old batch PUT succeeds!
-	batch2, err := st.ClaimStagedBatch(ctx, 1<<20, false)
+	batch2, err := st.ClaimStagedBatch(ctx, 0, 1<<20, false)
 	if err != nil || len(batch2) != 1 {
 		t.Fatal(err)
 	}
@@ -695,5 +695,124 @@ func TestFlusherOutageBackoffAndExplicitBypass(t *testing.T) {
 	}
 	if !fl.pressure.Load() {
 		t.Fatal("expected pressure flag preserved during backed-off skip")
+	}
+}
+
+func TestFlusherAutoFlushRespectsMinSegmentSizeAndOversizedIsolation(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := newFullMemRemote()
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+
+	fl, err := NewFlusher(FlusherConfig{
+		Store:          st,
+		DataRemote:     rem,
+		Cache:          cm,
+		Staging:        sb,
+		SegmentSize:    1000,
+		SegmentMaxSize: 2000,
+		FlushMaxAge:    2 * time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Stage small data + index + snapshot (< 1000B) AND an oversized 2500B data object.
+	smallName := stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("s"), 200))
+	idxName := stageTestObject(t, st, sb, format.TypeIndex, bytes.Repeat([]byte("i"), 100))
+	snapName := stageTestObject(t, st, sb, format.TypeSnapshots, bytes.Repeat([]byte("n"), 50))
+	overName := stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("O"), 2500))
+
+	// Auto-flush triggers because total > 1000B, flushes ONLY the oversized object solo,
+	// and keeps small data + index + snapshot STAGED (< min SegmentSize=1000B).
+	if err := fl.flushIfTriggered(ctx, false); err != nil {
+		t.Fatalf("auto flushIfTriggered failed: %v", err)
+	}
+	segs, err := rem.List(ctx, "/segments")
+	if err != nil || len(segs) != 1 {
+		t.Fatalf("remote segments = %+v (err=%v), want 1 solo oversized segment", segs, err)
+	}
+	overRec, ok, _ := st.LookupActiveObject(ctx, format.TypeData, overName)
+	if !ok || overRec.SyncState != "REMOTE" {
+		t.Fatalf("oversized object = %+v ok=%v, want REMOTE", overRec, ok)
+	}
+	for _, tc := range []struct {
+		typ  format.ObjectType
+		name string
+	}{
+		{format.TypeData, smallName},
+		{format.TypeIndex, idxName},
+		{format.TypeSnapshots, snapName},
+	} {
+		rec, ok, _ := st.LookupActiveObject(ctx, tc.typ, tc.name)
+		if !ok || rec.SyncState != "STAGED" {
+			t.Fatalf("small item %s/%s = %+v ok=%v, want STAGED", tc.typ, tc.name, rec, ok)
+		}
+	}
+
+	// Stage enough additional data (900B) so small + new + index + snap >= 1000B and <= 2000B -> auto-flushes together!
+	stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("m"), 900))
+	if err := fl.flushIfTriggered(ctx, false); err != nil {
+		t.Fatalf("second auto flushIfTriggered failed: %v", err)
+	}
+	segs, _ = rem.List(ctx, "/segments")
+	if len(segs) != 2 {
+		t.Fatalf("expected 2 segments after accumulating >= SegmentSize, got %d", len(segs))
+	}
+	if rec, ok, _ := st.LookupActiveObject(ctx, format.TypeSnapshots, snapName); !ok || rec.SyncState != "REMOTE" {
+		t.Fatalf("snapshot state = %+v ok=%v, want REMOTE", rec, ok)
+	}
+}
+
+func TestFlusherExpiredAgeForcesRemainingSmallObjectsWhenOversizedPresent(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := newFullMemRemote()
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+
+	fl, err := NewFlusher(FlusherConfig{
+		Store:          st,
+		DataRemote:     rem,
+		Cache:          cm,
+		Staging:        sb,
+		SegmentSize:    1000,
+		SegmentMaxSize: 2000,
+		FlushMaxAge:    10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	smallName := stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("a"), 200))
+	time.Sleep(30 * time.Millisecond)
+	overName := stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("B"), 2500))
+
+	// Idle check sees oldest object past FlushMaxAge AND total >= SegmentSize -> forceAll drains BOTH!
+	if err := fl.flushIfTriggered(ctx, true); err != nil {
+		t.Fatalf("idle flushIfTriggered failed: %v", err)
+	}
+	if rec, ok, _ := st.LookupActiveObject(ctx, format.TypeData, smallName); !ok || rec.SyncState != "REMOTE" {
+		t.Fatalf("smallName = %+v ok=%v, want REMOTE", rec, ok)
+	}
+	if rec, ok, _ := st.LookupActiveObject(ctx, format.TypeData, overName); !ok || rec.SyncState != "REMOTE" {
+		t.Fatalf("overName = %+v ok=%v, want REMOTE", rec, ok)
+	}
+	segs, _ := rem.List(ctx, "/segments")
+	if len(segs) != 2 {
+		t.Fatalf("expected 2 segments ([oversized] + [small]), got %d", len(segs))
 	}
 }

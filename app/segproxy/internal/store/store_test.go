@@ -82,7 +82,7 @@ func TestStoreObjectLifecycleAndDeleteWhileFlushing(t *testing.T) {
 	}
 
 	// Claim batch for flush (moves STAGED -> FLUSHING).
-	batch, err := st.ClaimStagedBatch(ctx, 1024*1024, false)
+	batch, err := st.ClaimStagedBatch(ctx, 0, 1024*1024, false)
 	if err != nil || len(batch) != 2 {
 		t.Fatalf("ClaimStagedBatch = %d, err=%v", len(batch), err)
 	}
@@ -133,7 +133,7 @@ func TestStoreObjectLifecycleAndDeleteWhileFlushing(t *testing.T) {
 	}
 
 	// Flush gen=1 snapshot tombstone to REMOTE and verify Undelete revives it.
-	snapBatch, err := st.ClaimStagedBatch(ctx, 1024*1024, true)
+	snapBatch, err := st.ClaimStagedBatch(ctx, 0, 1024*1024, true)
 	if err != nil || len(snapBatch) != 1 {
 		t.Fatalf("ClaimStagedBatch(meta) = %d, err=%v", len(snapBatch), err)
 	}
@@ -179,7 +179,7 @@ func TestStoreCompactionResurrectionGuardAndRecovery(t *testing.T) {
 		}
 	}
 
-	batch, err := st.ClaimStagedBatch(ctx, 1024*1024, false)
+	batch, err := st.ClaimStagedBatch(ctx, 0, 1024*1024, false)
 	if err != nil || len(batch) != 3 {
 		t.Fatal(err)
 	}
@@ -378,7 +378,7 @@ func TestDurableMetaDirtyAcrossMutationsAndConcurrentPublish(t *testing.T) {
 	if _, err := st.UpsertStagedObject(ctx, format.TypeData, name, 16, d, "data-"+name+".1", 100); err != nil {
 		t.Fatal(err)
 	}
-	batch, err := st.ClaimStagedBatch(ctx, 1<<20, false)
+	batch, err := st.ClaimStagedBatch(ctx, 0, 1<<20, false)
 	if err != nil || len(batch) != 1 {
 		t.Fatalf("ClaimStagedBatch = %d, err=%v", len(batch), err)
 	}
@@ -458,7 +458,7 @@ func TestStoreNewSegmentIDSeededAcrossReopen(t *testing.T) {
 	if _, err := st.UpsertStagedObject(ctx, format.TypeData, name, 15, d, "data-"+name+".1", 100); err != nil {
 		t.Fatal(err)
 	}
-	batch, _ := st.ClaimStagedBatch(ctx, 1<<20, false)
+	batch, _ := st.ClaimStagedBatch(ctx, 0, 1<<20, false)
 	if _, err := st.CommitFlushedSegment(ctx, futureSegID, 63, 101, []FlushedItemPlacement{
 		{Type: format.TypeData, Name: name, Gen: batch[0].Gen, StagingName: batch[0].StagingName, PayloadOffset: 48},
 	}); err != nil {
@@ -571,7 +571,7 @@ func TestSelectStagedBatchSizePackingAndMinGate(t *testing.T) {
 	}
 }
 
-func TestStoreClaimStagedBatchWithMinPersistence(t *testing.T) {
+func TestStoreClaimStagedBatchMinThresholdPersistence(t *testing.T) {
 	ctx := context.Background()
 	st, err := Open(t.TempDir())
 	if err != nil {
@@ -594,7 +594,7 @@ func TestStoreClaimStagedBatchWithMinPersistence(t *testing.T) {
 	}
 
 	// Auto-flush with min=200, max=300 claims ONLY oversized (size 512+48=560) and leaves small STAGED.
-	claimed, err := st.ClaimStagedBatchWithMin(ctx, 200, 300, false)
+	claimed, err := st.ClaimStagedBatch(ctx, 200, 300, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -603,7 +603,7 @@ func TestStoreClaimStagedBatchWithMinPersistence(t *testing.T) {
 	}
 
 	// Second auto-flush refuses small-only batch (< min=200).
-	next, err := st.ClaimStagedBatchWithMin(ctx, 200, 300, false)
+	next, err := st.ClaimStagedBatch(ctx, 200, 300, false)
 	if err != nil || next != nil {
 		t.Fatalf("expected nil on under-min auto-flush, got %+v err=%v", next, err)
 	}

@@ -273,14 +273,11 @@ func (f *Flusher) flushIfTriggeredLocked(ctx context.Context, checkIdle bool) er
 	forceAll := false
 	underPressure := f.pressure.Swap(false)
 	if hasAny {
-		if underPressure {
+		if underPressure || (checkIdle && oldestUnix > 0 && time.Since(time.Unix(oldestUnix, 0)) >= f.flushMaxAge) {
 			needFlush = true
 			forceAll = true
 		} else if totalSegBytes >= f.segmentSize {
 			needFlush = true
-		} else if checkIdle && oldestUnix > 0 && time.Since(time.Unix(oldestUnix, 0)) >= f.flushMaxAge {
-			needFlush = true
-			forceAll = true
 		}
 	}
 
@@ -411,18 +408,23 @@ func (f *Flusher) flushBatchesLocked(ctx context.Context, forceAll bool, metadat
 	var sawHighPriMeta bool
 	var flushedAny bool
 
+	minSegBytes := int64(0)
+	if !forceAll && !metadataOnly {
+		minSegBytes = f.segmentSize
+	}
+
 	for {
-		if !forceAll && !metadataOnly {
+		if minSegBytes > 0 {
 			totalSegBytes, _, hasAny, _, err := f.store.StagedStats(ctx)
 			if err != nil {
 				return sawHighPriMeta, flushedAny, err
 			}
-			if !hasAny || totalSegBytes < f.segmentSize {
+			if !hasAny || totalSegBytes < minSegBytes {
 				break
 			}
 		}
 
-		batch, err := f.store.ClaimStagedBatch(ctx, f.segmentMaxSize, metadataOnly)
+		batch, err := f.store.ClaimStagedBatch(ctx, minSegBytes, f.segmentMaxSize, metadataOnly)
 		if err != nil {
 			return sawHighPriMeta, flushedAny, err
 		}
