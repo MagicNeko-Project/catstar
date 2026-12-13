@@ -583,3 +583,117 @@ func TestFlusherPressureUnblocksBelowSegmentSize(t *testing.T) {
 	}
 	sb.Release(60)
 }
+
+type failingPutRemote struct {
+	*fullMemRemote
+	failPut  atomic.Bool
+	putCalls atomic.Int64
+}
+
+func (r *failingPutRemote) Put(ctx context.Context, path string, size int64, getBody func() (io.ReadCloser, error)) error {
+	r.putCalls.Add(1)
+	if r.failPut.Load() {
+		return errors.New("simulated backend outage")
+	}
+	return r.fullMemRemote.Put(ctx, path, size, getBody)
+}
+
+func TestFlusherOutageBackoffAndExplicitBypass(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := &failingPutRemote{fullMemRemote: newFullMemRemote()}
+	rem.failPut.Store(true)
+	cm, _ := NewCacheManager(st, 16<<20)
+	sb := NewStagingBudget(16<<20, 0)
+
+	fl, err := NewFlusher(FlusherConfig{
+		Store:             st,
+		DataRemote:        rem,
+		Cache:             cm,
+		Staging:           sb,
+		SegmentSize:       10,
+		SegmentMaxSize:    1 << 20,
+		OutageBackoffBase: 120 * time.Millisecond,
+		OutageBackoffMax:  600 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("D"), 64))
+
+	// First background attempt fails and engages backoff.
+	if err := fl.flushIfTriggered(ctx, false); err == nil {
+		t.Fatal("expected first flush during outage to fail")
+	}
+	if calls := rem.putCalls.Load(); calls != 1 {
+		t.Fatalf("putCalls after first failure = %d, want 1", calls)
+	}
+
+	// Immediate subsequent background attempts are skipped while backoff is active.
+	if err := fl.flushIfTriggered(ctx, false); err != nil {
+		t.Fatalf("backed-off flushIfTriggered returned unexpected error: %v", err)
+	}
+	if calls := rem.putCalls.Load(); calls != 1 {
+		t.Fatalf("putCalls during backoff = %d, want 1 (should skip remote)", calls)
+	}
+
+	// Explicit FlushAndPublish bypasses backoff; once backend recovers it flushes and resets backoff.
+	rem.failPut.Store(false)
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatalf("explicit FlushAndPublish after recovery failed: %v", err)
+	}
+	if sb.Used() != 0 {
+		t.Fatalf("staging budget after recovery = %d, want 0", sb.Used())
+	}
+	fl.opMu.Lock()
+	nextBackoff := fl.nextBackoff
+	backoff := fl.backoffUntil
+	fl.opMu.Unlock()
+	if nextBackoff != 0 || !backoff.IsZero() {
+		t.Fatalf("expected backoff reset after success, got nextBackoff=%v backoffUntil=%v", nextBackoff, backoff)
+	}
+
+	// Verify exponential growth up to OutageBackoffMax and pressure flag preservation across outage.
+	rem.failPut.Store(true)
+	stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("E"), 64))
+	fl.TriggerPressure()
+	var prevDelay time.Duration
+	for attempt := 1; attempt <= 5; attempt++ {
+		fl.opMu.Lock()
+		fl.backoffUntil = time.Time{}
+		fl.opMu.Unlock()
+		if err := fl.flushIfTriggered(ctx, false); err == nil {
+			t.Fatalf("expected failure on attempt %d", attempt)
+		}
+		if !fl.pressure.Load() {
+			t.Fatalf("attempt %d: expected pressure flag preserved after failed pressured flush", attempt)
+		}
+		fl.opMu.Lock()
+		delay := time.Until(fl.backoffUntil)
+		fl.opMu.Unlock()
+		if delay > 600*time.Millisecond+20*time.Millisecond {
+			t.Fatalf("attempt %d: backoff %v exceeded cap 600ms", attempt, delay)
+		}
+		if attempt == 2 && delay <= prevDelay {
+			t.Fatalf("expected exponential backoff growth: attempt 1=%v attempt 2=%v", prevDelay, delay)
+		}
+		if attempt >= 4 && delay < 500*time.Millisecond {
+			t.Fatalf("attempt %d: expected backoff capped near 600ms, got %v", attempt, delay)
+		}
+		prevDelay = delay
+	}
+	// Backed-off skip must also preserve pressure flag.
+	if err := fl.flushIfTriggered(ctx, false); err != nil {
+		t.Fatalf("backed-off skip returned unexpected error: %v", err)
+	}
+	if !fl.pressure.Load() {
+		t.Fatal("expected pressure flag preserved during backed-off skip")
+	}
+}

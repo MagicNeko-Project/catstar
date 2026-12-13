@@ -409,7 +409,7 @@ func TestE2EResticPreProductionGates(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "segdata")
 	proc := startSegproxy(t, binPath, dataDir, dav.URL(), keyFile,
 		"--segment-size", "64MiB", "--segment-max-size", "128MiB",
-		"--tombstone-grace", "2s", "--min-segment-age", "1s", "--drain-delay", "1s")
+		"--tombstone-grace", "2s")
 	repoURL := "rest:http://" + proc.listen + "/"
 
 	runRestic(t, repoURL, passFile, resticCache, "init")
@@ -452,7 +452,7 @@ func TestE2EResticPreProductionGates(t *testing.T) {
 	// Restart segproxy, finish clean backup + flush + compact.
 	proc = startSegproxy(t, binPath, dataDir, dav.URL(), keyFile,
 		"--segment-size", "256KiB", "--segment-max-size", "2MiB",
-		"--tombstone-grace", "2s", "--min-segment-age", "1s", "--drain-delay", "1s")
+		"--tombstone-grace", "2s")
 	repoURL = "rest:http://" + proc.listen + "/"
 	runRestic(t, repoURL, passFile, resticCache, "backup", src1)
 	if out, err := exec.Command(binPath, "flush", "--admin-sock", proc.adminSock).CombinedOutput(); err != nil {
@@ -584,7 +584,7 @@ func TestE2EResticPreProductionGates(t *testing.T) {
 	procFuzz := startSegproxy(t, binPath, fuzzDir, davLatent.URL(), keyFile,
 		"--segment-size", "128KiB", "--segment-max-size", "512KiB",
 		"--staging-cap", "256KiB", "--disk-cap", "32MiB",
-		"--tombstone-grace", "1s", "--min-segment-age", "1s", "--drain-delay", "1s")
+		"--tombstone-grace", "1s")
 	fuzzRepo := "rest:http://" + procFuzz.listen + "/"
 	fuzzCache := filepath.Join(t.TempDir(), "rc-fuzz")
 	runRestic(t, fuzzRepo, passFile, fuzzCache, "init")

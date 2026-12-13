@@ -126,11 +126,8 @@ type commonConfig struct {
 	tombstoneGrace   time.Duration
 	compactThreshold float64
 	compactInterval  time.Duration
-	minSegmentAge    time.Duration
-	drainDelay       time.Duration
 	listenAddr       string
 	htpasswdPath     string
-	memoryLimit      string
 }
 
 func defaultCommonConfig() commonConfig {
@@ -140,15 +137,12 @@ func defaultCommonConfig() commonConfig {
 		dataDir:          "/var/lib/segproxy",
 		segmentSize:      "256MiB",
 		segmentMaxSize:   "512MiB",
-		flushMaxAge:      6 * time.Hour,
+		flushMaxAge:      2 * time.Hour,
 		diskCap:          "13.5GiB",
 		stagingCap:       "3.5GiB",
 		tombstoneGrace:   336 * time.Hour,
 		compactThreshold: 0.35,
 		compactInterval:  24 * time.Hour,
-		minSegmentAge:    24 * time.Hour,
-		drainDelay:       1 * time.Hour,
-		memoryLimit:      "192MiB",
 	}
 }
 
@@ -174,22 +168,13 @@ func runServe(args []string) int {
 	fs.DurationVar(&cfg.tombstoneGrace, "tombstone-grace", cfg.tombstoneGrace, "Grace window after DELETE before compaction reclaims bytes")
 	fs.Float64Var(&cfg.compactThreshold, "compact-threshold", cfg.compactThreshold, "Compact ACTIVE segments below retained ratio")
 	fs.DurationVar(&cfg.compactInterval, "compact-interval", cfg.compactInterval, "Interval between compaction sweeps")
-	fs.DurationVar(&cfg.minSegmentAge, "min-segment-age", cfg.minSegmentAge, "Minimum segment age before compaction")
-	fs.DurationVar(&cfg.drainDelay, "drain-delay", cfg.drainDelay, "Wait duration before deleting DRAINING remote segments")
 	fs.StringVar(&cfg.htpasswdPath, "htpasswd", cfg.htpasswdPath, "Optional htpasswd file for Basic Auth")
-	fs.StringVar(&cfg.memoryLimit, "memory-limit", cfg.memoryLimit, "Soft Go memory limit when GOMEMLIMIT is unset")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if cfg.dataRemoteURL == "" {
 		fmt.Fprintln(os.Stderr, "--data-remote is required")
 		return 2
-	}
-
-	if os.Getenv("GOMEMLIMIT") == "" && cfg.memoryLimit != "" {
-		if memBytes, err := parseByteSize(cfg.memoryLimit); err == nil && memBytes > 0 {
-			debug.SetMemoryLimit(memBytes)
-		}
 	}
 
 	segSize, err := parseByteSize(cfg.segmentSize)
@@ -307,8 +292,6 @@ func runServe(args []string) int {
 		TombstoneGrace:   cfg.tombstoneGrace,
 		CompactThreshold: cfg.compactThreshold,
 		CompactInterval:  cfg.compactInterval,
-		MinSegmentAge:    cfg.minSegmentAge,
-		DrainDelay:       cfg.drainDelay,
 		Logger:           logger,
 	})
 	if err != nil {

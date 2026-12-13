@@ -648,6 +648,72 @@ func TestCacheManagerLRUEviction(t *testing.T) {
 	}
 }
 
+func TestCacheManagerNonCacheRefreshTTL(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cm, err := NewCacheManager(st, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm.diskCap = cm.nonCacheDiskBytes() + 200
+	now := time.Now()
+
+	// First Put populates nonCacheBytes cache.
+	if err := os.WriteFile(st.CachePath("a"), bytes.Repeat([]byte("x"), 90), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cm.Put("a", 90, now)
+
+	// Grow non-cache disk usage (tmp/) by 100B (leaving 100B headroom for cache); within TTL Put("b") uses O(1) fast path.
+	if err := os.WriteFile(filepath.Join(st.TmpDir(), "growth.bin"), bytes.Repeat([]byte("y"), 100), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(st.CachePath("b"), bytes.Repeat([]byte("x"), 90), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cm.Put("b", 90, now.Add(time.Second))
+	if cm.CacheBytes() != 180 {
+		t.Fatalf("expected O(1) fast path within TTL without eviction, CacheBytes = %d", cm.CacheBytes())
+	}
+
+	// Expire TTL -> EvictIfNeeded refreshes non-cache disk usage and evicts oldest entry ("a").
+	cm.mu.Lock()
+	cm.nonCacheUpdatedAt = time.Now().Add(-nonCacheRefreshInterval - time.Second)
+	cm.mu.Unlock()
+	cm.EvictIfNeeded()
+
+	if _, err := os.Stat(st.CachePath("a")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected 'a' to be evicted after TTL refresh, stat err=%v", err)
+	}
+	if cm.CacheBytes() != 90 {
+		t.Fatalf("CacheBytes after TTL refresh = %d, want 90", cm.CacheBytes())
+	}
+
+	// PromoteFromStaging transfers bytes from staging/ to cache/ without double-counting nonCacheBytes.
+	stagedPath := st.StagingPath("data-c.1")
+	if err := os.WriteFile(stagedPath, bytes.Repeat([]byte("z"), 80), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cm.mu.Lock()
+	cm.nonCacheUpdatedAt = time.Time{} // force fresh scan including staged file
+	cm.diskCap = cm.nonCacheDiskBytes() + cm.bytes
+	cm.mu.Unlock()
+	cm.EvictIfNeeded()
+
+	if err := os.Rename(stagedPath, st.CachePath("c")); err != nil {
+		t.Fatal(err)
+	}
+	cm.PromoteFromStaging("c", 80, now.Add(2*time.Second))
+	if cm.CacheBytes() != 170 {
+		t.Fatalf("PromoteFromStaging falsely evicted cache entries: CacheBytes = %d, want 170", cm.CacheBytes())
+	}
+}
+
 func TestHandlerPostDataRequiresContentLength(t *testing.T) {
 	dir := t.TempDir()
 	st, err := store.Open(dir)

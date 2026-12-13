@@ -21,13 +21,15 @@ import (
 )
 
 const (
-	defaultSegmentSize     = 256 << 20 // 256 MiB
-	defaultSegmentMaxSize  = 512 << 20 // 512 MiB
-	defaultFlushMaxAge     = 6 * time.Hour
-	defaultMetaPublishIdle = 5 * time.Minute
-	defaultMetaPublishSegs = 16
-	keepMetaSnapshotsCount = 5
-	postUploadCommitGrace  = 30 * time.Second
+	defaultSegmentSize       = 256 << 20 // 256 MiB
+	defaultSegmentMaxSize    = 512 << 20 // 512 MiB
+	defaultFlushMaxAge       = 2 * time.Hour
+	defaultMetaPublishIdle   = 5 * time.Minute
+	defaultMetaPublishSegs   = 16
+	defaultOutageBackoffBase = 15 * time.Second
+	defaultOutageBackoffMax  = 5 * time.Minute
+	keepMetaSnapshotsCount   = 5
+	postUploadCommitGrace    = 30 * time.Second
 )
 
 // ErrSplitBrainFence indicates remote metadata sequence exceeded local state from another writer.
@@ -46,29 +48,35 @@ type FlusherConfig struct {
 	FlushMaxAge             time.Duration
 	MetaPublishIdle         time.Duration
 	MetaPublishSegThreshold int
+	OutageBackoffBase       time.Duration
+	OutageBackoffMax        time.Duration
 	OnFatalFence            func(error)
 	Logger                  *slog.Logger
 }
 
 // Flusher batches STAGED objects into immutable remote .seg files and publishes meta-{seq} snapshots.
 type Flusher struct {
-	store          *store.Store
-	dataRemote     remote.RemoteStore
-	metaRemote     remote.RemoteStore
-	cache          *CacheManager
-	staging        *StagingBudget
-	metaKey        []byte
-	segmentSize    int64
-	segmentMaxSize int64
-	flushMaxAge    time.Duration
-	metaIdle       time.Duration
-	metaSegThresh  int
-	onFatalFence   func(error)
-	logger         *slog.Logger
+	store             *store.Store
+	dataRemote        remote.RemoteStore
+	metaRemote        remote.RemoteStore
+	cache             *CacheManager
+	staging           *StagingBudget
+	metaKey           []byte
+	segmentSize       int64
+	segmentMaxSize    int64
+	flushMaxAge       time.Duration
+	metaIdle          time.Duration
+	metaSegThresh     int
+	outageBackoffBase time.Duration
+	outageBackoffMax  time.Duration
+	onFatalFence      func(error)
+	logger            *slog.Logger
 
-	opMu      sync.Mutex
-	fenceErr  error
-	triggerCh chan struct{}
+	opMu         sync.Mutex
+	fenceErr     error
+	nextBackoff  time.Duration
+	backoffUntil time.Time
+	triggerCh    chan struct{}
 
 	stateMu          sync.Mutex
 	metaDirtyGen     uint64
@@ -112,26 +120,39 @@ func NewFlusher(cfg FlusherConfig) (*Flusher, error) {
 	if segThresh <= 0 {
 		segThresh = defaultMetaPublishSegs
 	}
+	backoffBase := cfg.OutageBackoffBase
+	if backoffBase <= 0 {
+		backoffBase = defaultOutageBackoffBase
+	}
+	backoffMax := cfg.OutageBackoffMax
+	if backoffMax <= 0 {
+		backoffMax = defaultOutageBackoffMax
+	}
+	if backoffMax < backoffBase {
+		backoffMax = backoffBase
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
 	fl := &Flusher{
-		store:          cfg.Store,
-		dataRemote:     cfg.DataRemote,
-		metaRemote:     metaRemote,
-		cache:          cfg.Cache,
-		staging:        cfg.Staging,
-		metaKey:        append([]byte(nil), cfg.MetaKey...),
-		segmentSize:    segSize,
-		segmentMaxSize: segMax,
-		flushMaxAge:    maxAge,
-		metaIdle:       idle,
-		metaSegThresh:  segThresh,
-		onFatalFence:   cfg.OnFatalFence,
-		logger:         logger,
-		triggerCh:      make(chan struct{}, 1),
-		lastActivity:   time.Now(),
+		store:             cfg.Store,
+		dataRemote:        cfg.DataRemote,
+		metaRemote:        metaRemote,
+		cache:             cfg.Cache,
+		staging:           cfg.Staging,
+		metaKey:           append([]byte(nil), cfg.MetaKey...),
+		segmentSize:       segSize,
+		segmentMaxSize:    segMax,
+		flushMaxAge:       maxAge,
+		metaIdle:          idle,
+		metaSegThresh:     segThresh,
+		outageBackoffBase: backoffBase,
+		outageBackoffMax:  backoffMax,
+		onFatalFence:      cfg.OnFatalFence,
+		logger:            logger,
+		triggerCh:         make(chan struct{}, 1),
+		lastActivity:      time.Now(),
 	}
 	if dirty, err := cfg.Store.IsMetaDirty(context.Background()); err == nil && dirty {
 		fl.metaDirtyGen = 1
@@ -170,6 +191,9 @@ func (f *Flusher) Run(ctx context.Context) {
 	if f.metaIdle/4 < pollInterval {
 		pollInterval = max(50*time.Millisecond, f.metaIdle/4)
 	}
+	if f.outageBackoffBase < pollInterval {
+		pollInterval = max(10*time.Millisecond, f.outageBackoffBase)
+	}
 
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
@@ -204,9 +228,36 @@ func (f *Flusher) flushIfTriggered(ctx context.Context, checkIdle bool) error {
 	return err
 }
 
+func (f *Flusher) recordOutageFailureLocked(err error) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrSplitBrainFence) {
+		return
+	}
+	delay := f.nextBackoff
+	if delay <= 0 {
+		delay = f.outageBackoffBase
+	}
+	if delay > f.outageBackoffMax {
+		delay = f.outageBackoffMax
+	}
+	f.backoffUntil = time.Now().Add(delay)
+	if delay >= f.outageBackoffMax/2 {
+		f.nextBackoff = f.outageBackoffMax
+	} else {
+		f.nextBackoff = delay * 2
+	}
+}
+
+func (f *Flusher) resetOutageBackoffLocked() {
+	f.nextBackoff = 0
+	f.backoffUntil = time.Time{}
+}
+
 func (f *Flusher) flushIfTriggeredLocked(ctx context.Context, checkIdle bool) error {
 	if f.fenceErr != nil {
 		return f.fenceErr
+	}
+	if !f.backoffUntil.IsZero() && time.Now().Before(f.backoffUntil) {
+		return nil
 	}
 
 	totalSegBytes, oldestUnix, hasAny, _, err := f.store.StagedStats(ctx)
@@ -230,10 +281,19 @@ func (f *Flusher) flushIfTriggeredLocked(ctx context.Context, checkIdle bool) er
 	}
 
 	var highPriMeta bool
+	var didRemoteWork bool
 	if needFlush {
-		highPriMeta, err = f.flushBatchesLocked(ctx, forceAll, false)
+		var flushedAny bool
+		highPriMeta, flushedAny, err = f.flushBatchesLocked(ctx, forceAll, false)
 		if err != nil {
+			if underPressure {
+				f.pressure.Store(true)
+			}
+			f.recordOutageFailureLocked(err)
 			return err
+		}
+		if flushedAny {
+			didRemoteWork = true
 		}
 	}
 
@@ -243,11 +303,20 @@ func (f *Flusher) flushIfTriggeredLocked(ctx context.Context, checkIdle bool) er
 			return merr
 		}
 		if hasMeta {
-			if _, ferr := f.flushBatchesLocked(ctx, true, true); ferr != nil {
+			if _, _, ferr := f.flushBatchesLocked(ctx, true, true); ferr != nil {
+				f.recordOutageFailureLocked(ferr)
 				return ferr
 			}
 		}
-		return f.publishMetaLocked(ctx)
+		if err := f.publishMetaLocked(ctx); err != nil {
+			f.recordOutageFailureLocked(err)
+			return err
+		}
+		didRemoteWork = true
+	}
+
+	if didRemoteWork {
+		f.resetOutageBackoffLocked()
 	}
 	return nil
 }
@@ -258,8 +327,13 @@ func (f *Flusher) FlushAndPublish(ctx context.Context) error {
 	var err error
 	if f.fenceErr != nil {
 		err = f.fenceErr
-	} else if _, err = f.flushBatchesLocked(ctx, true, false); err == nil {
+	} else if _, _, err = f.flushBatchesLocked(ctx, true, false); err == nil {
 		err = f.publishMetaLocked(ctx)
+	}
+	if err == nil {
+		f.resetOutageBackoffLocked()
+	} else {
+		f.recordOutageFailureLocked(err)
 	}
 	f.opMu.Unlock()
 
@@ -301,11 +375,17 @@ func (f *Flusher) publishMetaIfDirtyLocked(ctx context.Context) error {
 		return err
 	}
 	if hasMeta {
-		if _, ferr := f.flushBatchesLocked(ctx, true, true); ferr != nil {
+		if _, _, ferr := f.flushBatchesLocked(ctx, true, true); ferr != nil {
+			f.recordOutageFailureLocked(ferr)
 			return ferr
 		}
 	}
-	return f.publishMetaLocked(ctx)
+	if err := f.publishMetaLocked(ctx); err != nil {
+		f.recordOutageFailureLocked(err)
+		return err
+	}
+	f.resetOutageBackoffLocked()
+	return nil
 }
 
 func (f *Flusher) shouldPublishMeta(highPriMeta bool, checkIdle bool) bool {
@@ -323,14 +403,15 @@ func (f *Flusher) shouldPublishMeta(highPriMeta bool, checkIdle bool) bool {
 	return false
 }
 
-func (f *Flusher) flushBatchesLocked(ctx context.Context, forceAll bool, metadataOnly bool) (bool, error) {
+func (f *Flusher) flushBatchesLocked(ctx context.Context, forceAll bool, metadataOnly bool) (bool, bool, error) {
 	var sawHighPriMeta bool
+	var flushedAny bool
 
 	for {
 		if !forceAll && !metadataOnly {
 			totalSegBytes, _, hasAny, _, err := f.store.StagedStats(ctx)
 			if err != nil {
-				return sawHighPriMeta, err
+				return sawHighPriMeta, flushedAny, err
 			}
 			if !hasAny || totalSegBytes < f.segmentSize {
 				break
@@ -339,7 +420,7 @@ func (f *Flusher) flushBatchesLocked(ctx context.Context, forceAll bool, metadat
 
 		batch, err := f.store.ClaimStagedBatch(ctx, f.segmentMaxSize, metadataOnly)
 		if err != nil {
-			return sawHighPriMeta, err
+			return sawHighPriMeta, flushedAny, err
 		}
 		if len(batch) == 0 {
 			break
@@ -347,14 +428,15 @@ func (f *Flusher) flushBatchesLocked(ctx context.Context, forceAll bool, metadat
 
 		hadHighPri, err := f.uploadAndCommitBatch(ctx, batch)
 		if err != nil {
-			return sawHighPriMeta, err
+			return sawHighPriMeta, flushedAny, err
 		}
+		flushedAny = true
 		if hadHighPri {
 			sawHighPriMeta = true
 		}
 	}
 
-	return sawHighPriMeta, nil
+	return sawHighPriMeta, flushedAny, nil
 }
 
 func (f *Flusher) uploadAndCommitBatch(ctx context.Context, batch []store.ObjectRecord) (bool, error) {
@@ -452,7 +534,7 @@ func (f *Flusher) uploadAndCommitBatch(ctx context.Context, batch []store.Object
 					f.logger.Warn("failed to promote flushed data pack to cache", "name", out.Name, "err", err)
 					_ = os.Remove(stagingPath)
 				} else {
-					f.cache.Put(out.Name, sz, now)
+					f.cache.PromoteFromStaging(out.Name, sz, now)
 				}
 			} else {
 				_ = os.Remove(stagingPath)

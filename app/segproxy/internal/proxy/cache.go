@@ -18,10 +18,12 @@ import (
 )
 
 const (
-	ioBufferSize        = 64 * 1024
-	minFreeDiskBytes    = 512 << 20 // 512 MiB
-	chtimesThrottle     = time.Hour
-	stagingWaitInterval = 30 * time.Second
+	ioBufferSize            = 64 * 1024
+	minFreeDiskBytes        = 512 << 20 // 512 MiB
+	chtimesThrottle         = time.Hour
+	stagingWaitInterval     = 30 * time.Second
+	nonCacheRefreshInterval = 10 * time.Second
+	nonCacheEvictRefreshMin = 1 * time.Second
 )
 
 var (
@@ -199,14 +201,17 @@ type cacheEntry struct {
 
 // CacheManager maintains an in-memory LRU over <data-dir>/cache/ and enforces diskCap.
 type CacheManager struct {
-	mu           sync.Mutex
-	store        *store.Store
-	diskCap      int64
-	lru          *list.List
-	entries      map[string]*list.Element
-	pins         map[string]int
-	evictPending bool
-	bytes        int64
+	mu                sync.Mutex
+	nonCacheScanMu    sync.Mutex
+	store             *store.Store
+	diskCap           int64
+	lru               *list.List
+	entries           map[string]*list.Element
+	pins              map[string]int
+	evictPending      bool
+	bytes             int64
+	nonCacheBytes     int64
+	nonCacheUpdatedAt time.Time
 }
 
 func NewCacheManager(st *store.Store, diskCapBytes int64) (*CacheManager, error) {
@@ -259,6 +264,7 @@ func (m *CacheManager) RebuildFromDisk() error {
 	m.lru.Init()
 	m.entries = make(map[string]*list.Element, len(items))
 	m.bytes = 0
+	m.nonCacheUpdatedAt = time.Time{}
 	for _, it := range items {
 		elem := m.lru.PushBack(&cacheEntry{
 			name:        it.name,
@@ -294,6 +300,16 @@ func (m *CacheManager) Touch(name string, now time.Time) {
 
 // Put registers or refreshes a complete cached data pack and evicts oldest entries if total disk exceeds diskCap.
 func (m *CacheManager) Put(name string, size int64, now time.Time) {
+	m.put(name, size, now, false)
+}
+
+// PromoteFromStaging registers a data pack atomically renamed from staging/ into cache/,
+// transferring its bytes out of the cached non-cache measurement to prevent false eviction.
+func (m *CacheManager) PromoteFromStaging(name string, size int64, now time.Time) {
+	m.put(name, size, now, true)
+}
+
+func (m *CacheManager) put(name string, size int64, now time.Time, fromNonCache bool) {
 	m.mu.Lock()
 	if elem, ok := m.entries[name]; ok {
 		ent := elem.Value.(*cacheEntry)
@@ -312,6 +328,9 @@ func (m *CacheManager) Put(name string, size int64, now time.Time) {
 		})
 		m.entries[name] = elem
 		m.bytes += size
+	}
+	if fromNonCache && !m.nonCacheUpdatedAt.IsZero() {
+		m.nonCacheBytes = max(0, m.nonCacheBytes-size)
 	}
 	m.mu.Unlock()
 
@@ -353,10 +372,50 @@ func (m *CacheManager) EvictIfNeeded() {
 	if m.diskCap <= 0 {
 		return
 	}
+
+	now := time.Now()
+	m.mu.Lock()
+	if !m.needsNonCacheRefreshLocked(now) {
+		m.evictLocked(m.nonCacheBytes)
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Unlock()
+
+	m.nonCacheScanMu.Lock()
+	defer m.nonCacheScanMu.Unlock()
+
+	now = time.Now()
+	m.mu.Lock()
+	if !m.needsNonCacheRefreshLocked(now) {
+		m.evictLocked(m.nonCacheBytes)
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Unlock()
+
 	nonCache := m.nonCacheDiskBytes()
+	scannedAt := time.Now()
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.nonCacheBytes = nonCache
+	m.nonCacheUpdatedAt = scannedAt
+	m.evictLocked(nonCache)
+	m.mu.Unlock()
+}
+
+func (m *CacheManager) needsNonCacheRefreshLocked(now time.Time) bool {
+	if m.nonCacheUpdatedAt.IsZero() {
+		return true
+	}
+	age := now.Sub(m.nonCacheUpdatedAt)
+	if m.nonCacheBytes+m.bytes > m.diskCap {
+		return age >= nonCacheEvictRefreshMin
+	}
+	return age >= nonCacheRefreshInterval
+}
+
+func (m *CacheManager) evictLocked(nonCache int64) {
 	m.evictPending = false
 	for m.lru.Len() > 0 && nonCache+m.bytes > m.diskCap {
 		var victim *list.Element
