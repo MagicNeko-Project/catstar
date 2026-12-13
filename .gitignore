@@ -1,6 +1,6 @@
 !/src/*
-/ansible/hosts/*.yml
-/ansible/*.yml
+/ansible/hosts/
+/ansible/certs/
 /*.txt
 /.vscode/
 *.tar.xz
@@ -11,3 +11,6 @@
 /ansible/collections/ansible_collections/local/*/tests/output/
 /ansible/roles/*
 *.retry
+
+# Compiled Go tool build outputs
+/app/*/bin/

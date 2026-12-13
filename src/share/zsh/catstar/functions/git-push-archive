@@ -1,128 +1,212 @@
-# Push branches to a destination remote with collision-resistant ref names
-# Usage: git-push-archive [options] <remote> [<branch>...]
+# Push branches to a globally configured archive repository with collision-resistant ref names
+# Usage:
+#   git-push-archive [options] <archive> [<branch>...]
+#   git-push-archive config [list | set <name> [<url>] | delete <name>]
 
-_git_push_archive_show_help() {
-    print -r -- 'Usage: git-push-archive [options] <remote> [<branch>...]
+emulate -L zsh
+setopt extended_glob pipe_fail
 
-Pushes branch(es) to a destination remote, scoping remote refs under the
-repository path prefix (<prefix>/<branch>) to prevent cross-repository conflicts.
+_git_push_archive_help() {
+    print -r -- 'Usage:
+  git-push-archive [options] <archive> [<branch>...]
+  git-push-archive config [list | set <name> [<url>] | delete <name>]
 
-All options must precede the <remote> argument.
+Pushes branch(es) to a globally configured archive repository, scoping remote
+refs under <prefix>/<branch> to prevent cross-repository conflicts.
+All push options must precede <archive>.
 
-Arguments:
-  <remote>              Destination Git remote name or URL.
-  <branch>...           One or more local branch names to push.
-                        If omitted and --all is not passed, pushes current branch.
+Push Arguments:
+  <archive>               Configured archive target name (from global Git config).
+  <branch>...             Local branch(es) to push (defaults to current branch).
 
-Options:
-  -p, --prefix <prefix> Override the computed repository path prefix.
-  -a, --all             Push all local branches.
-  -h, --help            Show this help menu.
-  <git push options>    All standard git push options (e.g. -f, -n) are forwarded.'
+Push Options:
+  -p, --prefix <prefix>   Override the computed repository path prefix.
+  -a, --all               Push all local branches.
+  -h, --help              Show this help menu.
+  <git push options>      Standard git push options (e.g. -f, -n) are forwarded.
+
+Config Commands:
+  config [list]           List configured archive targets
+  config set <name> [url] Save or update an archive target URL
+  config delete <name>    Remove a configured archive target'
 }
 
-if (( $# == 0 )); then
-    _git_push_archive_show_help
+_git_push_archive_config() {
+    local subcommand="${1:-list}"
+    (( $# > 0 )) && shift
+
+    case "$subcommand" in
+        -h|--help)
+            _git_push_archive_help
+            return 0
+            ;;
+        list)
+            local -a lines=( ${(@f)"$(command git config --global --get-regexp '^push-archive\..*\.url$' 2>/dev/null)"} )
+            print -r -- "Configured Archive Targets:"
+            if (( ${#lines} == 0 )); then
+                print -r -- "  (No archive targets configured)"
+                return 0
+            fi
+            printf "  %-20s %s\n" "ARCHIVE" "URL" "-------" "---"
+            local line key url name
+            for line in "${(@n)lines}"; do
+                key="${line%% *}"
+                url="${line#* }"
+                name="${${key#push-archive.}%.url}"
+                printf "  %-20s %s\n" "$name" "$url"
+            done
+            ;;
+        set)
+            local name="${1:-}" url="${2:-}"
+            if [[ -z $name || $name == config || ! $name =~ ^[A-Za-z0-9_-]+$ ]]; then
+                print -u2 -r -- "Error: Invalid archive name '${name}'. Use letters, digits, hyphens, or underscores (not 'config')."
+                return 1
+            fi
+            if [[ -z $url ]]; then
+                [[ -t 0 ]] || { print -u2 -r -- "Error: Archive URL is required."; return 1; }
+                print -n -- "Archive URL: "
+                read -r url || { print -u2 -r -- ""; print -u2 -r -- "Error: Archive URL is required."; return 1; }
+            fi
+            if [[ -z $url || $url == -* ]]; then
+                print -u2 -r -- "Error: Invalid archive URL '${url}'."
+                return 1
+            fi
+            command git config --global -- "push-archive.${name}.url" "$url" || return 1
+            print -r -- "Archive target '${name}' set to '${url}'."
+            ;;
+        delete)
+            local name="${1:-}"
+            if [[ -z $name ]]; then
+                print -u2 -r -- "Error: Archive target name is required."
+                return 1
+            fi
+            if ! command git config --global --remove-section -- "push-archive.${name}" 2>/dev/null; then
+                print -u2 -r -- "Error: Archive target '${name}' does not exist."
+                return 1
+            fi
+            print -r -- "Archive target '${name}' deleted."
+            ;;
+        *)
+            print -u2 -r -- "Error: Unknown config command '${subcommand}'."
+            _git_push_archive_help >&2
+            return 1
+            ;;
+    esac
+}
+
+if (( $# == 0 )) || [[ $1 == (-h|--help) ]]; then
+    _git_push_archive_help
     return 0
 fi
 
+if [[ $1 == config ]]; then
+    shift
+    _git_push_archive_config "$@"
+    return $?
+fi
+
 if ! command git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    print -u2 "Error: Not inside a valid git repository."
+    print -u2 -r -- "Error: Not inside a valid git repository."
     return 1
 fi
 
 local custom_prefix=""
-local push_all=false
+local -i push_all=0
 local -a push_options=()
 
-# Parse all options strictly before the <remote> argument
-while [[ "$1" == -* ]]; do
+while (( $# > 0 )) && [[ $1 == -* ]]; do
     case "$1" in
-        -h|--help)
-            _git_push_archive_show_help
-            return 0
-            ;;
+        --) shift; break ;;
+        -h|--help) _git_push_archive_help; return 0 ;;
+        -a|--all) push_all=1; shift ;;
         -p|--prefix)
-            if [[ -z "$2" || "$2" == -* ]]; then
-                print -u2 "Error: Option '$1' requires a prefix argument."
+            if (( $# < 2 )) || [[ -z $2 || $2 == -* ]]; then
+                print -u2 -r -- "Error: Option '$1' requires a prefix argument."
                 return 1
             fi
-            custom_prefix="$2"
-            shift 2
-            ;;
+            custom_prefix="$2"; shift 2 ;;
         --prefix=*)
             custom_prefix="${1#--prefix=}"
-            shift
-            ;;
-        -a|--all)
-            push_all=true
-            shift
-            ;;
-        *)
-            push_options+=("$1")
-            shift
-            ;;
+            if [[ -z $custom_prefix ]]; then
+                print -u2 -r -- "Error: Option '--prefix' requires a non-empty prefix argument."
+                return 1
+            fi
+            shift ;;
+        *) push_options+=("$1"); shift ;;
     esac
 done
 
 if (( $# == 0 )); then
-    print -u2 "Error: Destination remote required."
-    print -u2 "Usage: git-push-archive [options] <remote> [<branch>...]"
+    print -u2 -r -- "Error: Archive target required."
+    print -u2 -r -- "Usage: git-push-archive [options] <archive> [<branch>...]"
     return 1
 fi
 
-local target_remote="$1"
+local target_archive="$1"
 shift
-local -a target_branches=( "$@" )
+local -a target_branches=("$@")
 
-# 1. Resolve repository prefix: custom override > origin URL > directory name
+local target_url
+target_url=$(command git config --global --get -- "push-archive.${target_archive}.url" 2>/dev/null)
+if [[ -z $target_url ]]; then
+    print -u2 -r -- "Error: Archive target '${target_archive}' is not configured. Use 'git-push-archive config set <name> <url>'."
+    return 1
+fi
+
+# Resolve prefix: explicit --prefix > origin URL path > repo directory name
 local repo_prefix="$custom_prefix"
-if [[ -z "$repo_prefix" ]]; then
+if [[ -n $repo_prefix ]]; then
+    repo_prefix="${${repo_prefix##/##}%%/##}"
+    if [[ -z $repo_prefix ]]; then
+        print -u2 -r -- "Error: Prefix must not be empty."
+        return 1
+    fi
+else
     local source_url
     source_url=$(command git remote get-url origin 2>/dev/null)
-    if [[ -n "$source_url" ]]; then
-        local cleaned="${source_url%.git}"
-        cleaned="${cleaned%/}"
-        if [[ "$cleaned" == *:* && "$cleaned" != *//* ]]; then
+    if [[ -n $source_url ]]; then
+        local cleaned="${${source_url%.git}%%/##}"
+        if [[ $cleaned == *:* && $cleaned != *//* ]]; then
             repo_prefix="${cleaned#*:}"
-        else
-            repo_prefix="${cleaned#*://}"
-            repo_prefix="${repo_prefix#*/}"
+        elif [[ ${cleaned#*://} == */* ]]; then
+            repo_prefix="${${cleaned#*://}#*/}"
         fi
     fi
+    if [[ -z $repo_prefix ]]; then
+        repo_prefix="${$(command git rev-parse --show-toplevel 2>/dev/null):t}"
+    fi
+    repo_prefix="${${repo_prefix##/##}%%/##}"
 fi
 
-if [[ -z "$repo_prefix" ]]; then
-    repo_prefix="${$(command git rev-parse --show-toplevel 2>/dev/null):t}"
-fi
-repo_prefix="${${repo_prefix#/}%/}"
-
-# 2. Determine branches to push
-if [[ "$push_all" == true && ${#target_branches} -gt 0 ]]; then
-    print -u2 "Error: Cannot combine --all with branch arguments."
+# Resolve branches
+if (( push_all && ${#target_branches} > 0 )); then
+    print -u2 -r -- "Error: Cannot combine --all with branch arguments."
     return 1
 fi
 
 local -a branches=()
-if [[ "$push_all" == true ]]; then
-    branches=( "${(@f)$(command git for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null)}" )
+if (( push_all )); then
+    branches=( ${(@f)"$(command git for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null)"} )
+    if (( ${#branches} == 0 )); then
+        print -u2 -r -- "Error: No local branches found to push."
+        return 1
+    fi
 elif (( ${#target_branches} > 0 )); then
-    branches=( "${target_branches[@]}" )
+    branches=("${target_branches[@]}")
 else
     local current_branch
     current_branch=$(command git symbolic-ref --quiet --short HEAD 2>/dev/null)
-    if [[ -z "$current_branch" ]]; then
-        print -u2 "Error: Detached HEAD. Please specify a branch name."
+    if [[ -z $current_branch ]]; then
+        print -u2 -r -- "Error: Detached HEAD. Please specify a branch name."
         return 1
     fi
-    branches=( "$current_branch" )
+    branches=("$current_branch")
 fi
 
-# 3. Construct namespaced refspecs and execute push
 local -a refspecs=()
 local branch
 for branch in "${branches[@]}"; do
     refspecs+=("refs/heads/${branch}:refs/heads/${repo_prefix}/${branch}")
 done
 
-command git push "${push_options[@]}" "$target_remote" "${refspecs[@]}"
+command git push "${push_options[@]}" "$target_url" "${refspecs[@]}"

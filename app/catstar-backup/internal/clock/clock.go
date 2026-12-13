@@ -9,14 +9,22 @@ type Provider interface {
 	Now() time.Time
 }
 
-type RealClock struct{}
-
-func NewRealClock() *RealClock {
-	return &RealClock{}
+type RealClock struct {
+	location *time.Location
 }
 
-func (RealClock) Now() time.Time {
-	return time.Now()
+func NewRealClock(location *time.Location) *RealClock {
+	if location == nil {
+		location = time.UTC
+	}
+	return &RealClock{location: location}
+}
+
+func (c RealClock) Now() time.Time {
+	if c.location == nil {
+		return time.Now()
+	}
+	return time.Now().In(c.location)
 }
 
 type MockClock struct {

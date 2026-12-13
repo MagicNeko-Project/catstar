@@ -3,11 +3,13 @@ package notify
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 
@@ -69,8 +71,7 @@ func NewCompositeNotifier(configuration *config.Config, logger *slog.Logger, htt
 	}
 }
 
-// Send dispatches a message concurrently to all registered notifiers.
-func (composite *CompositeNotifier) Send(ctx context.Context, message string) {
+func (composite *CompositeNotifier) dispatch(ctx context.Context, label string, send func(context.Context, Notifier) error) {
 	if len(composite.notifiers) == 0 {
 		return
 	}
@@ -84,8 +85,8 @@ func (composite *CompositeNotifier) Send(ctx context.Context, message string) {
 			timeoutContext, cancelTimeout := context.WithTimeout(ctx, defaultNotificationTimeout)
 			defer cancelTimeout()
 
-			if err := notifier.Send(timeoutContext, message); err != nil {
-				composite.logger.Error("Failed to dispatch notification",
+			if err := send(timeoutContext, notifier); err != nil {
+				composite.logger.Error(label,
 					"notifier", notifier.Name(),
 					"error", err,
 				)
@@ -95,30 +96,28 @@ func (composite *CompositeNotifier) Send(ctx context.Context, message string) {
 	waitGroup.Wait()
 }
 
+// Send dispatches a message concurrently to all registered notifiers.
+func (composite *CompositeNotifier) Send(ctx context.Context, message string) {
+	composite.dispatch(ctx, "Failed to dispatch notification", func(ctx context.Context, n Notifier) error {
+		return n.Send(ctx, message)
+	})
+}
+
 // SendSummary dispatches a summary message, respecting individual skip flags.
 func (composite *CompositeNotifier) SendSummary(ctx context.Context, message string) {
-	if len(composite.notifiers) == 0 {
-		return
+	composite.dispatch(ctx, "Failed to dispatch summary notification", func(ctx context.Context, n Notifier) error {
+		return n.SendSummary(ctx, message)
+	})
+}
+
+// sanitizeRequestError strips the request URL from *url.Error so tokens or
+// webhook secrets embedded in endpoint URLs never leak into logs or uploads.
+func sanitizeRequestError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return fmt.Errorf("%s request failed: %w", urlErr.Op, urlErr.Err)
 	}
-
-	var waitGroup sync.WaitGroup
-	for _, registeredNotifier := range composite.notifiers {
-		waitGroup.Add(1)
-		go func(notifier Notifier) {
-			defer waitGroup.Done()
-
-			timeoutContext, cancelTimeout := context.WithTimeout(ctx, defaultNotificationTimeout)
-			defer cancelTimeout()
-
-			if err := notifier.SendSummary(timeoutContext, message); err != nil {
-				composite.logger.Error("Failed to dispatch summary notification",
-					"notifier", notifier.Name(),
-					"error", err,
-				)
-			}
-		}(registeredNotifier)
-	}
-	waitGroup.Wait()
+	return err
 }
 
 // --- Telegram Notifier ---
@@ -147,13 +146,13 @@ func (telegram *TelegramNotifier) Send(ctx context.Context, message string) erro
 
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, &payloadBuffer)
 	if err != nil {
-		return fmt.Errorf("failed to create telegram request: %w", err)
+		return fmt.Errorf("failed to create telegram request: %w", sanitizeRequestError(err))
 	}
 	request.Header.Set("Content-Type", multipartWriter.FormDataContentType())
 
 	response, err := telegram.client.Do(request)
 	if err != nil {
-		return fmt.Errorf("failed to dispatch telegram notification: %w", err)
+		return fmt.Errorf("failed to dispatch telegram notification: %w", sanitizeRequestError(err))
 	}
 	defer response.Body.Close()
 	_, _ = io.Copy(io.Discard, response.Body)
@@ -191,13 +190,13 @@ func (discord *DiscordNotifier) Send(ctx context.Context, message string) error 
 
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, discord.WebhookURL, &payloadBuffer)
 	if err != nil {
-		return fmt.Errorf("failed to create discord request: %w", err)
+		return fmt.Errorf("failed to create discord request: %w", sanitizeRequestError(err))
 	}
 	request.Header.Set("Content-Type", multipartWriter.FormDataContentType())
 
 	response, err := discord.client.Do(request)
 	if err != nil {
-		return fmt.Errorf("failed to dispatch discord notification: %w", err)
+		return fmt.Errorf("failed to dispatch discord notification: %w", sanitizeRequestError(err))
 	}
 	defer response.Body.Close()
 	_, _ = io.Copy(io.Discard, response.Body)

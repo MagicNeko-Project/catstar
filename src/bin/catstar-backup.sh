@@ -94,11 +94,30 @@ backup_root_tar() {
   notify_send_verbose "开始备份：tar.zst"
 
   printf -v TAR_SAVE_FILE "$TAR_FILE_NAME"
-  local res=0
+  local -a stage_statuses=(0 0 0 0)
   set -o pipefail
-  tar -I zstd -cp --one-file-system / | openssl "$TAR_OPENSSL_TYPE" -salt -k "$TAR_OPENSSL_PASSWORD" | dd bs=64K | ssh "$TAR_SSH_SERVER" "cat > '$TAR_SAVE_FILE'" || res=$?
+  # 通过环境变量传递密码，避免其出现在进程参数（ps）中
+  tar -I zstd -cp --one-file-system / \
+    | TAR_OPENSSL_PASSWORD="$TAR_OPENSSL_PASSWORD" openssl "$TAR_OPENSSL_TYPE" -salt -pass env:TAR_OPENSSL_PASSWORD \
+    | dd bs=64K \
+    | ssh "$TAR_SSH_SERVER" "cat > '$TAR_SAVE_FILE'" \
+    || stage_statuses=("${PIPESTATUS[@]}")
   set +o pipefail
-  return $res
+
+  # GNU tar 退出码 1：在线文件系统上有文件在读取时被修改，归档仍完整可还原，仅作警告
+  if (( stage_statuses[0] == 1 )); then
+    notify_send_verbose "警告：tar 打包期间部分文件发生变化（退出码 1）"
+    stage_statuses[0]=0
+  fi
+
+  # 与 pipefail 一致：返回最右侧的非零退出码
+  local pipeline_status=0 stage_status
+  for stage_status in "${stage_statuses[@]}"; do
+    if (( stage_status != 0 )); then
+      pipeline_status=$stage_status
+    fi
+  done
+  return "$pipeline_status"
 }
 
 backup_root_restic() {
@@ -174,6 +193,9 @@ upload_journal() {
   fi
 }
 
+if [[ -z "${RESTIC_CACHE_DIR:-}" && -n "${CACHE_DIRECTORY:-}" ]]; then
+  export RESTIC_CACHE_DIR="${CACHE_DIRECTORY%%:*}"
+fi
 printf -v BACKUP_BEGIN "%(%F %T)T"
 BACKUP_STAT=0
 backup_main || BACKUP_STAT=$?
@@ -202,3 +224,5 @@ elif [[ -v NOTIFY_SEND_SUMMARY ]]; then
                    "$JOURNAL"
   fi
 fi
+
+exit "$BACKUP_STAT"
