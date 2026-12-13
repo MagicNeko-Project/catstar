@@ -196,7 +196,7 @@ func (c *Compactor) CompactOnce(ctx context.Context) error {
 
 	for _, ref := range purged {
 		if ref.PinnedLocal {
-			_ = os.Remove(c.store.MetaPath(ref.Repo, ref.Type, ref.Name))
+			_ = os.Remove(c.store.MetaPath(ref.Repo, ref.Type, ref.SHA256))
 		}
 		if ref.StagingName != "" {
 			_ = os.Remove(c.store.StagingPath(ref.StagingName))

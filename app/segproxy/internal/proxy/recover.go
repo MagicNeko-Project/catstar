@@ -153,13 +153,11 @@ func reconcileOrphanStagingFiles(ctx context.Context, st *store.Store, cacheMgr 
 						}
 					}
 				} else if format.IsPinnedMetadata(objType) && rec.LiveState == "ACTIVE" {
-					metaPath := st.MetaPath(repo, objType, objName)
-					if objType == format.TypeConfig {
-						if fileMatchesSHA256(stagingPath, rec.SHA256) && !fileMatchesSHA256(metaPath, rec.SHA256) {
+					metaPath := st.MetaPath(repo, objType, rec.SHA256)
+					if _, serr := os.Stat(metaPath); errors.Is(serr, os.ErrNotExist) {
+						if objType != format.TypeConfig || stagingDigestMatches(stagingPath, rec.SHA256) {
 							_ = linkMetaFile(stagingPath, metaPath)
 						}
-					} else if _, serr := os.Stat(metaPath); errors.Is(serr, os.ErrNotExist) {
-						_ = linkMetaFile(stagingPath, metaPath)
 					}
 				}
 			}
@@ -447,7 +445,7 @@ func restoreLatestMetaSnapshot(
 	return restoredMetaSnapshot{}, errors.New("no valid meta snapshot could be restored")
 }
 
-func fileMatchesSHA256(filePath string, expected [32]byte) bool {
+func stagingDigestMatches(filePath string, expected [32]byte) bool {
 	f, err := os.Open(filePath)
 	if err != nil {
 		return false
@@ -468,11 +466,9 @@ func hydrateMissingPinnedMeta(ctx context.Context, st *store.Store, dataRemote r
 		return err
 	}
 	for _, rec := range pinned {
-		metaPath := st.MetaPath(rec.Repo, rec.Type, rec.Name)
+		metaPath := st.MetaPath(rec.Repo, rec.Type, rec.SHA256)
 		if _, err := os.Stat(metaPath); err == nil {
-			if rec.Type != format.TypeConfig || fileMatchesSHA256(metaPath, rec.SHA256) {
-				continue
-			}
+			continue
 		}
 		if rec.StagingName != "" {
 			stagingPath := st.StagingPath(rec.StagingName)
@@ -884,7 +880,7 @@ func scanAndApplySegment(ctx context.Context, st *store.Store, dataRemote remote
 		var tmpMeta string
 		var metaFile *os.File
 		if writePinnedMeta && format.IsPinnedMetadata(hdr.Type) {
-			metaPath := st.MetaPath(hdr.Repo, hdr.Type, name)
+			metaPath := st.MetaPath(hdr.Repo, hdr.Type, hdr.SHA256)
 			if merr := os.MkdirAll(filepath.Dir(metaPath), 0o750); merr != nil {
 				return nil, merr
 			}
@@ -904,7 +900,7 @@ func scanAndApplySegment(ctx context.Context, st *store.Store, dataRemote remote
 			}
 			_ = metaFile.Close()
 			if verifyErr == nil {
-				if rerr := os.Rename(tmpMeta, st.MetaPath(hdr.Repo, hdr.Type, name)); rerr != nil {
+				if rerr := os.Rename(tmpMeta, st.MetaPath(hdr.Repo, hdr.Type, hdr.SHA256)); rerr != nil {
 					_ = os.Remove(tmpMeta)
 					return nil, rerr
 				}

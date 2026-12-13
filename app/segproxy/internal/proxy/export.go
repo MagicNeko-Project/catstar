@@ -315,7 +315,7 @@ func exportFromLocalDataDir(
 func tryCopyVerifiedLocalObject(st *store.Store, rec store.ObjectRecord, dstPath string) (bool, error) {
 	candidates := make([]string, 0, 3)
 	if format.IsPinnedMetadata(rec.Type) {
-		candidates = append(candidates, st.MetaPath(rec.Repo, rec.Type, rec.Name))
+		candidates = append(candidates, st.MetaPath(rec.Repo, rec.Type, rec.SHA256))
 	}
 	if rec.StagingName != "" {
 		candidates = append(candidates, st.StagingPath(rec.StagingName))

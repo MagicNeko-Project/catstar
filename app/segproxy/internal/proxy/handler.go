@@ -553,7 +553,7 @@ func (h *Handler) handlePost(w http.ResponseWriter, r *http.Request, repo string
 			}
 		}
 		if format.IsPinnedMetadata(objType) {
-			if err := linkMetaFile(stagingPath, h.store.MetaPath(repo, objType, name)); err != nil {
+			if err := linkMetaFile(stagingPath, h.store.MetaPath(repo, objType, digest)); err != nil {
 				h.logger.Warn("failed to hardlink pinned meta file", "type", objType, "name", name, "err", err)
 			}
 		}
@@ -594,7 +594,7 @@ func (h *Handler) handleGet(w http.ResponseWriter, r *http.Request, repo string,
 			}
 		}
 		if rec.PinnedLocal {
-			metaPath := h.store.MetaPath(repo, objType, name)
+			metaPath := h.store.MetaPath(repo, objType, rec.SHA256)
 			if f, err := os.Open(metaPath); err == nil {
 				defer func() { _ = f.Close() }()
 				http.ServeContent(w, r, "", time.Unix(0, 0), f)
@@ -654,7 +654,7 @@ func (h *Handler) serveRemoteObject(w http.ResponseWriter, r *http.Request, rec 
 	defer h.pins.Release(rec.SegID)
 
 	if rec.PinnedLocal {
-		metaPath := h.store.MetaPath(rec.Repo, rec.Type, rec.Name)
+		metaPath := h.store.MetaPath(rec.Repo, rec.Type, rec.SHA256)
 		if err := h.fetchRemoteToFile(rec, metaPath, false); err != nil {
 			h.internalErr(w, "hydrate meta object", err)
 			return
@@ -694,11 +694,7 @@ func (h *Handler) serveRemoteObject(w http.ResponseWriter, r *http.Request, rec 
 const remoteFetchTimeout = 10 * time.Minute
 
 func (h *Handler) fetchRemoteToFile(rec store.ObjectRecord, destPath string, addToCache bool) error {
-	sfKey := string(rec.Type) + "/" + rec.Name
-	if !addToCache {
-		sfKey = store.ObjectKey(rec.Repo, rec.Type, rec.Name)
-	}
-	_, err, _ := h.sf.Do(sfKey, func() (any, error) {
+	_, err, _ := h.sf.Do(destPath, func() (any, error) {
 		if _, statErr := os.Stat(destPath); statErr == nil {
 			if addToCache {
 				h.cache.Touch(rec.Name, time.Now())
@@ -773,16 +769,11 @@ func (h *Handler) fetchRemoteToFile(rec store.ObjectRecord, destPath string, add
 
 		now := time.Now()
 		_ = os.Chtimes(tmpPath, now, now)
+		if err := os.Rename(tmpPath, destPath); err != nil {
+			return nil, err
+		}
 		if addToCache {
-			if err := os.Rename(tmpPath, destPath); err != nil {
-				return nil, err
-			}
 			h.cache.Put(rec.Name, rec.Size, now)
-		} else {
-			// Non-clobbering install so a slow hydration of an older config never overwrites a newer meta/config.
-			if err := os.Link(tmpPath, destPath); err != nil && !errors.Is(err, os.ErrExist) {
-				return nil, err
-			}
 		}
 		return nil, nil
 	})

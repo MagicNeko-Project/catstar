@@ -79,7 +79,7 @@ func stageTestObjectForRepo(t *testing.T, st *store.Store, sb *StagingBudget, re
 		t.Fatalf("stageTestObject upsert = %+v err=%v", res, err)
 	}
 	if format.IsPinnedMetadata(objType) {
-		if err := linkMetaFile(st.StagingPath(stagingName), st.MetaPath(repo, objType, name)); err != nil {
+		if err := linkMetaFile(st.StagingPath(stagingName), st.MetaPath(repo, objType, sum)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -149,9 +149,10 @@ func TestFlusherRSEGOrderingCachePromotionAndRetry(t *testing.T) {
 	if _, err := os.Stat(st.CachePath(dataName)); err != nil {
 		t.Fatalf("expected data pack in cache/: %v", err)
 	}
-	if _, err := os.Stat(st.MetaPath("", format.TypeSnapshots, snapName)); err != nil {
+	if _, err := os.Stat(st.MetaPath("", format.TypeSnapshots, sha256.Sum256([]byte("snapshot-bytes")))); err != nil {
 		t.Fatalf("expected snapshot in meta/: %v", err)
 	}
+	_ = snapName
 
 	// Verify remote .seg record order: config -> keys -> data -> index -> snapshots.
 	segs, err := rem.List(ctx, "/segments")

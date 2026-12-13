@@ -616,6 +616,7 @@ func (f *Flusher) uploadAndCommitBatchCore(ctx context.Context, batch []store.Ob
 			Repo:          rec.Repo,
 			Type:          rec.Type,
 			Name:          rec.Name,
+			SHA256:        rec.SHA256,
 			Gen:           rec.Gen,
 			StagingName:   rec.StagingName,
 			PayloadOffset: payloadOffset,
@@ -684,12 +685,9 @@ func (f *Flusher) uploadAndCommitBatchCore(ctx context.Context, batch []store.Ob
 			continue
 		}
 
-		// Ensure pinned meta hardlink exists before removing staging copy.
-		// Always replace meta/config since config is mutable across delete+re-upload.
-		metaPath := f.store.MetaPath(out.Repo, out.Type, out.Name)
-		if out.Type == format.TypeConfig {
-			_ = linkMetaFile(stagingPath, metaPath)
-		} else if _, statErr := os.Stat(metaPath); errors.Is(statErr, os.ErrNotExist) {
+		// Ensure content-addressed pinned meta hardlink exists before removing staging copy.
+		metaPath := f.store.MetaPath(out.Repo, out.Type, out.SHA256)
+		if _, statErr := os.Stat(metaPath); errors.Is(statErr, os.ErrNotExist) {
 			_ = linkMetaFile(stagingPath, metaPath)
 		}
 		_ = os.Remove(stagingPath)

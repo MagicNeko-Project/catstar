@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
@@ -70,6 +71,7 @@ func EnsureLayout(dataDir string) error {
 		"",
 		"locks",
 		"meta",
+		filepath.Join("meta", "config"),
 		filepath.Join("meta", "keys"),
 		filepath.Join("meta", "snapshots"),
 		filepath.Join("meta", "index"),
@@ -287,15 +289,12 @@ func (s *Store) CachePath(name string) string { return filepath.Join(s.dataDir, 
 func (s *Store) StagingPath(stagingName string) string {
 	return filepath.Join(s.dataDir, "staging", stagingName)
 }
-func (s *Store) MetaPath(repo string, t format.ObjectType, name string) string {
+func (s *Store) MetaPath(repo string, t format.ObjectType, sha [32]byte) string {
 	base := filepath.Join(s.dataDir, "meta")
 	if repo != "" {
 		base = filepath.Join(base, "repos", filepath.FromSlash(repo))
 	}
-	if t == format.TypeConfig {
-		return filepath.Join(base, "config")
-	}
-	return filepath.Join(base, string(t), name)
+	return filepath.Join(base, string(t), hex.EncodeToString(sha[:]))
 }
 
 func (s *Store) getKV(ctx context.Context, key string) (string, error) {

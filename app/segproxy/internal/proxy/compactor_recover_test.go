@@ -109,9 +109,10 @@ func TestCompactorGraceRetentionDrainPinAndOrphanGC(t *testing.T) {
 	}
 
 	// Expired metadata meta/ file must be unlinked; graceData must still be revivable via Undelete!
-	if _, err := os.Stat(st.MetaPath("", format.TypeSnapshots, expMetaName)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(st.MetaPath("", format.TypeSnapshots, sha256.Sum256(expMeta))); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected expired meta/ file unlinked, stat err=%v", err)
 	}
+	_ = expMetaName
 	if _, ok, _ := st.LookupObjectAnyState(ctx, "", format.TypeData, expDataName); ok {
 		t.Fatal("expected expired data row deleted from SQLite")
 	}
@@ -218,7 +219,7 @@ func TestBootstrapFallbackTailReplayAndRebuildFromSegments(t *testing.T) {
 	if _, ok, _ := stBoot.LookupActiveObject(ctx, "", format.TypeData, stagedOnlyName); ok {
 		t.Fatal("unexpected unuploaded stagedOnly row survived bootstrap")
 	}
-	if _, err := os.Stat(stBoot.MetaPath("", format.TypeConfig, "config")); err != nil {
+	if _, err := os.Stat(stBoot.MetaPath("", format.TypeConfig, sha256.Sum256([]byte("repo-cfg")))); err != nil {
 		t.Fatalf("missing hydrated config in meta/: %v", err)
 	}
 
@@ -270,7 +271,7 @@ func TestBootstrapFallbackTailReplayAndRebuildFromSegments(t *testing.T) {
 	if _, ok, _ := stReb.LookupActiveObject(ctx, "", format.TypeData, data2Name); !ok {
 		t.Fatal("missing data2 after rebuild-from-segments")
 	}
-	if _, err := os.Stat(stReb.MetaPath("", format.TypeConfig, "config")); err != nil {
+	if _, err := os.Stat(stReb.MetaPath("", format.TypeConfig, sha256.Sum256([]byte("repo-cfg")))); err != nil {
 		t.Fatalf("missing config in meta/ after rebuild: %v", err)
 	}
 }
@@ -992,7 +993,7 @@ func TestMultiRepoMixedSegmentCoalesceCompactRebuildAndExport(t *testing.T) {
 		if _, ok, _ := stReb.LookupActiveObject(ctx, tc.repo, format.TypeData, tc.data); !ok {
 			t.Fatalf("missing %s data after rebuild", tc.repo)
 		}
-		raw, err := os.ReadFile(stReb.MetaPath(tc.repo, format.TypeConfig, "config"))
+		raw, err := os.ReadFile(stReb.MetaPath(tc.repo, format.TypeConfig, sha256.Sum256(tc.cfg)))
 		if err != nil || !bytes.Equal(raw, tc.cfg) {
 			t.Fatalf("rebuilt %s config = %q err=%v, want %q", tc.repo, raw, err, tc.cfg)
 		}
@@ -1202,47 +1203,30 @@ func TestMutableConfigPinIntegrity(t *testing.T) {
 
 	c1 := []byte(`{"id":"config-v1"}`)
 	c2 := []byte(`{"id":"config-v2"}`)
+	c2MetaPath := st.MetaPath("", format.TypeConfig, sha256.Sum256(c2))
 
-	// Flush C1 to remote and pin meta/config = C1.
+	// Flush C1 to remote, delete config, stage C2 without linking C2, and flush.
 	stageTestObject(t, st, sb, format.TypeConfig, c1)
 	if err := fl.FlushAndPublish(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// Delete config (meta/config still holds C1 on disk) and stage C2 WITHOUT updating meta/config.
 	if _, err := st.DeleteObject(ctx, "", format.TypeConfig, "config", time.Now().Unix()); err != nil {
 		t.Fatal(err)
 	}
 	stageTestObject(t, st, sb, format.TypeConfig, c2)
-	// Replace meta/config with a separate inode holding stale C1 to simulate linkMetaFile crash/delay.
-	metaPath := st.MetaPath("", format.TypeConfig, "config")
-	_ = os.Remove(metaPath)
-	if err := os.WriteFile(metaPath, c1, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	_ = os.Remove(c2MetaPath)
 
-	// Flush must replace stale meta/config with C2.
+	// Flush must link C2 at its content-addressed meta/config/<sha256> path.
 	if err := fl.FlushAndPublish(ctx); err != nil {
 		t.Fatal(err)
 	}
-	got, err := os.ReadFile(metaPath)
+	got, err := os.ReadFile(c2MetaPath)
 	if err != nil || !bytes.Equal(got, c2) {
-		t.Fatalf("meta/config after flush = %q err=%v, want %q", got, err, c2)
+		t.Fatalf("meta/config/<sha2> after flush = %q err=%v, want %q", got, err, c2)
 	}
 
-	// StartupRecover must replace stale meta/config (C1) with remote C2.
-	if err := os.WriteFile(metaPath, c1, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := StartupRecover(ctx, st, rem, rem, cm, sb, nil); err != nil {
-		t.Fatalf("StartupRecover (stale meta/config) failed: %v", err)
-	}
-	got, err = os.ReadFile(metaPath)
-	if err != nil || !bytes.Equal(got, c2) {
-		t.Fatalf("meta/config after StartupRecover = %q err=%v, want %q", got, err, c2)
-	}
-
-	// Missing meta/config + orphan staging file holding stale C1 must NOT link C1.
-	if err := os.Remove(metaPath); err != nil {
+	// Missing meta/config/<sha2> + orphan staging file holding stale C1 must NOT link C1.
+	if err := os.Remove(c2MetaPath); err != nil {
 		t.Fatal(err)
 	}
 	orphanStaging := st.StagingPath(formatStagingFilename("", format.TypeConfig, "config"))
@@ -1252,9 +1236,9 @@ func TestMutableConfigPinIntegrity(t *testing.T) {
 	if err := StartupRecover(ctx, st, rem, rem, cm, sb, nil); err != nil {
 		t.Fatalf("StartupRecover (orphan config) failed: %v", err)
 	}
-	got, err = os.ReadFile(metaPath)
+	got, err = os.ReadFile(c2MetaPath)
 	if err != nil || !bytes.Equal(got, c2) {
-		t.Fatalf("meta/config after orphan StartupRecover = %q err=%v, want %q", got, err, c2)
+		t.Fatalf("meta/config/<sha2> after orphan StartupRecover = %q err=%v, want %q", got, err, c2)
 	}
 }
 

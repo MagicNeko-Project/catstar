@@ -32,6 +32,7 @@ type FlushedItemPlacement struct {
 	Repo          string
 	Type          format.ObjectType
 	Name          string
+	SHA256        [32]byte
 	Gen           int64
 	StagingName   string
 	PayloadOffset int64
@@ -59,6 +60,7 @@ type PurgedObjectRef struct {
 	Repo        string
 	Type        format.ObjectType
 	Name        string
+	SHA256      [32]byte
 	Size        int64
 	PinnedLocal bool
 	StagingName string
@@ -404,22 +406,26 @@ func (s *Store) CommitCompaction(
 		rows, err := tx.QueryContext(ctx, `
 			DELETE FROM objects
 			WHERE live_state = 'TOMBSTONED' AND tombstoned_at <= ? AND seg_id = ?
-			RETURNING repo, type, name, size, pinned_local, COALESCE(staging_name, '')`, graceCutoff, oldID)
+			RETURNING repo, type, name, sha256, size, pinned_local, COALESCE(staging_name, '')`, graceCutoff, oldID)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
 			var repo, tStr, name, stagingName string
+			var shaBytes []byte
 			var size int64
 			var pinned int
-			if err := rows.Scan(&repo, &tStr, &name, &size, &pinned, &stagingName); err != nil {
+			if err := rows.Scan(&repo, &tStr, &name, &shaBytes, &size, &pinned, &stagingName); err != nil {
 				_ = rows.Close()
 				return nil, err
 			}
+			var sha [32]byte
+			copy(sha[:], shaBytes)
 			purged = append(purged, PurgedObjectRef{
 				Repo:        repo,
 				Type:        format.ObjectType(tStr),
 				Name:        name,
+				SHA256:      sha,
 				Size:        size,
 				PinnedLocal: pinned == 1,
 				StagingName: stagingName,
@@ -449,22 +455,26 @@ func (s *Store) CommitCompaction(
 	localRows, err := tx.QueryContext(ctx, `
 		DELETE FROM objects
 		WHERE live_state = 'TOMBSTONED' AND tombstoned_at <= ? AND seg_id IS NULL AND sync_state = 'STAGED'
-		RETURNING repo, type, name, size, pinned_local, COALESCE(staging_name, '')`, graceCutoff)
+		RETURNING repo, type, name, sha256, size, pinned_local, COALESCE(staging_name, '')`, graceCutoff)
 	if err != nil {
 		return nil, err
 	}
 	for localRows.Next() {
 		var repo, tStr, name, stagingName string
+		var shaBytes []byte
 		var size int64
 		var pinned int
-		if err := localRows.Scan(&repo, &tStr, &name, &size, &pinned, &stagingName); err != nil {
+		if err := localRows.Scan(&repo, &tStr, &name, &shaBytes, &size, &pinned, &stagingName); err != nil {
 			_ = localRows.Close()
 			return nil, err
 		}
+		var sha [32]byte
+		copy(sha[:], shaBytes)
 		purged = append(purged, PurgedObjectRef{
 			Repo:        repo,
 			Type:        format.ObjectType(tStr),
 			Name:        name,
+			SHA256:      sha,
 			Size:        size,
 			PinnedLocal: pinned == 1,
 			StagingName: stagingName,

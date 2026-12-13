@@ -1196,7 +1196,7 @@ func TestSlowConfigHydrationDoesNotClobberNewerConfig(t *testing.T) {
 	if err := fl.FlushAndPublish(ctx); err != nil {
 		t.Fatal(err)
 	}
-	metaPath := st.MetaPath("", format.TypeConfig, "config")
+	metaPath := st.MetaPath("", format.TypeConfig, sha256.Sum256(c1))
 	if err := os.Remove(metaPath); err != nil {
 		t.Fatal(err)
 	}
