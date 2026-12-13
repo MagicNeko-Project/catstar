@@ -1,0 +1,440 @@
+package proxy
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/MagicNeko-Project/segproxy/internal/format"
+	"github.com/MagicNeko-Project/segproxy/internal/remote"
+	"github.com/MagicNeko-Project/segproxy/internal/store"
+)
+
+const (
+	defaultTombstoneGrace   = 336 * time.Hour // 14 days
+	defaultCompactThreshold = 0.35
+	defaultCompactInterval  = 24 * time.Hour
+	defaultMinSegmentAge    = 24 * time.Hour
+	defaultDrainDelay       = 1 * time.Hour
+	defaultOrphanMinAge     = 24 * time.Hour
+)
+
+// CompactorConfig configures background segment compaction, grace enforcement, and orphan GC.
+type CompactorConfig struct {
+	Store            *store.Store
+	DataRemote       remote.RemoteStore
+	Flusher          *Flusher
+	Pins             *ReaderPins
+	Staging          *StagingBudget
+	SegmentMaxSize   int64
+	TombstoneGrace   time.Duration
+	CompactThreshold float64
+	CompactInterval  time.Duration
+	MinSegmentAge    time.Duration
+	DrainDelay       time.Duration
+	OrphanMinAge     time.Duration
+	Logger           *slog.Logger
+}
+
+// Compactor re-packs sparse segments after tombstone_grace and reclaims draining/orphan remote files.
+type Compactor struct {
+	store            *store.Store
+	dataRemote       remote.RemoteStore
+	flusher          *Flusher
+	pins             *ReaderPins
+	staging          *StagingBudget
+	segmentMaxSize   int64
+	tombstoneGrace   time.Duration
+	compactThreshold float64
+	compactInterval  time.Duration
+	minSegmentAge    time.Duration
+	drainDelay       time.Duration
+	orphanMinAge     time.Duration
+	logger           *slog.Logger
+
+	opMu sync.Mutex
+}
+
+// NewCompactor constructs a Compactor.
+func NewCompactor(cfg CompactorConfig) (*Compactor, error) {
+	if cfg.Store == nil || cfg.DataRemote == nil || cfg.Flusher == nil || cfg.Pins == nil || cfg.Staging == nil {
+		return nil, errors.New("CompactorConfig missing required dependencies")
+	}
+	segMax := cfg.SegmentMaxSize
+	if segMax <= 0 {
+		segMax = defaultSegmentMaxSize
+	}
+	grace := cfg.TombstoneGrace
+	if grace < 0 {
+		grace = defaultTombstoneGrace
+	}
+	if grace == 0 {
+		grace = defaultTombstoneGrace
+	}
+	thresh := cfg.CompactThreshold
+	if thresh <= 0 {
+		thresh = defaultCompactThreshold
+	}
+	interval := cfg.CompactInterval
+	if interval <= 0 {
+		interval = defaultCompactInterval
+	}
+	minAge := cfg.MinSegmentAge
+	if minAge <= 0 {
+		minAge = defaultMinSegmentAge
+	}
+	drain := cfg.DrainDelay
+	if drain <= 0 {
+		drain = defaultDrainDelay
+	}
+	orphanAge := cfg.OrphanMinAge
+	if orphanAge <= 0 {
+		orphanAge = defaultOrphanMinAge
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Compactor{
+		store:            cfg.Store,
+		dataRemote:       cfg.DataRemote,
+		flusher:          cfg.Flusher,
+		pins:             cfg.Pins,
+		staging:          cfg.Staging,
+		segmentMaxSize:   segMax,
+		tombstoneGrace:   grace,
+		compactThreshold: thresh,
+		compactInterval:  interval,
+		minSegmentAge:    minAge,
+		drainDelay:       drain,
+		orphanMinAge:     orphanAge,
+		logger:           logger,
+	}, nil
+}
+
+// Run executes periodic compaction sweeps until ctx is cancelled.
+func (c *Compactor) Run(ctx context.Context) {
+	ticker := time.NewTicker(c.compactInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := c.CompactOnce(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				c.logger.Error("periodic compaction failed", "err", err)
+			}
+		}
+	}
+}
+
+// CompactOnce runs one full compaction, draining cleanup, and orphan .seg sweep cycle.
+func (c *Compactor) CompactOnce(ctx context.Context) error {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+
+	now := time.Now()
+	graceCutoff := now.Add(-c.tombstoneGrace).Unix()
+	minSegCreatedAt := now.Add(-c.minSegmentAge).Unix()
+
+	candidates, err := c.store.CompactCandidates(ctx, minSegCreatedAt, graceCutoff, c.compactThreshold)
+	if err != nil {
+		return fmt.Errorf("query compact candidates: %w", err)
+	}
+
+	var (
+		newSegments  []store.SegmentRecord
+		moves        []store.CompactMove
+		sourceSegIDs []string
+	)
+
+	if len(candidates) > 0 {
+		newSegments, moves, sourceSegIDs, err = c.repackCandidates(ctx, candidates, graceCutoff, now.Unix())
+		if err != nil {
+			return err
+		}
+	}
+
+	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postUploadCommitGrace)
+	purged, err := c.store.CommitCompaction(commitCtx, newSegments, moves, sourceSegIDs, graceCutoff, now.Add(c.drainDelay).Unix())
+	cancel()
+	if err != nil {
+		return fmt.Errorf("commit compaction: %w", err)
+	}
+
+	for _, ref := range purged {
+		if ref.PinnedLocal {
+			_ = os.Remove(c.store.MetaPath(ref.Type, ref.Name))
+		}
+		if ref.StagingName != "" {
+			_ = os.Remove(c.store.StagingPath(ref.StagingName))
+			if ref.Type == format.TypeData {
+				c.staging.Release(ref.Size)
+			}
+		}
+	}
+
+	if len(newSegments) > 0 || len(sourceSegIDs) > 0 || len(purged) > 0 {
+		c.flusher.MarkMetaDirty()
+	}
+	// Always flush any pending persisted/in-memory meta snapshot BEFORE deleting DRAINING remote segments.
+	if err := c.flusher.PublishMetaIfDirty(ctx); err != nil {
+		return fmt.Errorf("publish meta before drain delete: %w", err)
+	}
+
+	if err := c.deleteReadyDrainingSegments(ctx); err != nil {
+		return err
+	}
+	if err := c.sweepOrphanSegments(ctx, now); err != nil {
+		return err
+	}
+
+	return c.flusher.PublishMetaIfDirty(ctx)
+}
+
+type compactOutSegment struct {
+	segID    string
+	filePath string
+	file     *os.File
+	size     int64
+}
+
+func (c *Compactor) repackCandidates(ctx context.Context, candidates []store.CompactCandidate, graceCutoff int64, nowUnix int64) ([]store.SegmentRecord, []store.CompactMove, []string, error) {
+	var (
+		newSegments  []store.SegmentRecord
+		moves        []store.CompactMove
+		sourceSegIDs []string
+		currOut      *compactOutSegment
+	)
+
+	cleanupCurr := func() {
+		if currOut != nil {
+			if currOut.file != nil {
+				_ = currOut.file.Close()
+			}
+			_ = os.Remove(currOut.filePath)
+			currOut = nil
+		}
+	}
+	defer cleanupCurr()
+
+	flushCurrOut := func() error {
+		if currOut == nil {
+			return nil
+		}
+		if err := currOut.file.Sync(); err != nil {
+			return err
+		}
+		if err := currOut.file.Close(); err != nil {
+			currOut.file = nil
+			return err
+		}
+		currOut.file = nil
+
+		remotePath := "/segments/" + currOut.segID + ".seg"
+		filePath := currOut.filePath
+		totalSize := currOut.size
+		err := c.dataRemote.Put(ctx, remotePath, totalSize, func() (io.ReadCloser, error) {
+			return os.Open(filePath)
+		})
+		_ = os.Remove(filePath)
+		if err != nil {
+			currOut = nil
+			return fmt.Errorf("upload compacted segment %s: %w", remotePath, err)
+		}
+		newSegments = append(newSegments, store.SegmentRecord{
+			SegID:      currOut.segID,
+			TotalBytes: totalSize,
+			State:      "ACTIVE",
+			CreatedAt:  nowUnix,
+		})
+		currOut = nil
+		return nil
+	}
+
+	openNextOut := func() error {
+		segID := format.NewULID()
+		fp := filepath.Join(c.store.TmpDir(), "compact-"+segID+".seg")
+		f, err := os.OpenFile(fp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			return err
+		}
+		currOut = &compactOutSegment{segID: segID, filePath: fp, file: f}
+		return nil
+	}
+
+	for _, cand := range candidates {
+		retained, err := c.store.SegmentRetainedObjects(ctx, cand.SegID, graceCutoff)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if len(retained) == 0 {
+			sourceSegIDs = append(sourceSegIDs, cand.SegID)
+			continue
+		}
+
+		rc, _, err := c.dataRemote.GetStream(ctx, "/segments/"+cand.SegID+".seg")
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("stream candidate segment %s: %w", cand.SegID, err)
+		}
+
+		streamErr := func() error {
+			defer func() { _ = rc.Close() }()
+			for {
+				hdr, err := format.ReadRSEGHeader(rc)
+				if errors.Is(err, io.EOF) {
+					return nil
+				}
+				if err != nil {
+					return fmt.Errorf("read RSEG header in %s: %w", cand.SegID, err)
+				}
+				name := format.ObjectNameFromDigest(hdr.Type, hdr.SHA256)
+				key := string(hdr.Type) + "/" + name
+				_, keep := retained[key]
+
+				if !keep {
+					if err := skipAndVerifyPayload(rc, hdr.PayloadLen, hdr.SHA256); err != nil {
+						return fmt.Errorf("verify skipped payload %s in %s: %w", key, cand.SegID, err)
+					}
+					continue
+				}
+
+				recTotal := int64(format.RSEGHeaderSize) + int64(hdr.PayloadLen)
+				if currOut != nil && currOut.size > 0 && currOut.size+recTotal > c.segmentMaxSize {
+					if err := flushCurrOut(); err != nil {
+						return err
+					}
+				}
+				if currOut == nil {
+					if err := openNextOut(); err != nil {
+						return err
+					}
+				}
+
+				hdrBytes, err := hdr.Encode()
+				if err != nil {
+					return err
+				}
+				if _, err := currOut.file.Write(hdrBytes[:]); err != nil {
+					return err
+				}
+				payloadOffset := currOut.size + int64(format.RSEGHeaderSize)
+				if err := copyAndVerifyPayload(currOut.file, rc, hdr.PayloadLen, hdr.SHA256); err != nil {
+					return fmt.Errorf("copy/verify retained payload %s in %s: %w", key, cand.SegID, err)
+				}
+				currOut.size += recTotal
+
+				moves = append(moves, store.CompactMove{
+					Type:             hdr.Type,
+					Name:             name,
+					OldSegID:         cand.SegID,
+					NewSegID:         currOut.segID,
+					NewPayloadOffset: payloadOffset,
+				})
+			}
+		}()
+		if streamErr != nil {
+			return nil, nil, nil, streamErr
+		}
+		sourceSegIDs = append(sourceSegIDs, cand.SegID)
+	}
+
+	if err := flushCurrOut(); err != nil {
+		return nil, nil, nil, err
+	}
+	return newSegments, moves, sourceSegIDs, nil
+}
+
+func skipAndVerifyPayload(r io.Reader, length uint64, expected [32]byte) error {
+	return copyAndVerifyPayload(io.Discard, r, length, expected)
+}
+
+func copyAndVerifyPayload(dst io.Writer, src io.Reader, length uint64, expected [32]byte) error {
+	hasher := sha256.New()
+	bufPtr := getIOBuf()
+	n, err := io.CopyBuffer(io.MultiWriter(dst, hasher), io.LimitReader(src, int64(length)), *bufPtr)
+	putIOBuf(bufPtr)
+	if err != nil {
+		return err
+	}
+	if uint64(n) != length {
+		return io.ErrUnexpectedEOF
+	}
+	if !subtleEqualHash(hasher.Sum(nil), expected[:]) {
+		return errors.New("SHA-256 mismatch")
+	}
+	return nil
+}
+
+func (c *Compactor) deleteReadyDrainingSegments(ctx context.Context) error {
+	ready, err := c.store.DrainingSegmentsReady(ctx, time.Now().Unix())
+	if err != nil {
+		return err
+	}
+	for _, segID := range ready {
+		if !c.pins.TryMarkDeleting(segID) {
+			continue
+		}
+		if err := c.dataRemote.Delete(ctx, "/segments/"+segID+".seg"); err != nil {
+			c.pins.UnmarkDeleting(segID)
+			c.logger.Warn("failed to delete draining segment", "seg_id", segID, "err", err)
+			continue
+		}
+		commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postUploadCommitGrace)
+		merr := c.store.MarkSegmentDeleted(commitCtx, segID)
+		cancel()
+		c.pins.UnmarkDeleting(segID)
+		if merr != nil {
+			return merr
+		}
+		c.flusher.MarkMetaDirty()
+		c.logger.Info("deleted drained segment", "seg_id", segID)
+	}
+	return nil
+}
+
+func (c *Compactor) sweepOrphanSegments(ctx context.Context, now time.Time) error {
+	entries, err := c.dataRemote.List(ctx, "/segments")
+	if errors.Is(err, remote.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("list remote segments for orphan sweep: %w", err)
+	}
+	known, err := c.store.KnownSegmentIDs(ctx)
+	if err != nil {
+		return err
+	}
+
+	for _, ent := range entries {
+		if !strings.HasSuffix(ent.Name, ".seg") {
+			continue
+		}
+		segID := strings.TrimSuffix(ent.Name, ".seg")
+		if _, ok := known[segID]; ok {
+			continue
+		}
+		ts, err := format.ParseULIDTime(segID)
+		if err != nil {
+			continue
+		}
+		if now.Sub(ts) < c.orphanMinAge {
+			continue
+		}
+		if err := c.dataRemote.Delete(ctx, "/segments/"+ent.Name); err != nil {
+			c.logger.Warn("failed to delete orphan segment", "file", ent.Name, "err", err)
+			continue
+		}
+		c.logger.Info("deleted crash-orphan segment", "file", ent.Name)
+	}
+	return nil
+}

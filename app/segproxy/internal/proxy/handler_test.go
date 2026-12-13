@@ -1,0 +1,649 @@
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/bcrypt"
+
+	"github.com/MagicNeko-Project/segproxy/internal/format"
+	"github.com/MagicNeko-Project/segproxy/internal/remote"
+	"github.com/MagicNeko-Project/segproxy/internal/store"
+)
+
+type stubFlusher struct {
+	triggers  atomic.Int32
+	dirty     atomic.Int32
+	onTrigger func()
+}
+
+func (s *stubFlusher) Trigger() {
+	s.triggers.Add(1)
+	if s.onTrigger != nil {
+		s.onTrigger()
+	}
+}
+func (s *stubFlusher) TriggerPressure()                      { s.Trigger() }
+func (s *stubFlusher) FlushAndPublish(context.Context) error { return nil }
+func (s *stubFlusher) MarkMetaDirty()                        { s.dirty.Add(1) }
+
+type memRemote struct {
+	mu      sync.Mutex
+	files   map[string][]byte
+	getHits atomic.Int32
+}
+
+func newMemRemote() *memRemote {
+	return &memRemote{files: make(map[string][]byte)}
+}
+
+func (m *memRemote) EnsureDirs(context.Context, ...string) error { return nil }
+func (m *memRemote) Put(_ context.Context, p string, _ int64, getBody func() (io.ReadCloser, error)) error {
+	if getBody == nil {
+		m.mu.Lock()
+		m.files[p] = nil
+		m.mu.Unlock()
+		return nil
+	}
+	rc, err := getBody()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rc.Close() }()
+	b, err := io.ReadAll(rc)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.files[p] = b
+	m.mu.Unlock()
+	return nil
+}
+func (m *memRemote) GetStream(_ context.Context, p string) (io.ReadCloser, int64, error) {
+	m.mu.Lock()
+	b, ok := m.files[p]
+	m.mu.Unlock()
+	if !ok {
+		return nil, 0, remote.ErrNotFound
+	}
+	return io.NopCloser(bytes.NewReader(b)), int64(len(b)), nil
+}
+func (m *memRemote) GetRange(_ context.Context, p string, start, end int64) (io.ReadCloser, error) {
+	m.getHits.Add(1)
+	m.mu.Lock()
+	b, ok := m.files[p]
+	m.mu.Unlock()
+	if !ok {
+		return nil, remote.ErrNotFound
+	}
+	if start < 0 || end >= int64(len(b)) || end < start {
+		return nil, errors.New("range out of bounds")
+	}
+	cp := append([]byte(nil), b[start:end+1]...)
+	return io.NopCloser(bytes.NewReader(cp)), nil
+}
+func (m *memRemote) Delete(_ context.Context, p string) error {
+	m.mu.Lock()
+	delete(m.files, p)
+	m.mu.Unlock()
+	return nil
+}
+func (m *memRemote) List(_ context.Context, dir string) ([]remote.RemoteEntry, error) {
+	return nil, nil
+}
+
+func newTestHandler(t *testing.T, stagingCap, diskCap int64, htpasswd string) (*Handler, *store.Store, *memRemote, *StagingBudget, *CacheManager, *ReaderPins, *stubFlusher) {
+	t.Helper()
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	rem := newMemRemote()
+	cm, err := NewCacheManager(st, diskCap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb := NewStagingBudget(stagingCap, 0)
+	pins := NewReaderPins()
+	fl := &stubFlusher{}
+	h, err := NewHandler(HandlerConfig{
+		Store:        st,
+		DataRemote:   rem,
+		Cache:        cm,
+		Staging:      sb,
+		Pins:         pins,
+		Flusher:      fl,
+		HtpasswdPath: htpasswd,
+		MinFreeDisk:  1024, // allow tests on small tmpfs
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h, st, rem, sb, cm, pins, fl
+}
+
+func TestHandlerResticRESTSurfaceAndCache(t *testing.T) {
+	h, st, rem, sb, _, _, _ := newTestHandler(t, 16<<20, 64<<20, "")
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	// POST /?create=true and DELETE / -> 501
+	resp, err := http.Post(srv.URL+"/?create=true", "application/octet-stream", nil)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("create repo status=%v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	reqDelRoot, _ := http.NewRequest(http.MethodDelete, srv.URL+"/", nil)
+	resp, err = http.DefaultClient.Do(reqDelRoot)
+	if err != nil || resp.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("DELETE / status=%v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	// POST /config once -> 200, second -> 403
+	cfgBytes := []byte(`{"id":"repo1"}`)
+	resp, _ = http.Post(srv.URL+"/config", "application/octet-stream", bytes.NewReader(cfgBytes))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("first POST /config = %d", resp.StatusCode)
+	}
+	_ = resp.Body.Close()
+
+	resp, _ = http.Post(srv.URL+"/config", "application/octet-stream", bytes.NewReader(cfgBytes))
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("second POST /config = %d, want 403", resp.StatusCode)
+	}
+	_ = resp.Body.Close()
+
+	// Bad SHA-256 on POST /data/<hash> -> 400
+	badHash := hex.EncodeToString(make([]byte, 32))
+	resp, _ = http.Post(srv.URL+"/data/"+badHash, "application/octet-stream", bytes.NewBufferString("mismatch"))
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("mismatched hash POST = %d, want 400", resp.StatusCode)
+	}
+	_ = resp.Body.Close()
+
+	// Valid POST /data/<hash> -> staged locally, Range GET works, v1 & v2 LIST work.
+	pack := []byte("0123456789abcdefghij")
+	packSum := sha256.Sum256(pack)
+	packName := hex.EncodeToString(packSum[:])
+
+	resp, _ = http.Post(srv.URL+"/data/"+packName, "application/octet-stream", bytes.NewReader(pack))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("valid POST /data = %d", resp.StatusCode)
+	}
+	_ = resp.Body.Close()
+	if sb.Used() != int64(len(pack)) {
+		t.Fatalf("staging used = %d, want %d", sb.Used(), len(pack))
+	}
+
+	// Idempotent re-POST should keep staging used unchanged.
+	resp, _ = http.Post(srv.URL+"/data/"+packName, "application/octet-stream", bytes.NewReader(pack))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("idempotent POST /data = %d", resp.StatusCode)
+	}
+	_ = resp.Body.Close()
+	if sb.Used() != int64(len(pack)) {
+		t.Fatalf("staging used after idempotent POST = %d, want %d", sb.Used(), len(pack))
+	}
+
+	// LIST v1
+	resp, _ = http.Get(srv.URL + "/data/")
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != mimeTypeAPIV1 {
+		t.Fatalf("LIST v1 headers unexpected: status=%d ct=%s", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	var namesV1 []string
+	_ = json.NewDecoder(resp.Body).Decode(&namesV1)
+	_ = resp.Body.Close()
+	if len(namesV1) != 1 || namesV1[0] != packName {
+		t.Fatalf("LIST v1 = %+v", namesV1)
+	}
+
+	// HEAD /data/<hash>
+	resp, _ = http.Head(srv.URL + "/data/" + packName)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.ContentLength != int64(len(pack)) {
+		t.Fatalf("HEAD = (%d, CL=%d), want (200, %d)", resp.StatusCode, resp.ContentLength, len(pack))
+	}
+
+	// LIST v2
+	reqList, _ := http.NewRequest(http.MethodGet, srv.URL+"/data/", nil)
+	reqList.Header.Set("Accept", mimeTypeAPIV2)
+	resp, _ = http.DefaultClient.Do(reqList)
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != mimeTypeAPIV2 {
+		t.Fatalf("LIST v2 headers unexpected: status=%d ct=%s", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	var items []store.ListItem
+	_ = json.NewDecoder(resp.Body).Decode(&items)
+	_ = resp.Body.Close()
+	if len(items) != 1 || items[0].Name != packName || items[0].Size != int64(len(pack)) {
+		t.Fatalf("LIST v2 = %+v", items)
+	}
+
+	// Empty LIST returns [] (not null)
+	resp, _ = http.Get(srv.URL + "/snapshots/")
+	rawSnapList, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(rawSnapList) != "[]" {
+		t.Fatalf("empty LIST = %q, want []", rawSnapList)
+	}
+
+	// Locks lifecycle: hash mismatch -> 400, valid -> 200, duplicate -> 403
+	resp, _ = http.Post(srv.URL+"/locks/"+badHash, "application/octet-stream", bytes.NewBufferString("wrong"))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("lock hash mismatch = %d, want 400", resp.StatusCode)
+	}
+	lockBody := []byte("lock payload")
+	lockSum := sha256.Sum256(lockBody)
+	lockName := hex.EncodeToString(lockSum[:])
+	resp, _ = http.Post(srv.URL+"/locks/"+lockName, "application/octet-stream", bytes.NewReader(lockBody))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST lock = %d", resp.StatusCode)
+	}
+	_ = resp.Body.Close()
+	resp, _ = http.Post(srv.URL+"/locks/"+lockName, "application/octet-stream", bytes.NewReader(lockBody))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("duplicate POST lock = %d, want 403", resp.StatusCode)
+	}
+
+	// Simulate remote segment for cache-miss coalesced Range read.
+	remotePack := []byte("REMOTE_PACK_PAYLOAD_DATA_XYZ")
+	remoteSum := sha256.Sum256(remotePack)
+	remoteName := hex.EncodeToString(remoteSum[:])
+	ctx := context.Background()
+	if _, err := st.UpsertStagedObject(ctx, format.TypeData, remoteName, int64(len(remotePack)), remoteSum, "data-"+remoteName+".1", 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimStagedBatch(ctx, 1<<20, false); err != nil {
+		t.Fatal(err)
+	}
+	segID := format.NewULID()
+	// Put remote pack at offset 48 inside remote segment.
+	segBuf := append(make([]byte, 48), remotePack...)
+	_ = rem.Put(ctx, "/segments/"+segID+".seg", int64(len(segBuf)), func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(segBuf)), nil
+	})
+	if _, err := st.CommitFlushedSegment(ctx, segID, int64(len(segBuf)), 101, []store.FlushedItemPlacement{
+		{Type: format.TypeData, Name: remoteName, Gen: 1, StagingName: "data-" + remoteName + ".1", PayloadOffset: 48},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Do NOT put into cache/; force remote fetch + Range 7..10 ("PACK").
+	reqRange, _ := http.NewRequest(http.MethodGet, srv.URL+"/data/"+remoteName, nil)
+	reqRange.Header.Set("Range", "bytes=7-10")
+	resp, _ = http.DefaultClient.Do(reqRange)
+	gotRange, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusPartialContent || string(gotRange) != "PACK" {
+		t.Fatalf("cache-miss range = (%d, %q), want (206, PACK)", resp.StatusCode, gotRange)
+	}
+	// Second read must hit cache/ with 0 extra remote GetRange calls.
+	hitsBefore := rem.getHits.Load()
+	resp, _ = http.Get(srv.URL + "/data/" + remoteName)
+	gotFull, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(gotFull) != string(remotePack) || rem.getHits.Load() != hitsBefore {
+		t.Fatalf("expected cache hit; full=%q hitsBefore=%d after=%d", gotFull, hitsBefore, rem.getHits.Load())
+	}
+
+	// DELETE tombstones remote object -> GET returns 404, re-DELETE returns 200 (idempotent).
+	reqDel, _ := http.NewRequest(http.MethodDelete, srv.URL+"/data/"+remoteName, nil)
+	resp, _ = http.DefaultClient.Do(reqDel)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE = %d", resp.StatusCode)
+	}
+	reqDel2, _ := http.NewRequest(http.MethodDelete, srv.URL+"/data/"+remoteName, nil)
+	resp, _ = http.DefaultClient.Do(reqDel2)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("repeat DELETE = %d, want 200", resp.StatusCode)
+	}
+	resp, _ = http.Get(srv.URL + "/data/" + remoteName)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET tombstoned = %d, want 404", resp.StatusCode)
+	}
+}
+
+type blockingRangeRemote struct {
+	*memRemote
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingRangeRemote) GetRange(ctx context.Context, p string, start, end int64) (io.ReadCloser, error) {
+	select {
+	case <-b.started:
+	default:
+		close(b.started)
+	}
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return b.memRemote.GetRange(ctx, p, start, end)
+}
+
+func TestHandlerSingleflightLeaderCancelAndCachePinning(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := &blockingRangeRemote{
+		memRemote: newMemRemote(),
+		started:   make(chan struct{}),
+		release:   make(chan struct{}),
+	}
+	// Tiny diskCap (1 byte) forces immediate self-eviction as soon as CacheManager unpins!
+	cm, err := NewCacheManager(st, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewHandler(HandlerConfig{
+		Store:       st,
+		DataRemote:  rem,
+		Cache:       cm,
+		Staging:     NewStagingBudget(16<<20, 0),
+		Pins:        NewReaderPins(),
+		MinFreeDisk: 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	pack := []byte("COALESCED_LEADER_CANCEL_TEST")
+	sum := sha256.Sum256(pack)
+	name := hex.EncodeToString(sum[:])
+	ctx := context.Background()
+	if _, err := st.UpsertStagedObject(ctx, format.TypeData, name, int64(len(pack)), sum, "data-"+name+".1", 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimStagedBatch(ctx, 1<<20, false); err != nil {
+		t.Fatal(err)
+	}
+	segID := format.NewULID()
+	segBuf := append(make([]byte, 48), pack...)
+	_ = rem.Put(ctx, "/segments/"+segID+".seg", int64(len(segBuf)), func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(segBuf)), nil
+	})
+	if _, err := st.CommitFlushedSegment(ctx, segID, int64(len(segBuf)), 101, []store.FlushedItemPlacement{
+		{Type: format.TypeData, Name: name, Gen: 1, StagingName: "data-" + name + ".1", PayloadOffset: 48},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Leader cancels its request while singleflight download is blocked.
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderDone := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequestWithContext(leaderCtx, http.MethodGet, srv.URL+"/data/"+name, nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			leaderDone <- err
+			return
+		}
+		_ = resp.Body.Close()
+		leaderDone <- nil
+	}()
+
+	<-rem.started
+
+	// Follower arrives while leader is in flight; then leader cancels.
+	followerDone := make(chan int, 1)
+	followerBody := make(chan string, 1)
+	go func() {
+		resp, err := http.Get(srv.URL + "/data/" + name)
+		if err != nil {
+			followerDone <- 0
+			followerBody <- err.Error()
+			return
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		followerDone <- resp.StatusCode
+		followerBody <- string(b)
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+	cancelLeader()
+	<-leaderDone
+	close(rem.release)
+
+	code := <-followerDone
+	body := <-followerBody
+	if code != http.StatusOK || body != string(pack) {
+		t.Fatalf("follower after leader cancel got (%d, %q), want (200, %q)", code, body, pack)
+	}
+	// Close server so leader's detached server goroutine finishes Unpin, then deferred eviction clears cache.
+	srv.Close()
+	if cm.CacheBytes() != 0 {
+		t.Fatalf("expected deferred eviction after Unpin, CacheBytes = %d", cm.CacheBytes())
+	}
+}
+
+func TestHandlerStagingBudgetNoLeakOnRePostRevertedTombstone(t *testing.T) {
+	h, st, _, sb, _, _, _ := newTestHandler(t, 64<<20, 64<<20, "")
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	pack := []byte("REVERTED_TOMBSTONE_PACK")
+	sum := sha256.Sum256(pack)
+	name := hex.EncodeToString(sum[:])
+
+	resp, _ := http.Post(srv.URL+"/data/"+name, "application/octet-stream", bytes.NewReader(pack))
+	_ = resp.Body.Close()
+	if sb.Used() != int64(len(pack)) {
+		t.Fatalf("initial used = %d, want %d", sb.Used(), len(pack))
+	}
+
+	ctx := context.Background()
+	batch, err := st.ClaimStagedBatch(ctx, 1<<20, false)
+	if err != nil || len(batch) != 1 {
+		t.Fatal(err)
+	}
+	// Delete while FLUSHING, then revert FLUSHING -> STAGED (simulating failed flush).
+	if _, err := st.DeleteObject(ctx, format.TypeData, name, 200); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RevertFlushingToStaged(ctx, batch); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-POST identical pack: must release old staging reservation so Used stays len(pack).
+	resp, _ = http.Post(srv.URL+"/data/"+name, "application/octet-stream", bytes.NewReader(pack))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("re-POST status = %d", resp.StatusCode)
+	}
+	if sb.Used() != int64(len(pack)) {
+		t.Fatalf("staging budget leaked: used = %d, want %d", sb.Used(), len(pack))
+	}
+}
+
+func TestHandlerLargePackPassThroughAndRange416(t *testing.T) {
+	h, st, rem, _, _, _, _ := newTestHandler(t, 16<<20, 64<<20, "")
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	// Create a >32 MiB object record in SQLite backed by memRemote (using sparse test slice of 33 MiB).
+	size := int64(cacheCoalesceMaxBytes + 1024)
+	payload := make([]byte, size)
+	copy(payload[100:], []byte("PASS_THROUGH_SLICE"))
+	sum := sha256.Sum256(payload)
+	name := hex.EncodeToString(sum[:])
+
+	ctx := context.Background()
+	if _, err := st.UpsertStagedObject(ctx, format.TypeData, name, size, sum, "data-"+name+".1", 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimStagedBatch(ctx, size+1024, false); err != nil {
+		t.Fatal(err)
+	}
+	segID := format.NewULID()
+	segData := append(make([]byte, 48), payload...)
+	_ = rem.Put(ctx, "/segments/"+segID+".seg", int64(len(segData)), func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(segData)), nil
+	})
+	if _, err := st.CommitFlushedSegment(ctx, segID, int64(len(segData)), 101, []store.FlushedItemPlacement{
+		{Type: format.TypeData, Name: name, Gen: 1, StagingName: "data-" + name + ".1", PayloadOffset: 48},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/data/"+name, nil)
+	req.Header.Set("Range", "bytes=100-117")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	wantCR := "bytes 100-117/" + strconv.FormatInt(size, 10)
+	if resp.StatusCode != http.StatusPartialContent || string(got) != "PASS_THROUGH_SLICE" || resp.Header.Get("Content-Range") != wantCR {
+		t.Fatalf("passthrough range = (%d, %q, CR=%q)", resp.StatusCode, got, resp.Header.Get("Content-Range"))
+	}
+	// Must NOT populate cache/
+	if _, err := os.Stat(st.CachePath(name)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected >32MiB pack not to enter cache, stat err=%v", err)
+	}
+
+	// Out-of-bounds Range -> 416
+	req416, _ := http.NewRequest(http.MethodGet, srv.URL+"/data/"+name, nil)
+	req416.Header.Set("Range", "bytes=999999999-")
+	resp, _ = http.DefaultClient.Do(req416)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestedRangeNotSatisfiable {
+		t.Fatalf("OOB Range = %d, want 416", resp.StatusCode)
+	}
+}
+
+func TestHandlerStagingBackpressureAndHtpasswdAuth(t *testing.T) {
+	// Write htpasswd with bcrypt and {SHA}
+	bHash, err := bcrypt.GenerateFromPassword([]byte("secret1"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1 := sha1.Sum([]byte("secret2"))
+	htPath := filepath.Join(t.TempDir(), ".htpasswd")
+	htContent := "alice:" + string(bHash) + "\nbob:{SHA}" + base64.StdEncoding.EncodeToString(s1[:]) + "\n"
+	if err := os.WriteFile(htPath, []byte(htContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	h, _, _, sb, _, _, _ := newTestHandler(t, 10, 1<<20, htPath)
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	// Unauthenticated -> 401
+	resp, _ := http.Get(srv.URL + "/data/")
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth = %d, want 401", resp.StatusCode)
+	}
+
+	// Valid bcrypt auth
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/data/", nil)
+	req.SetBasicAuth("alice", "secret1")
+	resp, _ = http.DefaultClient.Do(req)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("alice auth = %d, want 200", resp.StatusCode)
+	}
+
+	// Valid {SHA} auth + test staging cap wake/release
+	d1 := []byte("0123456789") // fills 10-byte cap
+	d1Sum := sha256.Sum256(d1)
+	req1, _ := http.NewRequest(http.MethodPost, srv.URL+"/data/"+hex.EncodeToString(d1Sum[:]), bytes.NewReader(d1))
+	req1.SetBasicAuth("bob", "secret2")
+	resp, _ = http.DefaultClient.Do(req1)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("first upload = %d, want 200", resp.StatusCode)
+	}
+
+	// Second upload blocks until staging releases, then succeeds.
+	d2 := []byte("abcdefghij")
+	d2Sum := sha256.Sum256(d2)
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		sb.Release(10)
+	}()
+	req2, _ := http.NewRequest(http.MethodPost, srv.URL+"/data/"+hex.EncodeToString(d2Sum[:]), bytes.NewReader(d2))
+	req2.SetBasicAuth("bob", "secret2")
+	resp, err = http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("blocked upload after release = %d, want 200", resp.StatusCode)
+	}
+
+	// Tiny metadata (<4MiB) bypasses full staging budget!
+	snap := []byte("tiny-snapshot")
+	snapSum := sha256.Sum256(snap)
+	req3, _ := http.NewRequest(http.MethodPost, srv.URL+"/snapshots/"+hex.EncodeToString(snapSum[:]), bytes.NewReader(snap))
+	req3.SetBasicAuth("bob", "secret2")
+	resp, _ = http.DefaultClient.Do(req3)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("metadata bypass upload = %d, want 200", resp.StatusCode)
+	}
+}
+
+func TestCacheManagerLRUEviction(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cm, err := NewCacheManager(st, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm.diskCap = cm.nonCacheDiskBytes() + 200
+	now := time.Now()
+	for i, name := range []string{"a", "b", "c"} {
+		if err := os.WriteFile(st.CachePath(name), bytes.Repeat([]byte("x"), 90), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cm.Put(name, 90, now.Add(time.Duration(i)*time.Second))
+	}
+	// Total 270 > 200 -> oldest ("a") must be evicted, leaving "b" and "c" (180 <= 200).
+	if _, err := os.Stat(st.CachePath("a")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected 'a' to be evicted, stat err=%v", err)
+	}
+	if cm.CacheBytes() != 180 {
+		t.Fatalf("CacheBytes = %d, want 180", cm.CacheBytes())
+	}
+}

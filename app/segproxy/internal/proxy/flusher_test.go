@@ -1,0 +1,585 @@
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"errors"
+	"io"
+	"os"
+	"path"
+	"sort"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/MagicNeko-Project/segproxy/internal/format"
+	"github.com/MagicNeko-Project/segproxy/internal/remote"
+	"github.com/MagicNeko-Project/segproxy/internal/store"
+)
+
+type fullMemRemote struct {
+	*memRemote
+	failNextPut atomic.Bool
+}
+
+func newFullMemRemote() *fullMemRemote {
+	return &fullMemRemote{memRemote: newMemRemote()}
+}
+
+func (m *fullMemRemote) Put(ctx context.Context, p string, size int64, getBody func() (io.ReadCloser, error)) error {
+	if m.failNextPut.Swap(false) {
+		return errors.New("injected remote PUT error")
+	}
+	return m.memRemote.Put(ctx, p, size, getBody)
+}
+
+func (m *fullMemRemote) List(_ context.Context, dir string) ([]remote.RemoteEntry, error) {
+	prefix := strings.TrimRight(path.Clean("/"+dir), "/") + "/"
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []remote.RemoteEntry
+	for k, v := range m.files {
+		if strings.HasPrefix(k, prefix) {
+			rest := strings.TrimPrefix(k, prefix)
+			if rest != "" && !strings.Contains(rest, "/") {
+				out = append(out, remote.RemoteEntry{
+					Name:    rest,
+					Size:    int64(len(v)),
+					ModTime: time.Now(),
+				})
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+func stageTestObject(t *testing.T, st *store.Store, sb *StagingBudget, objType format.ObjectType, data []byte) string {
+	t.Helper()
+	sum := sha256.Sum256(data)
+	name := format.ObjectNameFromDigest(objType, sum)
+	stagingName := string(objType) + "-" + name + "." + format.NewULID()
+	if err := os.WriteFile(st.StagingPath(stagingName), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if objType == format.TypeData {
+		if err := sb.Reserve(context.Background(), int64(len(data)), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := st.UpsertStagedObject(context.Background(), objType, name, int64(len(data)), sum, stagingName, time.Now().Unix())
+	if err != nil || res.Status != store.UpsertStaged {
+		t.Fatalf("stageTestObject upsert = %+v err=%v", res, err)
+	}
+	if format.IsPinnedMetadata(objType) {
+		if err := linkMetaFile(st.StagingPath(stagingName), st.MetaPath(objType, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return name
+}
+
+func TestFlusherRSEGOrderingCachePromotionAndRetry(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := newFullMemRemote()
+	cm, err := NewCacheManager(st, 64<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb := NewStagingBudget(64<<20, 0)
+
+	var key [store.MetaKeySize]byte
+	_, _ = rand.Read(key[:])
+
+	fl, err := NewFlusher(FlusherConfig{
+		Store:          st,
+		DataRemote:     rem,
+		Cache:          cm,
+		Staging:        sb,
+		MetaKey:        key[:],
+		SegmentSize:    1024,
+		SegmentMaxSize: 4096,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Stage in reverse priority order: snapshot, index, data, keys, config.
+	snapName := stageTestObject(t, st, sb, format.TypeSnapshots, []byte("snapshot-bytes"))
+	idxName := stageTestObject(t, st, sb, format.TypeIndex, []byte("index-bytes"))
+	dataName := stageTestObject(t, st, sb, format.TypeData, []byte("data-pack-bytes"))
+	keyName := stageTestObject(t, st, sb, format.TypeKeys, []byte("key-bytes"))
+	cfgName := stageTestObject(t, st, sb, format.TypeConfig, []byte("cfg-bytes"))
+	_ = idxName
+	_ = keyName
+	_ = cfgName
+
+	ctx := context.Background()
+	// First PUT fails: objects must revert cleanly to STAGED with staging files intact.
+	rem.failNextPut.Store(true)
+	if err := fl.FlushAndPublish(ctx); err == nil {
+		t.Fatal("expected first FlushAndPublish to fail on injected PUT error")
+	}
+	if sb.Used() != int64(len("data-pack-bytes")) {
+		t.Fatalf("staging budget after failed flush = %d, want %d", sb.Used(), len("data-pack-bytes"))
+	}
+
+	// Second flush succeeds.
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatalf("second FlushAndPublish failed: %v", err)
+	}
+	if sb.Used() != 0 {
+		t.Fatalf("staging budget after successful flush = %d, want 0", sb.Used())
+	}
+
+	// Verify data pack was promoted to cache/ and snapshot is in meta/.
+	if _, err := os.Stat(st.CachePath(dataName)); err != nil {
+		t.Fatalf("expected data pack in cache/: %v", err)
+	}
+	if _, err := os.Stat(st.MetaPath(format.TypeSnapshots, snapName)); err != nil {
+		t.Fatalf("expected snapshot in meta/: %v", err)
+	}
+
+	// Verify remote .seg record order: config -> keys -> data -> index -> snapshots.
+	segs, err := rem.List(ctx, "/segments")
+	if err != nil || len(segs) != 1 {
+		t.Fatalf("remote segments = %+v, err=%v", segs, err)
+	}
+	rc, _, err := rem.GetStream(ctx, "/segments/"+segs[0].Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rc.Close() }()
+
+	var gotTypes []format.ObjectType
+	for {
+		hdr, err := format.ReadRSEGHeader(rc)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("ReadRSEGHeader failed: %v", err)
+		}
+		gotTypes = append(gotTypes, hdr.Type)
+		payload := make([]byte, hdr.PayloadLen)
+		if _, err := io.ReadFull(rc, payload); err != nil {
+			t.Fatal(err)
+		}
+		if sha256.Sum256(payload) != hdr.SHA256 {
+			t.Fatalf("segment record %s sha256 mismatch", hdr.Type)
+		}
+	}
+	wantOrder := []format.ObjectType{format.TypeConfig, format.TypeKeys, format.TypeData, format.TypeIndex, format.TypeSnapshots}
+	if len(gotTypes) != len(wantOrder) {
+		t.Fatalf("got types %v, want %v", gotTypes, wantOrder)
+	}
+	for i := range wantOrder {
+		if gotTypes[i] != wantOrder[i] {
+			t.Fatalf("order[%d] = %s, want %s (full=%v)", i, gotTypes[i], wantOrder[i], gotTypes)
+		}
+	}
+
+	// Verify encrypted meta snapshot was published and is importable.
+	metas, err := rem.List(ctx, "/meta")
+	if err != nil || len(metas) != 1 || metas[0].Name != "meta-000000000001.db.zst.enc" {
+		t.Fatalf("remote metas = %+v, err=%v", metas, err)
+	}
+}
+
+func TestFlusherFenceAndSnapshotPruning(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := newFullMemRemote()
+	cm, _ := NewCacheManager(st, 16<<20)
+	sb := NewStagingBudget(16<<20, 0)
+
+	var fenceFired atomic.Bool
+	fl, err := NewFlusher(FlusherConfig{
+		Store:      st,
+		DataRemote: rem,
+		Cache:      cm,
+		Staging:    sb,
+		OnFatalFence: func(error) {
+			fenceFired.Store(true)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	// Publish 7 snapshots and verify remote retains only newest 5 (3..7).
+	for i := 0; i < 7; i++ {
+		fl.MarkMetaDirty()
+		if err := fl.PublishMetaIfDirty(ctx); err != nil {
+			t.Fatalf("publish %d failed: %v", i, err)
+		}
+	}
+	metas, err := rem.List(ctx, "/meta")
+	if err != nil || len(metas) != keepMetaSnapshotsCount {
+		t.Fatalf("expected %d retained meta snapshots, got %+v (err=%v)", keepMetaSnapshotsCount, metas, err)
+	}
+	if metas[0].Name != "meta-000000000003.db.zst" || metas[4].Name != "meta-000000000007.db.zst" {
+		t.Fatalf("unexpected retained meta range: %+v", metas)
+	}
+
+	// Simulate another writer publishing seq=8 out-of-band.
+	otherHdr := format.RMETHeader{Version: 1, MetaSeq: 8, WriterID: format.NewULID()}
+	hb, _ := otherHdr.Encode()
+	_ = rem.Put(ctx, "/meta/meta-000000000008.db.zst", int64(len(hb)), func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(hb[:])), nil
+	})
+
+	fl.MarkMetaDirty()
+	err = fl.PublishMetaIfDirty(ctx)
+	if !errors.Is(err, ErrSplitBrainFence) || !fenceFired.Load() {
+		t.Fatalf("expected ErrSplitBrainFence and callback, got err=%v fired=%v", err, fenceFired.Load())
+	}
+
+	// Verify own inflight snapshot recovers cleanly without firing fence.
+	dir2 := t.TempDir()
+	st2, _ := store.Open(dir2)
+	defer func() { _ = st2.Close() }()
+	rem2 := newFullMemRemote()
+	cm2, _ := NewCacheManager(st2, 16<<20)
+	fl2, _ := NewFlusher(FlusherConfig{Store: st2, DataRemote: rem2, Cache: cm2, Staging: NewStagingBudget(16<<20, 0)})
+
+	wid, _ := st2.WriterID(ctx)
+	_ = st2.BeginMetaPublish(ctx, 1)
+	selfHdr := format.RMETHeader{Version: 1, MetaSeq: 1, WriterID: wid}
+	shb, _ := selfHdr.Encode()
+	_ = rem2.Put(ctx, "/meta/meta-000000000001.db.zst", int64(len(shb)), func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(shb[:])), nil
+	})
+	fl2.MarkMetaDirty()
+	if err := fl2.PublishMetaIfDirty(ctx); err != nil {
+		t.Fatalf("own inflight recovery failed: %v", err)
+	}
+	seq, _ := st2.MetaSeq(ctx)
+	if seq != 2 {
+		t.Fatalf("expected recovered seq=2, got %d", seq)
+	}
+}
+
+func TestFlusherUnlinksMidflightTombstonedData(t *testing.T) {
+	dir := t.TempDir()
+	st, _ := store.Open(dir)
+	defer func() { _ = st.Close() }()
+	rem := newFullMemRemote()
+	cm, _ := NewCacheManager(st, 16<<20)
+	sb := NewStagingBudget(16<<20, 0)
+	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+
+	ctx := context.Background()
+	dataName := stageTestObject(t, st, sb, format.TypeData, []byte("tombstone-midflight"))
+	batch, err := st.ClaimStagedBatch(ctx, 1<<20, false)
+	if err != nil || len(batch) != 1 {
+		t.Fatal(err)
+	}
+	// Tombstone while FLUSHING.
+	if _, err := st.DeleteObject(ctx, format.TypeData, dataName, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fl.uploadAndCommitBatch(ctx, batch); err != nil {
+		t.Fatal(err)
+	}
+	if sb.Used() != 0 {
+		t.Fatalf("staging budget = %d, want 0", sb.Used())
+	}
+	if _, err := os.Stat(st.CachePath(dataName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected tombstoned flushed pack NOT to enter cache, stat err=%v", err)
+	}
+}
+
+func TestFlusherSupersedeWhileFlushingNoBudgetLeak(t *testing.T) {
+	dir := t.TempDir()
+	st, _ := store.Open(dir)
+	defer func() { _ = st.Close() }()
+	rem := newFullMemRemote()
+	cm, _ := NewCacheManager(st, 16<<20)
+	sb := NewStagingBudget(16<<20, 0)
+	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+
+	ctx := context.Background()
+	payload := []byte("superseded-pack")
+	sum := sha256.Sum256(payload)
+	name := format.ObjectNameFromDigest(format.TypeData, sum)
+
+	// Gen 1 staged & claimed for flush.
+	stageTestObject(t, st, sb, format.TypeData, payload)
+	batch1, err := st.ClaimStagedBatch(ctx, 1<<20, false)
+	if err != nil || len(batch1) != 1 {
+		t.Fatal(err)
+	}
+	oldStagingPath := st.StagingPath(batch1[0].StagingName)
+
+	// Tombstone while FLUSHING, then re-POST (gen=2).
+	if _, err := st.DeleteObject(ctx, format.TypeData, name, 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(oldStagingPath); err != nil {
+		t.Fatal(err)
+	}
+	staging2 := "data-" + name + "." + format.NewULID()
+	if err := os.WriteFile(st.StagingPath(staging2), payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := sb.Reserve(ctx, int64(len(payload)), nil); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := st.UpsertStagedObject(ctx, format.TypeData, name, int64(len(payload)), sum, staging2, 101)
+	if err != nil || res2.Gen != 2 {
+		t.Fatalf("re-POST = %+v err=%v", res2, err)
+	}
+	// Budget currently holds gen=1 + gen=2 = 2*len(payload).
+	if sb.Used() != int64(2*len(payload)) {
+		t.Fatalf("expected 2x used before old batch completes, got %d", sb.Used())
+	}
+
+	// Test A: old batch PUT fails -> superseded gen=1 file removed and budget released!
+	rem.failNextPut.Store(true)
+	if _, err := fl.uploadAndCommitBatch(ctx, batch1); err == nil {
+		t.Fatal("expected PUT failure")
+	}
+	if sb.Used() != int64(len(payload)) {
+		t.Fatalf("budget leaked after failed superseded flush: used=%d want=%d", sb.Used(), len(payload))
+	}
+	if _, err := os.Stat(oldStagingPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected old staging file %s removed, stat err=%v", oldStagingPath, err)
+	}
+
+	// Test B: repeat with gen=2 claimed & superseded by gen=3, then old batch PUT succeeds!
+	batch2, err := st.ClaimStagedBatch(ctx, 1<<20, false)
+	if err != nil || len(batch2) != 1 {
+		t.Fatal(err)
+	}
+	oldStaging2 := st.StagingPath(batch2[0].StagingName)
+	if _, err := st.DeleteObject(ctx, format.TypeData, name, 102); err != nil {
+		t.Fatal(err)
+	}
+	staging3 := "data-" + name + "." + format.NewULID()
+	if err := os.WriteFile(st.StagingPath(staging3), payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := sb.Reserve(ctx, int64(len(payload)), nil); err != nil {
+		t.Fatal(err)
+	}
+	if res3, err := st.UpsertStagedObject(ctx, format.TypeData, name, int64(len(payload)), sum, staging3, 103); err != nil || res3.Gen != 3 {
+		t.Fatalf("gen=3 upsert failed: %+v err=%v", res3, err)
+	}
+	if _, err := fl.uploadAndCommitBatch(ctx, batch2); err != nil {
+		t.Fatalf("superseded commit failed: %v", err)
+	}
+	if sb.Used() != int64(len(payload)) {
+		t.Fatalf("budget leaked after committed superseded flush: used=%d want=%d", sb.Used(), len(payload))
+	}
+	if _, err := os.Stat(oldStaging2); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected old staging file %s removed", oldStaging2)
+	}
+
+	// Flush final gen=3 -> budget reaches 0!
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if sb.Used() != 0 {
+		t.Fatalf("final budget used=%d, want 0", sb.Used())
+	}
+}
+
+type ambiguousPutRemote struct {
+	*fullMemRemote
+	ambiguousOnce atomic.Bool
+}
+
+func (a *ambiguousPutRemote) Put(ctx context.Context, p string, size int64, getBody func() (io.ReadCloser, error)) error {
+	if strings.HasPrefix(p, "/meta/") && a.ambiguousOnce.Swap(false) {
+		// Server persists the file, then returns timeout error to client!
+		if err := a.fullMemRemote.Put(ctx, p, size, getBody); err != nil {
+			return err
+		}
+		return context.DeadlineExceeded
+	}
+	return a.fullMemRemote.Put(ctx, p, size, getBody)
+}
+
+func TestFlusherAmbiguousMetaPutAndConcurrentMarkDirty(t *testing.T) {
+	dir := t.TempDir()
+	st, _ := store.Open(dir)
+	defer func() { _ = st.Close() }()
+	rem := &ambiguousPutRemote{fullMemRemote: newFullMemRemote()}
+	cm, _ := NewCacheManager(st, 16<<20)
+	fl, _ := NewFlusher(FlusherConfig{
+		Store:           st,
+		DataRemote:      rem,
+		Cache:           cm,
+		Staging:         NewStagingBudget(16<<20, 0),
+		FlushMaxAge:     60 * time.Millisecond,
+		MetaPublishIdle: 60 * time.Millisecond,
+	})
+
+	ctx := context.Background()
+	rem.ambiguousOnce.Store(true)
+	fl.MarkMetaDirty()
+	if err := fl.PublishMetaIfDirty(ctx); err == nil {
+		t.Fatal("expected ambiguous Put error")
+	}
+
+	// Next publish recovers via ownInflight (seq=1), then intentionally fail seq=2 Put,
+	// and verify the third publish succeeds without firing ErrSplitBrainFence!
+	rem.failNextPut.Store(true)
+	if err := fl.PublishMetaIfDirty(ctx); err == nil {
+		t.Fatal("expected injected seq=2 Put error")
+	}
+	if err := fl.PublishMetaIfDirty(ctx); err != nil {
+		t.Fatalf("recovery after ambiguous Put + failed seq=2 Put failed: %v", err)
+	}
+	seq, _ := st.MetaSeq(ctx)
+	if seq != 2 {
+		t.Fatalf("expected seq=2 after recovery, got %d", seq)
+	}
+
+	// Simulate concurrent MarkMetaDirty while snapshot generation was captured earlier.
+	fl.stateMu.Lock()
+	fl.metaDirtyGen = 10
+	fl.publishedGen = 9
+	fl.stateMu.Unlock()
+	// MarkMetaDirty during publish preserves dirty state:
+	fl.MarkMetaDirty()
+	if !fl.shouldPublishMeta(false, true) {
+		// Force idle elapsed:
+		fl.stateMu.Lock()
+		fl.lastActivity = time.Now().Add(-time.Second)
+		fl.stateMu.Unlock()
+	}
+	if !fl.shouldPublishMeta(false, true) {
+		t.Fatal("expected dirty state when metaDirtyGen > publishedGen")
+	}
+
+	// Test background Run() flushing aged staged object + idle metadata publish.
+	runCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		fl.Run(runCtx)
+		close(done)
+	}()
+	dataName := stageTestObject(t, st, fl.staging, format.TypeData, []byte("aged-pack"))
+	fl.MarkMetaDirty()
+	// Wait for FlushMaxAge + MetaPublishIdle (~60ms)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(st.CachePath(dataName)); err == nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if _, err := os.Stat(st.CachePath(dataName)); err != nil {
+		t.Fatalf("expected aged pack flushed by Run loop: %v", err)
+	}
+	cancel()
+	<-done
+}
+
+func TestSegmentStreamReaderEdgeCases(t *testing.T) {
+	dir := t.TempDir()
+	f1 := dir + "/f1"
+	f2 := dir + "/f2"
+	_ = os.WriteFile(f1, nil, 0o600)
+	_ = os.WriteFile(f2, []byte("hello"), 0o600)
+
+	h1, _ := (format.RSEGHeader{Type: format.TypeData, PayloadLen: 0}).Encode()
+	h2, _ := (format.RSEGHeader{Type: format.TypeData, PayloadLen: 5}).Encode()
+
+	rd := newSegmentStreamReader([]segmentStreamEntry{
+		{header: h1, stagingPath: f1, size: 0},
+		{header: h2, stagingPath: f2, size: 5},
+	})
+	var out bytes.Buffer
+	oneByte := make([]byte, 1)
+	for {
+		n, err := rd.Read(oneByte)
+		if n > 0 {
+			out.Write(oneByte[:n])
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("1-byte Read error: %v", err)
+		}
+	}
+	_ = rd.Close()
+	if out.Len() != 48+48+5 || !bytes.HasSuffix(out.Bytes(), []byte("hello")) {
+		t.Fatalf("unexpected stream output len=%d", out.Len())
+	}
+
+	// Truncated payload file -> io.ErrUnexpectedEOF
+	_ = os.WriteFile(f2, []byte("hi"), 0o600)
+	rdTrunc := newSegmentStreamReader([]segmentStreamEntry{{header: h2, stagingPath: f2, size: 5}})
+	_, err := io.ReadAll(rdTrunc)
+	_ = rdTrunc.Close()
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("truncated file got %v, want io.ErrUnexpectedEOF", err)
+	}
+
+	// Close mid-stream rejects further reads
+	_ = os.WriteFile(f2, []byte("hello"), 0o600)
+	rdClose := newSegmentStreamReader([]segmentStreamEntry{{header: h2, stagingPath: f2, size: 5}})
+	buf := make([]byte, 10)
+	_, _ = rdClose.Read(buf)
+	_ = rdClose.Close()
+	if _, err := rdClose.Read(buf); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("read after Close got %v, want io.ErrClosedPipe", err)
+	}
+}
+
+func TestFlusherPressureUnblocksBelowSegmentSize(t *testing.T) {
+	dir := t.TempDir()
+	st, _ := store.Open(dir)
+	defer func() { _ = st.Close() }()
+	rem := newFullMemRemote()
+	cm, _ := NewCacheManager(st, 16<<20)
+	// StagingCap=100B, SegmentSize=1MiB: staged 60B is far below SegmentSize,
+	// yet reserving another 60B must trigger pressure flush and unblock!
+	sb := NewStagingBudget(100, 0)
+	fl, _ := NewFlusher(FlusherConfig{
+		Store:          st,
+		DataRemote:     rem,
+		Cache:          cm,
+		Staging:        sb,
+		SegmentSize:    1 << 20,
+		SegmentMaxSize: 2 << 20,
+	})
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		fl.Run(runCtx)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("A"), 60))
+	ctx, resCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer resCancel()
+	if err := sb.Reserve(ctx, 60, fl); err != nil {
+		t.Fatalf("Reserve under pressure failed: %v", err)
+	}
+	sb.Release(60)
+}
