@@ -279,13 +279,20 @@ func (c *Compactor) repackCandidates(ctx context.Context, candidates []store.Com
 		return nil
 	}
 
-	openNextOut := func() error {
+	checkScratchHeadroom := func() error {
 		requiredFree := c.segmentMaxSize + c.minFreeDisk
 		if c.minFreeDisk > math.MaxInt64-c.segmentMaxSize {
 			requiredFree = math.MaxInt64
 		}
 		if err := CheckFreeDisk(c.store.DataDir(), requiredFree); err != nil {
 			return fmt.Errorf("compaction scratch headroom check: %w", err)
+		}
+		return nil
+	}
+
+	openNextOut := func() error {
+		if err := checkScratchHeadroom(); err != nil {
+			return err
 		}
 		segID := c.store.NewSegmentID()
 		fp := filepath.Join(c.store.TmpDir(), "compact-"+segID+".seg")
@@ -305,6 +312,11 @@ func (c *Compactor) repackCandidates(ctx context.Context, candidates []store.Com
 		if len(retained) == 0 {
 			sourceSegIDs = append(sourceSegIDs, cand.SegID)
 			continue
+		}
+		if currOut == nil {
+			if err := checkScratchHeadroom(); err != nil {
+				return nil, nil, nil, err
+			}
 		}
 
 		rc, _, err := c.dataRemote.GetStream(ctx, "/segments/"+cand.SegID+".seg")

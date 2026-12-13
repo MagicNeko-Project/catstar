@@ -19,9 +19,10 @@ rclone serve webdav --vfs-cache-mode off
 Remote storage (/segments/<ulid>.seg + /meta/meta-<seq>.db.zst[.enc])
 ```
 
-- **Local-authoritative control plane:** `locks/`, `LIST`, `HEAD`, and metadata `GET` (`config`, `keys`, `snapshots`, `index`) are served directly from local disk and SQLite without touching the remote.
+- **Local-authoritative control plane:** `locks/`, `LIST`, `HEAD`, and metadata `GET` (`config`, `keys`, `snapshots`, `index`) are served directly from local disk and SQLite without touching the remote. Data packs up to `--cache-max-pack-size` (default `32MiB`; raise to `64MiB`–`128MiB` for migrated large-pack repos) are coalesced into local `cache/`.
 - **Optional split metadata remote (`--meta-remote`):** Routes `meta-{seq}` snapshots to a separate low-latency WebDAV endpoint so the primary `--data-remote` receives only immutable `.seg` files.
-- **RPO trade-off:** Unflushed backups live in local `staging/` until `--segment-size` (default `256MiB`) or `--flush-max-age` (default `2h`) is reached. If the proxy host loses its local disk completely, up to `flush-max-age` of recent writes may need to be re-uploaded on the next backup run. Set `--flush-on-snapshot` for synchronous flush-and-publish on every snapshot upload when zero-RPO is preferred over segment coalescing.
+- **RPO & shutdown trade-off:** Unflushed backups live durably in local `staging/` until `--segment-size` (default `256MiB`) or `--flush-max-age` (default `2h`) is reached. On `SIGTERM`, `segproxy` drains active HTTP requests, stops workers cleanly, closes SQLite, and exits without blocking on remote uploads—the next start automatically resumes flushing `staging/`. Run `segproxy flush` explicitly before decommissioning or wiping `--data-dir`, or set `--flush-on-snapshot` for synchronous flush-and-publish on every snapshot upload.
+- **Compaction headroom:** Repacking writes a temporary `.seg` in `tmp/` up to `--segment-max-size` (default `512MiB`) before uploading; ensure at least `--segment-max-size + 512MiB` of free disk headroom beyond `--disk-cap`, or compaction skips repacking with a warning rather than starving incoming uploads.
 
 ## Build
 
@@ -68,7 +69,7 @@ restic forget --keep-daily 14 --keep-weekly 8 --keep-monthly 12 --prune \
 - **Reversible `forget` and `forget --prune`:** Client `DELETE` requests on flushed objects (and pinned metadata) mark rows `TOMBSTONED` in SQLite without reclaiming remote bytes until `--tombstone-grace` (default `336h` / 14 days) expires and compaction repacks the segment. Unflushed `STAGED` `data/` packs deleted before reaching a segment are freed immediately rather than tombstoned. To undo a `forget --prune` within the grace window:
   ```bash
   segproxy undelete --since 24h
-  restic repair index   # scans pack headers in data/ (fetches uncached <= 32 MiB packs into cache/)
+  restic repair index   # scans pack headers in data/ (fetches uncached packs <= --cache-max-pack-size into cache/)
   ```
 - **Proxy host hardening:** Client machines hold only the restic REST endpoint and htpasswd credentials, never backend storage credentials. Because the proxy host holds delete authority for compaction, harden it like a backup server: enable `--meta-key-file` (32-byte key for `XChaCha20-Poly1305` on `meta-{seq}`), restrict SSH/admin access, set `GOMEMLIMIT=192MiB` in the service unit, and enable provider-side bucket versioning or object lock (WORM retention >= `--tombstone-grace`) where the backend supports it.
 - **Migrating away (`segproxy export`):**

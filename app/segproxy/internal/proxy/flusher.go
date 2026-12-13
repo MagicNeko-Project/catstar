@@ -345,30 +345,6 @@ func (f *Flusher) FlushAndPublish(ctx context.Context) error {
 	return err
 }
 
-// FlushAndPublishIfDirty flushes any staged objects and publishes a meta-{seq} snapshot only
-// when staged objects were flushed or metadata state is dirty.
-func (f *Flusher) FlushAndPublishIfDirty(ctx context.Context) error {
-	f.opMu.Lock()
-	var err error
-	if f.fenceErr != nil {
-		err = f.fenceErr
-	} else {
-		var flushedAny bool
-		if _, flushedAny, err = f.flushBatchesLocked(ctx, true, false); err != nil {
-			f.recordOutageFailureLocked(err)
-		} else {
-			err = f.publishMetaIfDirtyLocked(ctx)
-			if err == nil && flushedAny {
-				f.resetOutageBackoffLocked()
-			}
-		}
-	}
-	f.opMu.Unlock()
-
-	f.notifyFence(err)
-	return err
-}
-
 // PublishMetaIfDirty flushes any remaining staged metadata and publishes a snapshot if metadata is dirty.
 func (f *Flusher) PublishMetaIfDirty(ctx context.Context) error {
 	f.opMu.Lock()

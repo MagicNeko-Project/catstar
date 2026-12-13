@@ -510,6 +510,10 @@ func TestE2EResticPreProductionGates(t *testing.T) {
 	runRestic(t, repoURL, passFile, resticCache, "restore", targetSnapID, "--target", restoreUndeleted)
 	verifyRestoredTree(t, restoreUndeleted, src1, files1)
 
+	// Explicitly flush repaired index and metadata before stopping and testing cold bootstrap.
+	if out, err := exec.Command(binPath, "flush", "--admin-sock", proc.adminSock).CombinedOutput(); err != nil {
+		t.Fatalf("pre-bootstrap flush failed: %v\n%s", err, out)
+	}
 	proc.stopGraceful(t)
 
 	// Gate 2: Cold bootstrap rebuild from wiped data-dir.

@@ -391,6 +391,7 @@ func runServe(args []string) int {
 		}
 		adminSrv = &http.Server{
 			Handler:           buildAdminMux(st, dataRemote, metaRemote, metaKey, cacheMgr, stagingBudget, flusher, compactor),
+			BaseContext:       func(net.Listener) context.Context { return runCtx },
 			ReadHeaderTimeout: 10 * time.Second,
 		}
 		defer func() { _ = os.Remove(cfg.adminSock) }()
@@ -449,12 +450,6 @@ func runServe(args []string) int {
 		return 1
 	}
 
-	flushCtx, cancelFlush := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancelFlush()
-	if err := flusher.FlushAndPublishIfDirty(flushCtx); err != nil {
-		logger.Error("final shutdown flush/publish failed", "err", err)
-		return 1
-	}
 	return exitCode
 }
 
