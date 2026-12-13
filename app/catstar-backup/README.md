@@ -28,7 +28,7 @@ All configured jobs execute sequentially even when an earlier job fails, and err
 
 ### Nested BTRFS Subvolumes
 * **`restic` jobs** pass `--one-file-system` by default (`one_file_system: true`). Because Linux assigns nested BTRFS subvolumes a distinct `st_dev`, Restic skips their contents unless `one_file_system: false` is set or each nested subvolume is configured as its own job.
-* **`btrfs_restic` jobs** rely on `btrfs subvolume snapshot -r`, which by kernel design does not snapshot nested subvolumes (nested mount points appear as empty directories inside the snapshot). Configure each subvolume explicitly under `btrfs_restic.subvolumes` to include its contents.
+* **`btrfs_restic` jobs** rely on `btrfs subvolume snapshot -r`, which by kernel design does not snapshot nested subvolumes (nested mount points appear as empty directories inside the snapshot). Configure each subvolume explicitly under `btrfs_restic.subvolumes` to include its contents. Each run acquires a non-blocking exclusive `flock` on the `snapshots_root` directory descriptor (held through post-run cleanup) so overlapping runs fail fast rather than deleting active snapshots.
 
 ### Restoring `tar_ssh` Archives
 `tar_ssh` requires GNU `tar` (for `--xattrs`, `--acls`, `--numeric-owner`, `--one-file-system`, and exit code `1` handling) and streams `tar | in-process zstd | openssl enc -<cipher> -pbkdf2 -salt | ssh` over OS pipes with no remote byte-count ACK: real `openssl`/`ssh` failures exit non-zero, while a misconfigured remote command that exits `0` early on an archive smaller than the OS pipe buffer (~64 KiB on Linux) cannot be detected locally.

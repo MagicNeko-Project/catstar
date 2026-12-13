@@ -8,8 +8,10 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/MagicNeko-Project/catstar-backup/internal/config"
@@ -210,6 +212,43 @@ func (engine *BtrfsResticEngine) Name() string { return engine.jobName }
 
 const defaultCleanupTimeout = 2 * time.Minute
 
+// acquireDirectoryLock takes a non-blocking exclusive flock on dirPath so
+// overlapping btrfs_restic runs fail fast instead of deleting active snapshots.
+// Because the lock is held on the open directory fd, no lockfile is created and
+// the kernel releases it automatically on process exit or crash.
+func acquireDirectoryLock(dirPath string) (func(), error) {
+	dirFile, err := os.Open(dirPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open snapshots root %q for locking: %w", dirPath, err)
+	}
+	info, err := dirFile.Stat()
+	if err != nil {
+		_ = dirFile.Close()
+		return nil, fmt.Errorf("failed to stat snapshots root %q for locking: %w", dirPath, err)
+	}
+	if !info.IsDir() {
+		_ = dirFile.Close()
+		return nil, fmt.Errorf("snapshots root %q is not a directory", dirPath)
+	}
+	for {
+		err = syscall.Flock(int(dirFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
+	runtime.KeepAlive(dirFile)
+	if err != nil {
+		_ = dirFile.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, fmt.Errorf("snapshots root %q is locked by another running backup: %w", dirPath, err)
+		}
+		return nil, fmt.Errorf("failed to lock snapshots root %q: %w", dirPath, err)
+	}
+	return func() {
+		_ = dirFile.Close()
+	}, nil
+}
+
 func resolveSnapshotDestination(snapshotsRoot, key string) (string, error) {
 	if err := config.ValidateSubvolumeKey(key); err != nil {
 		return "", err
@@ -254,6 +293,14 @@ func (engine *BtrfsResticEngine) Execute(ctx context.Context) error {
 		}
 		snapshotDestinations[key] = dest
 	}
+
+	releaseLock, err := acquireDirectoryLock(engine.config.SnapshotsRoot)
+	if err != nil {
+		return err
+	}
+	// Registered before the post-run cleanup defer so LIFO execution keeps the
+	// lock held until post-run snapshot cleanup completes.
+	defer releaseLock()
 
 	if err := engine.cleanSnapshotsDirectory(ctx); err != nil {
 		return err

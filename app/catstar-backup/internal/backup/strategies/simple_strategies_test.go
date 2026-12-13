@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/MagicNeko-Project/catstar-backup/internal/config"
@@ -332,5 +333,110 @@ func TestBtrfsResticEngine_EnvironmentPropagation(t *testing.T) {
 	}
 	if resticInvocations != 2 {
 		t.Fatalf("expected 2 restic invocations, got %d", resticInvocations)
+	}
+}
+
+func TestBtrfsResticEngine_RejectsConcurrentRunOnSameSnapshotsRoot(t *testing.T) {
+	snapshotsRoot := t.TempDir()
+	btrfsCfg := &config.BtrfsResticConfig{
+		SnapshotsRoot: snapshotsRoot,
+		Subvolumes: map[string]string{
+			"root": "/",
+		},
+	}
+
+	inRestic := make(chan struct{})
+	releaseRestic := make(chan struct{})
+	inPostCleanup := make(chan struct{})
+	releasePostCleanup := make(chan struct{})
+
+	var closeReleaseResticOnce, closeReleasePostCleanupOnce sync.Once
+	unblockRestic := func() { closeReleaseResticOnce.Do(func() { close(releaseRestic) }) }
+	unblockPostCleanup := func() { closeReleasePostCleanupOnce.Do(func() { close(releasePostCleanup) }) }
+
+	firstFactory := NewMockCommandFactory()
+	firstFactory.CustomHandlers["btrfs"] = func(process *MockProcess) error {
+		if slices.Contains(process.Args, "snapshot") {
+			// Create a stub directory so post-run cleanup invokes `btrfs subvolume delete`.
+			return os.Mkdir(filepath.Join(snapshotsRoot, "root"), 0755)
+		}
+		if slices.Contains(process.Args, "delete") {
+			close(inPostCleanup)
+			<-releasePostCleanup
+			return os.Remove(filepath.Join(snapshotsRoot, "root"))
+		}
+		return nil
+	}
+	firstFactory.CustomHandlers["restic"] = func(process *MockProcess) error {
+		if slices.Contains(process.Args, "backup") {
+			close(inRestic)
+			<-releaseRestic
+		}
+		return nil
+	}
+
+	firstEngine := NewBtrfsResticEngine("btrfs_first", btrfsCfg, discardLogger(), firstFactory)
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- firstEngine.Execute(context.Background())
+	}()
+	firstFinished := false
+	t.Cleanup(func() {
+		unblockRestic()
+		unblockPostCleanup()
+		if !firstFinished {
+			<-firstDone
+		}
+	})
+
+	select {
+	case <-inRestic:
+	case err := <-firstDone:
+		firstFinished = true
+		t.Fatalf("first btrfs_restic run exited before reaching restic backup: %v", err)
+	}
+
+	// Overlapping run during active restic backup must fail fast without running any commands.
+	duringBackupFactory := NewMockCommandFactory()
+	duringBackupEngine := NewBtrfsResticEngine("btrfs_overlap_backup", btrfsCfg, discardLogger(), duringBackupFactory)
+	err := duringBackupEngine.Execute(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "locked by another running backup") {
+		t.Fatalf("expected lock contention error during backup, got: %v", err)
+	}
+	if len(duringBackupFactory.Processes) != 0 {
+		t.Fatalf("expected zero commands executed while locked, got %d", len(duringBackupFactory.Processes))
+	}
+
+	unblockRestic()
+	select {
+	case <-inPostCleanup:
+	case err := <-firstDone:
+		firstFinished = true
+		t.Fatalf("first btrfs_restic run exited before post-run cleanup: %v", err)
+	}
+
+	// Lock must remain held through post-run snapshot cleanup.
+	duringCleanupFactory := NewMockCommandFactory()
+	duringCleanupEngine := NewBtrfsResticEngine("btrfs_overlap_cleanup", btrfsCfg, discardLogger(), duringCleanupFactory)
+	err = duringCleanupEngine.Execute(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "locked by another running backup") {
+		t.Fatalf("expected lock contention error during post-run cleanup, got: %v", err)
+	}
+	if len(duringCleanupFactory.Processes) != 0 {
+		t.Fatalf("expected zero commands executed during post-run cleanup lock, got %d", len(duringCleanupFactory.Processes))
+	}
+
+	unblockPostCleanup()
+	err = <-firstDone
+	firstFinished = true
+	if err != nil {
+		t.Fatalf("expected first btrfs_restic run to succeed, got: %v", err)
+	}
+
+	// Subsequent run after completion must acquire the lock cleanly.
+	afterFactory := NewMockCommandFactory()
+	afterEngine := NewBtrfsResticEngine("btrfs_after", btrfsCfg, discardLogger(), afterFactory)
+	if err := afterEngine.Execute(context.Background()); err != nil {
+		t.Fatalf("expected subsequent run to succeed after lock release, got: %v", err)
 	}
 }
