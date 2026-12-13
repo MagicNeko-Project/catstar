@@ -2,13 +2,15 @@ package proxy
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
-	"sort"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -75,7 +77,6 @@ type FlusherStatus struct {
 	MetaRemote          RemoteHealth `json:"meta_remote"`
 }
 
-// Flusher batches STAGED objects into immutable remote .seg files and publishes meta-{seq} snapshots.
 type outageBackoff struct {
 	mu      sync.Mutex
 	next    time.Duration
@@ -137,6 +138,7 @@ func (b *outageBackoff) health(now time.Time) RemoteHealth {
 	return h
 }
 
+// Flusher batches STAGED objects into immutable remote .seg files and publishes meta-{seq} snapshots.
 type Flusher struct {
 	store             *store.Store
 	dataRemote        remote.RemoteStore
@@ -235,7 +237,7 @@ func NewFlusher(cfg FlusherConfig) (*Flusher, error) {
 		metaRemote:        metaRemote,
 		cache:             cfg.Cache,
 		staging:           cfg.Staging,
-		metaKey:           append([]byte(nil), cfg.MetaKey...),
+		metaKey:           bytes.Clone(cfg.MetaKey),
 		segmentSize:       segSize,
 		segmentMaxSize:    segMax,
 		flushMaxAge:       maxAge,
@@ -686,14 +688,6 @@ func (f *Flusher) revertFailedBatch(segID string, batch []store.ObjectRecord) {
 	}
 }
 
-func (f *Flusher) uploadAndCommitBatch(ctx context.Context, batch []store.ObjectRecord) (bool, error) {
-	segID, hadHighPri, err := f.uploadAndCommitBatchCore(ctx, batch)
-	if err != nil {
-		f.revertFailedBatch(segID, batch)
-	}
-	return hadHighPri, err
-}
-
 func (f *Flusher) uploadAndCommitBatchCore(ctx context.Context, batch []store.ObjectRecord) (string, bool, error) {
 	segID := f.store.NewSegmentID()
 	entries := make([]segmentStreamEntry, 0, len(batch))
@@ -856,7 +850,7 @@ func (f *Flusher) publishMetaLocked(ctx context.Context, allowSameSeqOwnerMismat
 
 	newSeq := max(fc.localSeq, fc.remoteMaxSeq) + 1
 	remoteFilename := MetaSnapshotFilename(newSeq, len(f.metaKey) == store.MetaKeySize)
-	tmpSnapPath := f.store.TmpDir() + "/pub-" + format.NewULID() + ".meta"
+	tmpSnapPath := filepath.Join(f.store.TmpDir(), "pub-"+format.NewULID()+".meta")
 	defer func() { _ = os.Remove(tmpSnapPath) }()
 
 	if err := f.store.BeginMetaPublish(ctx, newSeq); err != nil {
@@ -938,7 +932,7 @@ func (f *Flusher) pruneOldRemoteMeta(ctx context.Context, existing []MetaSnapsho
 		}
 	}
 	distinctSeqs = append(distinctSeqs, newSeq)
-	sort.Slice(distinctSeqs, func(i, j int) bool { return distinctSeqs[i] < distinctSeqs[j] })
+	slices.Sort(distinctSeqs)
 
 	if len(distinctSeqs) <= keepMetaSnapshotsCount {
 		return
@@ -979,11 +973,8 @@ func ParseMetaEntries(entries []remote.RemoteEntry) []MetaSnapshotEntry {
 		}
 		out = append(out, MetaSnapshotEntry{Seq: seq, Name: e.Name, Size: e.Size})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Seq != out[j].Seq {
-			return out[i].Seq < out[j].Seq
-		}
-		return out[i].Name < out[j].Name
+	slices.SortFunc(out, func(a, b MetaSnapshotEntry) int {
+		return cmp.Or(cmp.Compare(a.Seq, b.Seq), cmp.Compare(a.Name, b.Name))
 	})
 	return out
 }

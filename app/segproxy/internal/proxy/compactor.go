@@ -205,7 +205,7 @@ func (c *Compactor) CompactOnceReport(ctx context.Context) (CompactReport, error
 	)
 
 	if len(candidates) > 0 {
-		newSegments, moves, sourceSegIDs, err = c.repackCandidates(ctx, candidates, graceCutoff, now.Unix())
+		newSegments, moves, sourceSegIDs, err = c.repackCandidates(ctx, candidates, graceCutoff)
 		if err != nil {
 			return report, err
 		}
@@ -290,7 +290,7 @@ type compactOutSegment struct {
 	size     int64
 }
 
-func (c *Compactor) repackCandidates(ctx context.Context, candidates []store.CompactCandidate, graceCutoff int64, nowUnix int64) ([]store.SegmentRecord, []store.CompactMove, []string, error) {
+func (c *Compactor) repackCandidates(ctx context.Context, candidates []store.CompactCandidate, graceCutoff int64) ([]store.SegmentRecord, []store.CompactMove, []string, error) {
 	var (
 		newSegments  []store.SegmentRecord
 		moves        []store.CompactMove

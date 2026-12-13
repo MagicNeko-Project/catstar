@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -100,7 +101,7 @@ func TestExportModesAndIntegrity(t *testing.T) {
 	assertFileBytes(t, filepath.Join(destMeta, "data", data2Name[:2], data2Name), data2Bytes)
 	assertFileBytes(t, filepath.Join(destMeta, "index", idxName), idxBytes)
 	assertFileBytes(t, filepath.Join(destMeta, "snapshots", snapName), snapBytes)
-	if _, err := os.Stat(filepath.Join(destMeta, "data", delName[:2], delName)); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(destMeta, "data", delName[:2], delName)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("tombstoned pack %s must not appear in meta-based export", delName)
 	}
 	if info, err := os.Stat(filepath.Join(destMeta, "locks")); err != nil || !info.IsDir() {
@@ -176,10 +177,10 @@ func TestExportModesAndIntegrity(t *testing.T) {
 	if _, err := Export(ctx, ExportConfig{DestDir: destRetry, DataDir: missingDataDir, DataRemote: rem}); err == nil {
 		t.Fatal("expected export with nonexistent --data-dir to fail")
 	}
-	if _, err := os.Stat(missingDataDir); !os.IsNotExist(err) {
+	if _, err := os.Stat(missingDataDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("nonexistent --data-dir was created on failed export: err=%v", err)
 	}
-	if _, err := os.Stat(destRetry); !os.IsNotExist(err) {
+	if _, err := os.Stat(destRetry); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("destDir was polluted after pre-flight failure: err=%v", err)
 	}
 

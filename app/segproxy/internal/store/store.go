@@ -37,6 +37,25 @@ type FileLock struct {
 	file *os.File
 }
 
+func flockFile(f *os.File, how int) error {
+	rawConn, err := f.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var flockErr error
+	if ctrlErr := rawConn.Control(func(fd uintptr) {
+		for {
+			flockErr = unix.Flock(int(fd), how)
+			if !errors.Is(flockErr, unix.EINTR) {
+				break
+			}
+		}
+	}); ctrlErr != nil {
+		return ctrlErr
+	}
+	return flockErr
+}
+
 // AcquireLock opens and takes a non-blocking exclusive flock on <dataDir>/proxy.lock.
 func AcquireLock(dataDir string) (*FileLock, error) {
 	if err := os.MkdirAll(dataDir, 0o750); err != nil {
@@ -47,7 +66,7 @@ func AcquireLock(dataDir string) (*FileLock, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open lock file: %w", err)
 	}
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+	if err := flockFile(f, unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		_ = f.Close()
 		return nil, fmt.Errorf("acquire exclusive lock %s (is another segproxy running?): %w", lockPath, err)
 	}
@@ -59,7 +78,7 @@ func (l *FileLock) Release() error {
 	if l == nil || l.file == nil {
 		return nil
 	}
-	_ = unix.Flock(int(l.file.Fd()), unix.LOCK_UN)
+	_ = flockFile(l.file, unix.LOCK_UN)
 	err := l.file.Close()
 	l.file = nil
 	return err
@@ -264,6 +283,9 @@ func initSchema(db *sql.DB) error {
 
 // Close closes both reader and writer SQLite pools.
 func (s *Store) Close() error {
+	if s == nil {
+		return nil
+	}
 	var err1, err2 error
 	if s.reader != nil {
 		err1 = s.reader.Close()

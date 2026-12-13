@@ -450,15 +450,8 @@ func runServe(args []string) int {
 	}
 
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		flusher.Run(runCtx)
-	}()
-	go func() {
-		defer wg.Done()
-		compactor.Run(runCtx)
-	}()
+	wg.Go(func() { flusher.Run(runCtx) })
+	wg.Go(func() { compactor.Run(runCtx) })
 
 	errCh := make(chan error, 2)
 	go func() {
@@ -573,8 +566,24 @@ func buildAdminMux(
 		writeJSON(w, map[string]any{"revived": count})
 	})
 	mux.HandleFunc("POST /verify", func(w http.ResponseWriter, r *http.Request) {
-		sampleCount, _ := strconv.Atoi(r.URL.Query().Get("sample"))
-		samplePct, _ := strconv.ParseFloat(r.URL.Query().Get("sample_percent"), 64)
+		var sampleCount int
+		if raw := strings.TrimSpace(r.URL.Query().Get("sample")); raw != "" {
+			v, err := strconv.Atoi(raw)
+			if err != nil || v < 0 {
+				http.Error(w, "invalid sample count", http.StatusBadRequest)
+				return
+			}
+			sampleCount = v
+		}
+		var samplePct float64
+		if raw := strings.TrimSpace(r.URL.Query().Get("sample_percent")); raw != "" {
+			v, err := strconv.ParseFloat(raw, 64)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 100 {
+				http.Error(w, "invalid sample_percent", http.StatusBadRequest)
+				return
+			}
+			samplePct = v
+		}
 		report, err := proxy.Verify(r.Context(), proxy.VerifyConfig{
 			Store:         st,
 			DataRemote:    dataRemote,
@@ -1228,8 +1237,8 @@ func parseSampleSpec(raw string) (count int, pct float64, err error) {
 	if s == "" || s == "0" {
 		return 0, 0, nil
 	}
-	if strings.HasSuffix(s, "%") {
-		p, perr := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(s, "%")), 64)
+	if before, ok := strings.CutSuffix(s, "%"); ok {
+		p, perr := strconv.ParseFloat(strings.TrimSpace(before), 64)
 		if perr != nil || math.IsNaN(p) || math.IsInf(p, 0) || p < 0 || p > 100 {
 			return 0, 0, fmt.Errorf("invalid sample percentage %q", raw)
 		}

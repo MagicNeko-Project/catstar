@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -118,7 +119,7 @@ func (s *Store) UpsertStagedObject(ctx context.Context, repo string, objType for
 		return UpsertResult{}, err
 	}
 
-	sameHash := len(existingSHA) == 32 && string(existingSHA) == string(sha[:])
+	sameHash := bytes.Equal(existingSHA, sha[:])
 
 	if liveState == "ACTIVE" {
 		if objType == format.TypeConfig || !sameHash {

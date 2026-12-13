@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -114,8 +115,7 @@ func purgeMetaTempFiles(metaRoot string) {
 		if err != nil || d.IsDir() {
 			return nil
 		}
-		name := d.Name()
-		if strings.HasPrefix(name, ".tmp-") || strings.Contains(name, ".tmp-") {
+		if strings.Contains(d.Name(), ".tmp-") {
 			_ = os.Remove(p)
 		}
 		return nil
@@ -431,11 +431,11 @@ func restoreLatestMetaSnapshot(
 	res := restoredMetaSnapshot{
 		MaxSeenSeq: parsed[len(parsed)-1].Seq,
 	}
-	for i := len(parsed) - 1; i >= 0; i-- {
+	for _, cand := range slices.Backward(parsed) {
 		if ctx.Err() != nil {
 			return restoredMetaSnapshot{}, ctx.Err()
 		}
-		cand := parsed[i]
+
 		tmpMeta := filepath.Join(tmpDir, "restore-"+format.NewULID()+"-"+cand.Name)
 		if err := downloadToFile(ctx, metaRemote, "/meta/"+cand.Name, tmpMeta); err != nil {
 			_ = os.Remove(tmpMeta)
@@ -1084,8 +1084,8 @@ func Verify(ctx context.Context, cfg VerifyConfig) (VerifyReport, error) {
 	}
 	remoteByID := make(map[string]remote.RemoteEntry, len(remoteSegEntries))
 	for _, e := range remoteSegEntries {
-		if strings.HasSuffix(e.Name, ".seg") {
-			remoteByID[strings.TrimSuffix(e.Name, ".seg")] = e
+		if before, ok := strings.CutSuffix(e.Name, ".seg"); ok {
+			remoteByID[before] = e
 		}
 	}
 

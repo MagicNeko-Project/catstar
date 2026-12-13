@@ -135,9 +135,7 @@ func encryptSnapshotStream(dst io.Writer, src io.Reader, hdrBytes [format.RMETHe
 		return err
 	}
 	var baseNonce [format.RMETNonceSize]byte
-	if _, err := io.ReadFull(rand.Reader, baseNonce[:]); err != nil {
-		return err
-	}
+	_, _ = rand.Read(baseNonce[:])
 	if _, err := dst.Write(baseNonce[:]); err != nil {
 		return err
 	}
@@ -149,7 +147,7 @@ func encryptSnapshotStream(dst io.Writer, src io.Reader, hdrBytes [format.RMETHe
 
 	// 1-byte lookahead guarantees the final chunk carries isFinal=1 even on exact chunkSize multiples.
 	n, err := io.ReadFull(br, buf[:chunkSize+1])
-	if err != nil && err != io.EOF && !errors.Is(err, io.ErrUnexpectedEOF) {
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 		return err
 	}
 
@@ -188,7 +186,7 @@ func encryptSnapshotStream(dst io.Writer, src io.Reader, hdrBytes [format.RMETHe
 		var rerr error
 		if hasNext {
 			m, rerr = io.ReadFull(br, buf[1:chunkSize+1])
-			if rerr != nil && rerr != io.EOF && !errors.Is(rerr, io.ErrUnexpectedEOF) {
+			if rerr != nil && !errors.Is(rerr, io.EOF) && !errors.Is(rerr, io.ErrUnexpectedEOF) {
 				return rerr
 			}
 			n = 1 + m
@@ -391,7 +389,7 @@ func deriveChunkNonce(base [format.RMETNonceSize]byte, idx uint64) [format.RMETN
 	out := base
 	var seqBytes [8]byte
 	binary.BigEndian.PutUint64(seqBytes[:], idx)
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		out[16+i] ^= seqBytes[i]
 	}
 	return out

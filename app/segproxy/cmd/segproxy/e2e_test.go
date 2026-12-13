@@ -169,8 +169,8 @@ func (f *faultWebDAVServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		var items []item
 		for k, v := range f.files {
-			if strings.HasPrefix(k, prefix) {
-				rest := strings.TrimPrefix(k, prefix)
+			if after, ok := strings.CutPrefix(k, prefix); ok {
+				rest := after
 				if rest != "" && !strings.Contains(rest, "/") {
 					items = append(items, item{name: rest, size: len(v), mt: f.modTime[k]})
 				}
@@ -234,7 +234,6 @@ type segproxyProc struct {
 	listen    string
 	adminSock string
 	dataDir   string
-	logs      *bytes.Buffer
 	mu        sync.Mutex
 	waitErr   error
 	done      chan struct{}
@@ -270,7 +269,6 @@ func startSegproxy(t *testing.T, binPath, dataDir, dataRemote, keyFile string, e
 		listen:    listen,
 		adminSock: adminSock,
 		dataDir:   dataDir,
-		logs:      &logBuf.buf,
 		done:      make(chan struct{}),
 	}
 	go func() {
@@ -610,20 +608,17 @@ func TestE2EResticLifecycleAndRecovery(t *testing.T) {
 
 	var wg sync.WaitGroup
 	errs := make(chan error, 4)
-	wg.Add(3)
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 2; i++ {
+	wg.Go(func() {
+		for i := range 2 {
 			cmd := exec.Command("restic", "-r", fuzzRepo, "--password-file", passFile, "--cache-dir", filepath.Join(t.TempDir(), "rc-r"), "restore", "latest", "--target", filepath.Join(t.TempDir(), fmt.Sprintf("rest-%d", i)))
 			if out, err := cmd.CombinedOutput(); err != nil {
 				errs <- fmt.Errorf("concurrent restore %d: %v\n%s", i, err, out)
 				return
 			}
 		}
-	}()
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 2; i++ {
+	})
+	wg.Go(func() {
+		for i := range 2 {
 			fDir := filepath.Join(t.TempDir(), fmt.Sprintf("b-%d", i))
 			b := make([]byte, 300*1024)
 			_, _ = rand.Read(b)
@@ -634,14 +629,13 @@ func TestE2EResticLifecycleAndRecovery(t *testing.T) {
 				return
 			}
 		}
-	}()
-	go func() {
-		defer wg.Done()
+	})
+	wg.Go(func() {
 		time.Sleep(1200 * time.Millisecond)
 		if out, err := exec.Command(binPath, "compact", "--admin-sock", procFuzz.adminSock).CombinedOutput(); err != nil {
 			errs <- fmt.Errorf("concurrent compact: %v\n%s", err, out)
 		}
-	}()
+	})
 	wg.Wait()
 	close(errs)
 	for e := range errs {

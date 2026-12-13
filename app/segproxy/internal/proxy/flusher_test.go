@@ -20,6 +20,14 @@ import (
 	"github.com/MagicNeko-Project/segproxy/internal/store"
 )
 
+func (f *Flusher) uploadAndCommitBatch(ctx context.Context, batch []store.ObjectRecord) (bool, error) {
+	segID, hadHighPri, err := f.uploadAndCommitBatchCore(ctx, batch)
+	if err != nil {
+		f.revertFailedBatch(segID, batch)
+	}
+	return hadHighPri, err
+}
+
 type fullMemRemote struct {
 	*memRemote
 	failNextPut atomic.Bool
@@ -42,8 +50,8 @@ func (m *fullMemRemote) List(_ context.Context, dir string) ([]remote.RemoteEntr
 	defer m.mu.Unlock()
 	var out []remote.RemoteEntry
 	for k, v := range m.files {
-		if strings.HasPrefix(k, prefix) {
-			rest := strings.TrimPrefix(k, prefix)
+		if after, ok := strings.CutPrefix(k, prefix); ok {
+			rest := after
 			if rest != "" && !strings.Contains(rest, "/") {
 				out = append(out, remote.RemoteEntry{
 					Name:    rest,
@@ -228,7 +236,7 @@ func TestFlusherFenceAndSnapshotPruning(t *testing.T) {
 
 	ctx := context.Background()
 	// Publish 7 snapshots and verify remote retains only newest 5 (3..7).
-	for i := 0; i < 7; i++ {
+	for i := range 7 {
 		fl.MarkMetaDirty()
 		if err := fl.PublishMetaIfDirty(ctx); err != nil {
 			t.Fatalf("publish %d failed: %v", i, err)
@@ -992,7 +1000,7 @@ func TestFlusherParallelPartialFailureRevertsAndSingleStepBackoff(t *testing.T) 
 		done <- fl.flushIfTriggered(ctx, false)
 	}()
 
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		select {
 		case <-rem.entered:
 		case <-ctx.Done():
