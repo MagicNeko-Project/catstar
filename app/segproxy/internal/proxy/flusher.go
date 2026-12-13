@@ -89,12 +89,14 @@ func (b *outageBackoff) active(now time.Time) bool {
 	return !b.until.IsZero() && now.Before(b.until)
 }
 
-func (b *outageBackoff) reset() {
+func (b *outageBackoff) reset() bool {
 	b.mu.Lock()
+	wasDegraded := b.lastErr != "" || !b.until.IsZero()
 	b.next = 0
 	b.until = time.Time{}
 	b.lastErr = ""
 	b.mu.Unlock()
+	return wasDegraded
 }
 
 func (b *outageBackoff) record(err error, base, maxDelay time.Duration) {
@@ -378,6 +380,16 @@ func (f *Flusher) flushIfTriggeredLocked(ctx context.Context, checkIdle bool) er
 
 	var highPriMeta bool
 	if !f.dataBackoff.active(now) {
+		if checkIdle && !f.segmentsDirReady.Load() {
+			if err := f.EnsureSegmentsDir(ctx); err != nil {
+				f.dataBackoff.record(err, f.outageBackoffBase, f.outageBackoffMax)
+				return err
+			}
+			if f.unhydratedMeta.Load() == 0 && f.dataBackoff.reset() {
+				f.logger.Info("data-remote recovered")
+			}
+		}
+
 		if f.unhydratedMeta.Load() > 0 {
 			rem, remErr, herr := HydrateMissingPinnedMetaBestEffort(ctx, f.store, f.dataRemote, f.logger)
 			f.unhydratedMeta.Store(int64(rem))
@@ -388,7 +400,9 @@ func (f *Flusher) flushIfTriggeredLocked(ctx context.Context, checkIdle bool) er
 				f.dataBackoff.record(remErr, f.outageBackoffBase, f.outageBackoffMax)
 				return remErr
 			}
-			f.dataBackoff.reset()
+			if f.dataBackoff.reset() {
+				f.logger.Info("data-remote recovered")
+			}
 		}
 
 		totalSegBytes, oldestUnix, hasAny, _, err := f.store.StagedStats(ctx)
@@ -649,7 +663,9 @@ func (f *Flusher) flushBatchesLocked(ctx context.Context, forceAll bool, metadat
 	if firstErr != nil {
 		f.dataBackoff.record(firstErr, f.outageBackoffBase, f.outageBackoffMax)
 	} else if flushedAny {
-		f.dataBackoff.reset()
+		if f.dataBackoff.reset() {
+			f.logger.Info("data-remote recovered")
+		}
 	}
 	return sawHighPriMeta, firstErr
 }
@@ -810,8 +826,8 @@ func (f *Flusher) publishMetaLocked(ctx context.Context, allowSameSeqOwnerMismat
 	defer func() {
 		if retErr != nil {
 			f.metaBackoff.record(retErr, f.outageBackoffBase, f.outageBackoffMax)
-		} else {
-			f.metaBackoff.reset()
+		} else if f.metaBackoff.reset() {
+			f.logger.Info("meta-remote recovered")
 		}
 	}()
 	fc, err := checkRemoteMetaFenceWithOpts(ctx, f.store, f.metaRemote, allowSameSeqOwnerMismatch)

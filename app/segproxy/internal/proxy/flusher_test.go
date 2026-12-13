@@ -1256,3 +1256,64 @@ func TestFlusherLazySegmentsDirBackgroundHydrationAndBestEffortSnapshot(t *testi
 		t.Fatalf("recovered StatusSnapshot = %+v, want healthy", stRecovered)
 	}
 }
+
+func TestFlusherIdleDataRemoteRecoveryClearsDegradedStatus(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := &trackingEnsureRemote{fullMemRemote: newFullMemRemote()}
+	rem.failEnsure.Store(true)
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+
+	// Start degraded with nothing staged and zero unhydrated meta.
+	fl, err := NewFlusher(FlusherConfig{
+		Store:                st,
+		DataRemote:           rem,
+		Cache:                cm,
+		Staging:              sb,
+		OutageBackoffBase:    5 * time.Second,
+		OutageBackoffMax:     10 * time.Second,
+		SegmentsDirReady:     false,
+		InitialDataRemoteErr: errors.New("startup dial refused"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fl.StatusSnapshot().Degraded {
+		t.Fatal("expected initial Degraded=true")
+	}
+
+	expireDataBackoff := func() {
+		fl.dataBackoff.mu.Lock()
+		fl.dataBackoff.until = time.Time{}
+		fl.dataBackoff.mu.Unlock()
+	}
+
+	// Expire backoff while data-remote is still down: periodic tick probes EnsureDirs and re-arms backoff.
+	expireDataBackoff()
+	if err := fl.flushIfTriggered(ctx, true); err == nil {
+		t.Fatal("expected idle recovery probe to fail while data-remote is still down")
+	}
+	if !fl.StatusSnapshot().Degraded || !fl.dataBackoff.active(time.Now()) {
+		t.Fatalf("expected Degraded=true and active backoff after failed probe, got %+v", fl.StatusSnapshot())
+	}
+
+	// Bring data-remote back up and expire backoff (keeping lastErr set) with nothing staged: idle tick recovers cleanly.
+	rem.failEnsure.Store(false)
+	expireDataBackoff()
+	if !fl.StatusSnapshot().Degraded {
+		t.Fatal("expected Degraded=true prior to idle recovery probe")
+	}
+	if err := fl.flushIfTriggered(ctx, true); err != nil {
+		t.Fatalf("idle recovery probe failed after remote recovered: %v", err)
+	}
+	got := fl.StatusSnapshot()
+	if got.Degraded || !got.DataRemote.OK || !got.SegmentsDirReady {
+		t.Fatalf("StatusSnapshot after idle recovery = %+v, want healthy", got)
+	}
+}
