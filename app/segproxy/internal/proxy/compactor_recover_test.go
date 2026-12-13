@@ -998,3 +998,157 @@ func TestMultiRepoMixedSegmentCoalesceCompactRebuildAndExport(t *testing.T) {
 		}
 	}
 }
+
+func TestFenceRejectsSameSeqDifferentWriter(t *testing.T) {
+	ctx := context.Background()
+	rem := newFullMemRemote()
+
+	// Writer A publishes meta-1.
+	stA, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stA.Close() }()
+	sbA := NewStagingBudget(64<<20, 0)
+	cmA, _ := NewCacheManager(stA, 64<<20, sbA)
+	flA, _ := NewFlusher(FlusherConfig{Store: stA, DataRemote: rem, Cache: cmA, Staging: sbA})
+	stageTestObject(t, stA, sbA, format.TypeConfig, []byte("cfg-a"))
+	if err := flA.FlushAndPublish(ctx); err != nil {
+		t.Fatalf("Writer A FlushAndPublish failed: %v", err)
+	}
+
+	// Writer B (distinct writer_id) independently overwrites meta-1 at the same sequence number.
+	stB, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stB.Close() }()
+	sbB := NewStagingBudget(64<<20, 0)
+	cmB, _ := NewCacheManager(stB, 64<<20, sbB)
+	flB, _ := NewFlusher(FlusherConfig{Store: stB, DataRemote: rem, Cache: cmB, Staging: sbB})
+	stageTestObject(t, stB, sbB, format.TypeConfig, []byte("cfg-b"))
+	if err := flB.PublishMetaTakeover(ctx); err != nil {
+		t.Fatalf("Writer B takeover failed: %v", err)
+	}
+	// Overwrite meta-1 with Writer B's header explicitly to simulate concurrent seq=1 collision.
+	hdrB, err := (format.RMETHeader{
+		Version:  1,
+		MetaSeq:  1,
+		WriterID: mustWriterID(t, stB),
+	}).Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rem.Put(ctx, "/meta/"+MetaSnapshotFilename(1, false), int64(len(hdrB)), func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(hdrB[:])), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Writer A must detect the writer_id mismatch even though remoteMaxSeq == localSeq (1).
+	if err := flA.CheckFence(ctx); !errors.Is(err, ErrSplitBrainFence) {
+		t.Fatalf("Writer A CheckFence err = %v, want ErrSplitBrainFence", err)
+	}
+}
+
+func mustWriterID(t *testing.T, st *store.Store) string {
+	t.Helper()
+	id, err := st.WriterID(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func TestInflightPartialMetaSelfHealing(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload []byte
+	}{
+		{"empty", nil},
+		{"truncated-20b", bytes.Repeat([]byte("A"), 20)},
+		{"corrupt-64b-garbage", bytes.Repeat([]byte("X"), format.RMETHeaderSize)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			rem := newFullMemRemote()
+			st, err := store.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = st.Close() }()
+
+			sb := NewStagingBudget(64<<20, 0)
+			cm, _ := NewCacheManager(st, 64<<20, sb)
+			fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+
+			stageTestObject(t, st, sb, format.TypeConfig, []byte("cfg"))
+			if err := fl.FlushAndPublish(ctx); err != nil {
+				t.Fatalf("initial FlushAndPublish failed: %v", err)
+			}
+
+			// Simulate interrupted PUT for seq=2 leaving partial/corrupt bytes on remote.
+			if err := st.BeginMetaPublish(ctx, 2); err != nil {
+				t.Fatal(err)
+			}
+			badName := MetaSnapshotFilename(2, false)
+			if err := rem.Put(ctx, "/meta/"+badName, int64(len(tc.payload)), func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(tc.payload)), nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := StartupRecover(ctx, st, rem, rem, cm, sb, nil); err != nil {
+				t.Fatalf("StartupRecover failed to heal %s: %v", tc.name, err)
+			}
+			if rc, _, gerr := rem.GetStream(ctx, "/meta/"+badName); !errors.Is(gerr, remote.ErrNotFound) {
+				if rc != nil {
+					_ = rc.Close()
+				}
+				t.Fatalf("partial remote %s was not cleaned up (get err=%v)", badName, gerr)
+			}
+			fl.MarkMetaDirty()
+			if err := fl.PublishMetaIfDirty(ctx); err != nil {
+				t.Fatalf("PublishMetaIfDirty after healing failed: %v", err)
+			}
+			seq, err := st.MetaSeq(ctx)
+			if err != nil || seq != 3 {
+				t.Fatalf("MetaSeq = %d err=%v, want 3", seq, err)
+			}
+		})
+	}
+
+	// Valid RMET header from another writer at inflightSeq=2 must still trigger ErrSplitBrainFence.
+	t.Run("foreign-writer-valid-header-fences", func(t *testing.T) {
+		ctx := context.Background()
+		rem := newFullMemRemote()
+		st, err := store.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+		if err := st.BeginMetaPublish(ctx, 2); err != nil {
+			t.Fatal(err)
+		}
+		hdr, err := (format.RMETHeader{
+			Version:  1,
+			MetaSeq:  2,
+			WriterID: format.NewULID(),
+		}).Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rem.Put(ctx, "/meta/"+MetaSnapshotFilename(2, false), int64(len(hdr)), func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(hdr[:])), nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		sb := NewStagingBudget(64<<20, 0)
+		cm, _ := NewCacheManager(st, 64<<20, sb)
+		if err := StartupRecover(ctx, st, rem, rem, cm, sb, nil); !errors.Is(err, ErrSplitBrainFence) {
+			t.Fatalf("StartupRecover err = %v, want ErrSplitBrainFence", err)
+		}
+	})
+}

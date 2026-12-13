@@ -320,7 +320,7 @@ func (f *Flusher) flushIfTriggeredLocked(ctx context.Context, checkIdle bool) er
 				return ferr
 			}
 		}
-		if err := f.publishMetaLocked(ctx); err != nil {
+		if err := f.publishMetaLocked(ctx, false); err != nil {
 			f.recordOutageFailureLocked(err)
 			return err
 		}
@@ -340,7 +340,7 @@ func (f *Flusher) FlushAndPublish(ctx context.Context) error {
 	if f.fenceErr != nil {
 		err = f.fenceErr
 	} else if _, _, err = f.flushBatchesLocked(ctx, true, false); err == nil {
-		err = f.publishMetaLocked(ctx)
+		err = f.publishMetaLocked(ctx, false)
 	}
 	if err == nil {
 		f.resetOutageBackoffLocked()
@@ -356,7 +356,17 @@ func (f *Flusher) FlushAndPublish(ctx context.Context) error {
 // PublishMetaIfDirty flushes any remaining staged metadata and publishes a snapshot if metadata is dirty.
 func (f *Flusher) PublishMetaIfDirty(ctx context.Context) error {
 	f.opMu.Lock()
-	err := f.publishMetaIfDirtyLocked(ctx)
+	err := f.publishMetaIfDirtyLocked(ctx, false)
+	f.opMu.Unlock()
+
+	f.notifyFence(err)
+	return err
+}
+
+// PublishMetaTakeover publishes the initial snapshot after Bootstrap or RebuildFromSegments rotates writer_id.
+func (f *Flusher) PublishMetaTakeover(ctx context.Context) error {
+	f.opMu.Lock()
+	err := f.publishMetaIfDirtyLocked(ctx, true)
 	f.opMu.Unlock()
 
 	f.notifyFence(err)
@@ -382,7 +392,7 @@ func (f *Flusher) CheckFence(ctx context.Context) error {
 	return err
 }
 
-func (f *Flusher) publishMetaIfDirtyLocked(ctx context.Context) error {
+func (f *Flusher) publishMetaIfDirtyLocked(ctx context.Context, allowSameSeqOwnerMismatch bool) error {
 	if f.fenceErr != nil {
 		return f.fenceErr
 	}
@@ -411,7 +421,7 @@ func (f *Flusher) publishMetaIfDirtyLocked(ctx context.Context) error {
 			return ferr
 		}
 	}
-	if err := f.publishMetaLocked(ctx); err != nil {
+	if err := f.publishMetaLocked(ctx, allowSameSeqOwnerMismatch); err != nil {
 		f.recordOutageFailureLocked(err)
 		return err
 	}
@@ -673,8 +683,8 @@ func (f *Flusher) uploadAndCommitBatchCore(ctx context.Context, batch []store.Ob
 	return segID, hadHighPri, false, nil
 }
 
-func (f *Flusher) publishMetaLocked(ctx context.Context) error {
-	fc, err := checkRemoteMetaFence(ctx, f.store, f.metaRemote)
+func (f *Flusher) publishMetaLocked(ctx context.Context, allowSameSeqOwnerMismatch bool) error {
+	fc, err := checkRemoteMetaFenceWithOpts(ctx, f.store, f.metaRemote, allowSameSeqOwnerMismatch)
 	if err != nil {
 		if errors.Is(err, ErrSplitBrainFence) {
 			f.fenceErr = err

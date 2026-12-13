@@ -207,10 +207,24 @@ type fenceCheckResult struct {
 	metaDirMissing bool
 }
 
-// checkRemoteMetaFence lists /meta, enforces single-writer sequence fencing, and recovers an
-// interrupted in-flight publish owned by this writer. Transport/context errors are returned
-// without wrapping ErrSplitBrainFence so callers can retry safely.
 func checkRemoteMetaFence(ctx context.Context, st *store.Store, metaRemote remote.RemoteStore) (fenceCheckResult, error) {
+	return checkRemoteMetaFenceWithOpts(ctx, st, metaRemote, false)
+}
+
+func isTruncatedRangeErr(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "HTTP 416") ||
+		strings.Contains(msg, "short 200 response") ||
+		strings.Contains(msg, "got Content-Length")
+}
+
+// checkRemoteMetaFenceWithOpts lists /meta, enforces single-writer sequence and writer_id fencing,
+// and recovers an interrupted in-flight publish owned by this writer. Transport/context errors are
+// returned without wrapping ErrSplitBrainFence so callers can retry safely.
+func checkRemoteMetaFenceWithOpts(ctx context.Context, st *store.Store, metaRemote remote.RemoteStore, allowSameSeqOwnerMismatch bool) (fenceCheckResult, error) {
 	localSeq, err := st.MetaSeq(ctx)
 	if err != nil {
 		return fenceCheckResult{}, err
@@ -237,7 +251,45 @@ func checkRemoteMetaFence(ctx context.Context, st *store.Store, metaRemote remot
 	}
 
 	remoteMaxSeq := parsed[len(parsed)-1].Seq
-	if remoteMaxSeq <= localSeq {
+	if remoteMaxSeq < localSeq {
+		return fenceCheckResult{
+			parsedMeta:   parsed,
+			localSeq:     localSeq,
+			remoteMaxSeq: remoteMaxSeq,
+		}, nil
+	}
+
+	if remoteMaxSeq == localSeq {
+		if localSeq > 0 && !allowSameSeqOwnerMismatch {
+			for _, e := range parsed {
+				if e.Seq != remoteMaxSeq {
+					continue
+				}
+				rc, err := metaRemote.GetRange(ctx, "/meta/"+e.Name, 0, int64(format.RMETHeaderSize-1))
+				if err != nil {
+					if isTruncatedRangeErr(err) {
+						return fenceCheckResult{}, fmt.Errorf("%w: remote=%d corrupt header %s", ErrSplitBrainFence, remoteMaxSeq, e.Name)
+					}
+					return fenceCheckResult{}, fmt.Errorf("verify snapshot owner %s: %w", e.Name, err)
+				}
+				var raw [format.RMETHeaderSize]byte
+				_, rerr := io.ReadFull(rc, raw[:])
+				_ = rc.Close()
+				if rerr != nil {
+					if ctx.Err() != nil {
+						return fenceCheckResult{}, ctx.Err()
+					}
+					if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
+						return fenceCheckResult{}, fmt.Errorf("%w: remote=%d truncated header %s", ErrSplitBrainFence, remoteMaxSeq, e.Name)
+					}
+					return fenceCheckResult{}, fmt.Errorf("read snapshot header %s: %w", e.Name, rerr)
+				}
+				hdr, herr := format.DecodeRMETHeader(raw[:])
+				if herr != nil || hdr.WriterID != writerID || hdr.MetaSeq != remoteMaxSeq {
+					return fenceCheckResult{}, fmt.Errorf("%w: remote=%d writer mismatch on %s", ErrSplitBrainFence, remoteMaxSeq, e.Name)
+				}
+			}
+		}
 		return fenceCheckResult{
 			parsedMeta:   parsed,
 			localSeq:     localSeq,
@@ -250,12 +302,24 @@ func checkRemoteMetaFence(ctx context.Context, st *store.Store, metaRemote remot
 	}
 
 	matched := 0
+	var brokenNames []string
 	for _, e := range parsed {
 		if e.Seq != remoteMaxSeq {
 			continue
 		}
+		if e.Size >= 0 && e.Size < int64(format.RMETHeaderSize) {
+			brokenNames = append(brokenNames, e.Name)
+			continue
+		}
 		rc, err := metaRemote.GetRange(ctx, "/meta/"+e.Name, 0, int64(format.RMETHeaderSize-1))
 		if err != nil {
+			if ctx.Err() != nil {
+				return fenceCheckResult{}, ctx.Err()
+			}
+			if isTruncatedRangeErr(err) {
+				brokenNames = append(brokenNames, e.Name)
+				continue
+			}
 			return fenceCheckResult{}, fmt.Errorf("verify inflight snapshot %s: %w", e.Name, err)
 		}
 		var raw [format.RMETHeaderSize]byte
@@ -265,25 +329,59 @@ func checkRemoteMetaFence(ctx context.Context, st *store.Store, metaRemote remot
 			if ctx.Err() != nil {
 				return fenceCheckResult{}, ctx.Err()
 			}
+			if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
+				brokenNames = append(brokenNames, e.Name)
+				continue
+			}
 			return fenceCheckResult{}, fmt.Errorf("read inflight snapshot header %s: %w", e.Name, rerr)
 		}
 		hdr, herr := format.DecodeRMETHeader(raw[:])
-		if herr != nil || hdr.WriterID != writerID || hdr.MetaSeq != remoteMaxSeq {
+		if herr != nil {
+			// Invalid RMET magic indicates a corrupt/partial upload from our interrupted PUT;
+			// valid magic with an unsupported version or flags may belong to a newer writer.
+			if string(raw[0:8]) != "RMET0001" {
+				brokenNames = append(brokenNames, e.Name)
+				continue
+			}
+			return fenceCheckResult{}, fmt.Errorf("%w: remote=%d > local=%d", ErrSplitBrainFence, remoteMaxSeq, localSeq)
+		}
+		if hdr.WriterID != writerID || hdr.MetaSeq != remoteMaxSeq {
 			return fenceCheckResult{}, fmt.Errorf("%w: remote=%d > local=%d", ErrSplitBrainFence, remoteMaxSeq, localSeq)
 		}
 		matched++
 	}
-	if matched == 0 {
+	if matched == 0 && len(brokenNames) == 0 {
 		return fenceCheckResult{}, fmt.Errorf("%w: remote=%d > local=%d", ErrSplitBrainFence, remoteMaxSeq, localSeq)
+	}
+
+	if len(brokenNames) > 0 {
+		brokenSet := make(map[string]struct{}, len(brokenNames))
+		for _, name := range brokenNames {
+			if delErr := metaRemote.Delete(ctx, "/meta/"+name); delErr != nil {
+				return fenceCheckResult{}, fmt.Errorf("delete partial inflight snapshot %s: %w", name, delErr)
+			}
+			brokenSet[name] = struct{}{}
+		}
+		filtered := make([]MetaSnapshotEntry, 0, len(parsed))
+		for _, e := range parsed {
+			if _, drop := brokenSet[e.Name]; !drop {
+				filtered = append(filtered, e)
+			}
+		}
+		parsed = filtered
 	}
 
 	if err := st.AdvanceMetaSeq(ctx, remoteMaxSeq); err != nil {
 		return fenceCheckResult{}, err
 	}
+	effectiveRemoteMax := uint64(0)
+	if len(parsed) > 0 {
+		effectiveRemoteMax = parsed[len(parsed)-1].Seq
+	}
 	return fenceCheckResult{
 		parsedMeta:   parsed,
 		localSeq:     remoteMaxSeq,
-		remoteMaxSeq: remoteMaxSeq,
+		remoteMaxSeq: effectiveRemoteMax,
 	}, nil
 }
 
@@ -523,7 +621,7 @@ func Bootstrap(ctx context.Context, cfg BootstrapConfig) error {
 		return err
 	}
 	fl.MarkMetaDirty()
-	if err := fl.PublishMetaIfDirty(ctx); err != nil {
+	if err := fl.PublishMetaTakeover(ctx); err != nil {
 		return fmt.Errorf("publish post-bootstrap snapshot: %w", err)
 	}
 
@@ -714,7 +812,7 @@ func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) error {
 		return err
 	}
 	fl.MarkMetaDirty()
-	return fl.PublishMetaIfDirty(ctx)
+	return fl.PublishMetaTakeover(ctx)
 }
 
 func scanAndApplySegment(ctx context.Context, st *store.Store, dataRemote remote.RemoteStore, segID string, writePinnedMeta bool, logger *slog.Logger) (warn error, err error) {
