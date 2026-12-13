@@ -28,7 +28,7 @@ func TestCompactorGraceRetentionDrainPinAndOrphanGC(t *testing.T) {
 	defer func() { _ = st.Close() }()
 
 	rem := newFullMemRemote()
-	cm, _ := NewCacheManager(st, 64<<20)
+	cm, _ := NewCacheManager(st, 64<<20, nil)
 	sb := NewStagingBudget(64<<20, 0)
 	pins := NewReaderPins()
 	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
@@ -156,7 +156,7 @@ func TestBootstrapFallbackTailReplayAndRebuildFromSegments(t *testing.T) {
 		t.Fatal(err)
 	}
 	rem := newFullMemRemote()
-	cm, _ := NewCacheManager(st, 64<<20)
+	cm, _ := NewCacheManager(st, 64<<20, nil)
 	sb := NewStagingBudget(64<<20, 0)
 
 	var key [store.MetaKeySize]byte
@@ -279,7 +279,7 @@ func TestStartupRecoverPromotesOrphanStagingAndEnforcesFence(t *testing.T) {
 	defer func() { _ = st.Close() }()
 
 	rem := newFullMemRemote()
-	cm, _ := NewCacheManager(st, 64<<20)
+	cm, _ := NewCacheManager(st, 64<<20, nil)
 	sb := NewStagingBudget(64<<20, 0)
 	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
 
@@ -346,7 +346,7 @@ func TestCompactorCrashBeforePublishAndFatalRecoveryError(t *testing.T) {
 		t.Fatal(err)
 	}
 	rem := newFullMemRemote()
-	cm, _ := NewCacheManager(st, 64<<20)
+	cm, _ := NewCacheManager(st, 64<<20, nil)
 	sb := NewStagingBudget(64<<20, 0)
 	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
 
@@ -373,7 +373,7 @@ func TestCompactorCrashBeforePublishAndFatalRecoveryError(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = st2.Close() }()
-	cm2, _ := NewCacheManager(st2, 64<<20)
+	cm2, _ := NewCacheManager(st2, 64<<20, nil)
 	sb2 := NewStagingBudget(64<<20, 0)
 	rem.failNextPut.Store(true)
 	fl2, _ := NewFlusher(FlusherConfig{Store: st2, DataRemote: rem, Cache: cm2, Staging: sb2})
@@ -454,7 +454,7 @@ func TestRebuildFromSegmentsEnsuresMetaDirOnStrictWebDAV(t *testing.T) {
 	}
 	rem := &strictMetaDirRemote{fullMemRemote: newFullMemRemote()}
 	rem.metaDirExists.Store(true)
-	cm, _ := NewCacheManager(st, 16<<20)
+	cm, _ := NewCacheManager(st, 16<<20, nil)
 	sb := NewStagingBudget(16<<20, 0)
 	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
 
@@ -491,7 +491,7 @@ func TestRebuildFromSegmentsEnsuresMetaDirOnStrictWebDAV(t *testing.T) {
 	}
 	defer func() { _ = st2.Close() }()
 	rem.metaDirExists.Store(false)
-	cm2, _ := NewCacheManager(st2, 16<<20)
+	cm2, _ := NewCacheManager(st2, 16<<20, nil)
 	sb2 := NewStagingBudget(16<<20, 0)
 	fl2, _ := NewFlusher(FlusherConfig{Store: st2, DataRemote: rem, Cache: cm2, Staging: sb2})
 	fl2.MarkMetaDirty()
@@ -511,7 +511,7 @@ func TestBootstrapAndExportFailFastOnKeyMismatchAndPreserveLocalState(t *testing
 		t.Fatal(err)
 	}
 	rem := newFullMemRemote()
-	cm, _ := NewCacheManager(st, 16<<20)
+	cm, _ := NewCacheManager(st, 16<<20, nil)
 	sb := NewStagingBudget(16<<20, 0)
 
 	// Publish seq=1 unencrypted, then seq=2 encrypted.
@@ -608,7 +608,7 @@ func TestTransientGetRangeDuringInflightRecoveryDoesNotTriggerFence(t *testing.T
 	defer func() { _ = st.Close() }()
 
 	rem := &failGetRangeOnceRemote{fullMemRemote: newFullMemRemote()}
-	cm, _ := NewCacheManager(st, 16<<20)
+	cm, _ := NewCacheManager(st, 16<<20, nil)
 	sb := NewStagingBudget(16<<20, 0)
 
 	var fenceFired atomic.Bool

@@ -485,11 +485,11 @@ func Bootstrap(ctx context.Context, cfg BootstrapConfig) error {
 		return fmt.Errorf("hydrate meta/: %w", err)
 	}
 
-	cm, err := NewCacheManager(st, cfg.DiskCap)
+	sb := NewStagingBudget(cfg.StagingCap, 0)
+	cm, err := NewCacheManager(st, cfg.DiskCap, sb)
 	if err != nil {
 		return err
 	}
-	sb := NewStagingBudget(cfg.StagingCap, 0)
 	fl, err := NewFlusher(FlusherConfig{
 		Store:      st,
 		DataRemote: cfg.DataRemote,
@@ -680,7 +680,8 @@ func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) error {
 		return err
 	}
 
-	cm, err := NewCacheManager(st, cfg.DiskCap)
+	sb := NewStagingBudget(cfg.StagingCap, 0)
+	cm, err := NewCacheManager(st, cfg.DiskCap, sb)
 	if err != nil {
 		return err
 	}
@@ -689,7 +690,7 @@ func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) error {
 		DataRemote: cfg.DataRemote,
 		MetaRemote: metaRemote,
 		Cache:      cm,
-		Staging:    NewStagingBudget(cfg.StagingCap, 0),
+		Staging:    sb,
 		MetaKey:    cfg.MetaKey,
 		Logger:     logger,
 	})

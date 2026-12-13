@@ -204,6 +204,7 @@ type CacheManager struct {
 	mu                sync.Mutex
 	nonCacheScanMu    sync.Mutex
 	store             *store.Store
+	staging           *StagingBudget
 	diskCap           int64
 	lru               *list.List
 	entries           map[string]*list.Element
@@ -214,9 +215,10 @@ type CacheManager struct {
 	nonCacheUpdatedAt time.Time
 }
 
-func NewCacheManager(st *store.Store, diskCapBytes int64) (*CacheManager, error) {
+func NewCacheManager(st *store.Store, diskCapBytes int64, staging *StagingBudget) (*CacheManager, error) {
 	m := &CacheManager{
 		store:   st,
+		staging: staging,
 		diskCap: diskCapBytes,
 		lru:     list.New(),
 		entries: make(map[string]*list.Element),
@@ -300,16 +302,6 @@ func (m *CacheManager) Touch(name string, now time.Time) {
 
 // Put registers or refreshes a complete cached data pack and evicts oldest entries if total disk exceeds diskCap.
 func (m *CacheManager) Put(name string, size int64, now time.Time) {
-	m.put(name, size, now, false)
-}
-
-// PromoteFromStaging registers a data pack atomically renamed from staging/ into cache/,
-// transferring its bytes out of the cached non-cache measurement to prevent false eviction.
-func (m *CacheManager) PromoteFromStaging(name string, size int64, now time.Time) {
-	m.put(name, size, now, true)
-}
-
-func (m *CacheManager) put(name string, size int64, now time.Time, fromNonCache bool) {
 	m.mu.Lock()
 	if elem, ok := m.entries[name]; ok {
 		ent := elem.Value.(*cacheEntry)
@@ -328,9 +320,6 @@ func (m *CacheManager) put(name string, size int64, now time.Time, fromNonCache 
 		})
 		m.entries[name] = elem
 		m.bytes += size
-	}
-	if fromNonCache && !m.nonCacheUpdatedAt.IsZero() {
-		m.nonCacheBytes = max(0, m.nonCacheBytes-size)
 	}
 	m.mu.Unlock()
 
@@ -367,16 +356,24 @@ func (m *CacheManager) Unpin(name string) {
 	}
 }
 
+func (m *CacheManager) stagingBytes() int64 {
+	if m.staging == nil {
+		return 0
+	}
+	return m.staging.Used()
+}
+
 // EvictIfNeeded shrinks cache/ LRU until total managed disk usage is <= diskCap.
 func (m *CacheManager) EvictIfNeeded() {
 	if m.diskCap <= 0 {
 		return
 	}
 
+	stagingBytes := m.stagingBytes()
 	now := time.Now()
 	m.mu.Lock()
-	if !m.needsNonCacheRefreshLocked(now) {
-		m.evictLocked(m.nonCacheBytes)
+	if !m.needsNonCacheRefreshLocked(now, stagingBytes) {
+		m.evictLocked(m.nonCacheBytes, stagingBytes)
 		m.mu.Unlock()
 		return
 	}
@@ -385,10 +382,11 @@ func (m *CacheManager) EvictIfNeeded() {
 	m.nonCacheScanMu.Lock()
 	defer m.nonCacheScanMu.Unlock()
 
+	stagingBytes = m.stagingBytes()
 	now = time.Now()
 	m.mu.Lock()
-	if !m.needsNonCacheRefreshLocked(now) {
-		m.evictLocked(m.nonCacheBytes)
+	if !m.needsNonCacheRefreshLocked(now, stagingBytes) {
+		m.evictLocked(m.nonCacheBytes, stagingBytes)
 		m.mu.Unlock()
 		return
 	}
@@ -396,28 +394,29 @@ func (m *CacheManager) EvictIfNeeded() {
 
 	nonCache := m.nonCacheDiskBytes()
 	scannedAt := time.Now()
+	stagingBytes = m.stagingBytes()
 
 	m.mu.Lock()
 	m.nonCacheBytes = nonCache
 	m.nonCacheUpdatedAt = scannedAt
-	m.evictLocked(nonCache)
+	m.evictLocked(nonCache, stagingBytes)
 	m.mu.Unlock()
 }
 
-func (m *CacheManager) needsNonCacheRefreshLocked(now time.Time) bool {
+func (m *CacheManager) needsNonCacheRefreshLocked(now time.Time, stagingBytes int64) bool {
 	if m.nonCacheUpdatedAt.IsZero() {
 		return true
 	}
 	age := now.Sub(m.nonCacheUpdatedAt)
-	if m.nonCacheBytes+m.bytes > m.diskCap {
+	if m.nonCacheBytes+stagingBytes+m.bytes > m.diskCap {
 		return age >= nonCacheEvictRefreshMin
 	}
 	return age >= nonCacheRefreshInterval
 }
 
-func (m *CacheManager) evictLocked(nonCache int64) {
+func (m *CacheManager) evictLocked(nonCache int64, stagingBytes int64) {
 	m.evictPending = false
-	for m.lru.Len() > 0 && nonCache+m.bytes > m.diskCap {
+	for m.lru.Len() > 0 && nonCache+stagingBytes+m.bytes > m.diskCap {
 		var victim *list.Element
 		for el := m.lru.Front(); el != nil; el = el.Next() {
 			ent := el.Value.(*cacheEntry)
@@ -449,11 +448,14 @@ func (m *CacheManager) nonCacheDiskBytes() int64 {
 			total += st.Size()
 		}
 	}
-	for _, dir := range []string{
+	dirs := []string{
 		filepath.Join(m.store.DataDir(), "meta"),
-		m.store.StagingDir(),
 		m.store.TmpDir(),
-	} {
+	}
+	if m.staging == nil {
+		dirs = append(dirs, m.store.StagingDir())
+	}
+	for _, dir := range dirs {
 		total += dirFileBytes(dir)
 	}
 	return total

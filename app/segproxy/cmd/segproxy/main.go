@@ -240,13 +240,13 @@ func runServe(args []string) int {
 		return 1
 	}
 
-	cacheMgr, err := proxy.NewCacheManager(st, diskCap)
+	stagingBudget := proxy.NewStagingBudget(stagingCap, 0)
+	cacheMgr, err := proxy.NewCacheManager(st, diskCap, stagingBudget)
 	if err != nil {
 		initCancel()
 		logger.Error("init cache manager failed", "err", err)
 		return 1
 	}
-	stagingBudget := proxy.NewStagingBudget(stagingCap, 0)
 	pins := proxy.NewReaderPins()
 
 	if err := proxy.StartupRecover(initCtx, st, dataRemote, metaRemote, cacheMgr, stagingBudget, logger); err != nil {
@@ -405,7 +405,7 @@ func runServe(args []string) int {
 
 	flushCtx, cancelFlush := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancelFlush()
-	if err := flusher.FlushAndPublish(flushCtx); err != nil {
+	if err := flusher.FlushAndPublishIfDirty(flushCtx); err != nil {
 		logger.Error("final shutdown flush/publish failed", "err", err)
 		return 1
 	}
@@ -705,7 +705,7 @@ func runUndelete(args []string) int {
 			fmt.Fprintf(os.Stderr, "%v\n", err)
 			return 1
 		}
-		cm, err := proxy.NewCacheManager(st, 0)
+		cm, err := proxy.NewCacheManager(st, 0, nil)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%v\n", err)
 			return 1

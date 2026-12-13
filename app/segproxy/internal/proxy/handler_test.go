@@ -118,11 +118,11 @@ func newTestHandler(t *testing.T, stagingCap, diskCap int64, htpasswd string) (*
 	t.Cleanup(func() { _ = st.Close() })
 
 	rem := newMemRemote()
-	cm, err := NewCacheManager(st, diskCap)
+	sb := NewStagingBudget(stagingCap, 0)
+	cm, err := NewCacheManager(st, diskCap, sb)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sb := NewStagingBudget(stagingCap, 0)
 	pins := NewReaderPins()
 	fl := &stubFlusher{}
 	h, err := NewHandler(HandlerConfig{
@@ -361,7 +361,7 @@ func TestHandlerSingleflightLeaderCancelAndCachePinning(t *testing.T) {
 		release:   make(chan struct{}),
 	}
 	// Tiny diskCap (1 byte) forces immediate self-eviction as soon as CacheManager unpins!
-	cm, err := NewCacheManager(st, 1)
+	cm, err := NewCacheManager(st, 1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -627,7 +627,7 @@ func TestCacheManagerLRUEviction(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	cm, err := NewCacheManager(st, 0)
+	cm, err := NewCacheManager(st, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -656,7 +656,7 @@ func TestCacheManagerNonCacheRefreshTTL(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	cm, err := NewCacheManager(st, 0)
+	cm, err := NewCacheManager(st, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -694,23 +694,26 @@ func TestCacheManagerNonCacheRefreshTTL(t *testing.T) {
 		t.Fatalf("CacheBytes after TTL refresh = %d, want 90", cm.CacheBytes())
 	}
 
-	// PromoteFromStaging transfers bytes from staging/ to cache/ without double-counting nonCacheBytes.
+	// Releasing StagingBudget before cache.Put transfers bytes from staging/ to cache/ without double-counting.
+	sb := NewStagingBudget(16<<20, 80)
+	cm2, err := NewCacheManager(st, 0, sb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm2.diskCap = cm2.nonCacheDiskBytes() + cm2.CacheBytes() + 80
+	cm2.EvictIfNeeded()
+
 	stagedPath := st.StagingPath("data-c.1")
 	if err := os.WriteFile(stagedPath, bytes.Repeat([]byte("z"), 80), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cm.mu.Lock()
-	cm.nonCacheUpdatedAt = time.Time{} // force fresh scan including staged file
-	cm.diskCap = cm.nonCacheDiskBytes() + cm.bytes
-	cm.mu.Unlock()
-	cm.EvictIfNeeded()
-
 	if err := os.Rename(stagedPath, st.CachePath("c")); err != nil {
 		t.Fatal(err)
 	}
-	cm.PromoteFromStaging("c", 80, now.Add(2*time.Second))
-	if cm.CacheBytes() != 170 {
-		t.Fatalf("PromoteFromStaging falsely evicted cache entries: CacheBytes = %d, want 170", cm.CacheBytes())
+	sb.Release(80)
+	cm2.Put("c", 80, now.Add(2*time.Second))
+	if cm2.CacheBytes() != 170 {
+		t.Fatalf("staging->cache transfer falsely evicted cache entries: CacheBytes = %d, want 170", cm2.CacheBytes())
 	}
 }
 
@@ -722,7 +725,8 @@ func TestHandlerPostDataRequiresContentLength(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	cm, err := NewCacheManager(st, 16<<20)
+	sb := NewStagingBudget(16<<20, 0)
+	cm, err := NewCacheManager(st, 16<<20, sb)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -730,7 +734,7 @@ func TestHandlerPostDataRequiresContentLength(t *testing.T) {
 		Store:       st,
 		DataRemote:  newMemRemote(),
 		Cache:       cm,
-		Staging:     NewStagingBudget(16<<20, 0),
+		Staging:     sb,
 		Pins:        NewReaderPins(),
 		MinFreeDisk: 1024,
 	})
@@ -766,5 +770,125 @@ func TestHandlerPostDataRequiresContentLength(t *testing.T) {
 	_ = snapResp.Body.Close()
 	if snapResp.StatusCode != http.StatusOK {
 		t.Fatalf("chunked POST /snapshots status = %d, want 200", snapResp.StatusCode)
+	}
+}
+
+func TestHandlerPostEvictsCacheUnderStagingGrowth(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	sb := NewStagingBudget(16<<20, 0)
+	cm, err := NewCacheManager(st, 0, sb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseNonCache := cm.nonCacheDiskBytes()
+	cm.diskCap = baseNonCache + 200
+
+	// Populate cache/ to full diskCap (two 100B entries).
+	now := time.Now()
+	for i, name := range []string{"pack1", "pack2"} {
+		if err := os.WriteFile(st.CachePath(name), bytes.Repeat([]byte("c"), 100), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cm.Put(name, 100, now.Add(time.Duration(i)*time.Second))
+	}
+	if cm.CacheBytes() != 200 {
+		t.Fatalf("initial CacheBytes = %d, want 200", cm.CacheBytes())
+	}
+
+	h, err := NewHandler(HandlerConfig{
+		Store:       st,
+		DataRemote:  newMemRemote(),
+		Cache:       cm,
+		Staging:     sb,
+		Pins:        NewReaderPins(),
+		MinFreeDisk: 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	// POST a 100B data pack while no flusher is running: cache/ must evict oldest entry to stay <= diskCap.
+	payload := bytes.Repeat([]byte("s"), 100)
+	sum := sha256.Sum256(payload)
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/data/"+hex.EncodeToString(sum[:]), bytes.NewReader(payload))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /data status = %d, want 200", resp.StatusCode)
+	}
+	if cm.CacheBytes() > 100 {
+		t.Fatalf("expected cache eviction on staged growth, CacheBytes = %d, want <= 100", cm.CacheBytes())
+	}
+}
+
+func TestHandlerGetReturns503OnRetryExhaustionForActiveObject(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	pins := NewReaderPins()
+	sb := NewStagingBudget(16<<20, 0)
+	cm, _ := NewCacheManager(st, 16<<20, sb)
+	h, err := NewHandler(HandlerConfig{
+		Store:       st,
+		DataRemote:  newMemRemote(),
+		Cache:       cm,
+		Staging:     sb,
+		Pins:        pins,
+		MinFreeDisk: 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	ctx := context.Background()
+	payload := []byte("transient-pin-contention")
+	sum := sha256.Sum256(payload)
+	name := hex.EncodeToString(sum[:])
+	if _, err := st.UpsertStagedObject(ctx, format.TypeData, name, int64(len(payload)), sum, "data-"+name+".1", 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimStagedBatch(ctx, 1<<20, false); err != nil {
+		t.Fatal(err)
+	}
+	segID := st.NewSegmentID()
+	if _, err := st.CommitFlushedSegment(ctx, segID, int64(48+len(payload)), 101, []store.FlushedItemPlacement{
+		{Type: format.TypeData, Name: name, Gen: 1, StagingName: "data-" + name + ".1", PayloadOffset: 48},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate active DRAINING deletion blocking pins.Acquire across all retry attempts.
+	if !pins.TryMarkDeleting(segID) {
+		t.Fatal("TryMarkDeleting failed")
+	}
+	defer pins.UnmarkDeleting(segID)
+
+	resp, err := http.Get(srv.URL + "/data/" + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("GET active object with blocked pins status = %d, want 503", resp.StatusCode)
+	}
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatal("expected Retry-After header on 503 response")
 	}
 }

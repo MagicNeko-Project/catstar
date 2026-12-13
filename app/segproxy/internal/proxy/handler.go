@@ -402,6 +402,7 @@ func (h *Handler) handlePost(w http.ResponseWriter, r *http.Request, objType for
 				return
 			}
 			reserved = r.ContentLength
+			h.cache.EvictIfNeeded()
 		}
 	}
 
@@ -527,19 +528,37 @@ func (h *Handler) handleGet(w http.ResponseWriter, r *http.Request, objType form
 
 		// 2. If still STAGED/FLUSHING, re-loop briefly in case flusher just committed to cache/REMOTE.
 		if rec.SyncState != "REMOTE" || rec.SegID == "" {
-			time.Sleep(5 * time.Millisecond)
+			if attempt+1 < maxSegmentLookupTrials && !sleepWithContext(ctx, 5*time.Millisecond) {
+				return
+			}
 			continue
 		}
 
 		// 3. Remote fetch protected by ReaderPins against concurrent DRAINING deletion.
 		if !h.pins.Acquire(rec.SegID) {
+			if attempt+1 < maxSegmentLookupTrials && !sleepWithContext(ctx, 5*time.Millisecond) {
+				return
+			}
 			continue
 		}
 		h.serveRemoteObject(w, r, rec)
 		return
 	}
 
-	httpError(w, http.StatusNotFound)
+	h.logger.Warn("object lookup retry budget exhausted", "type", objType, "name", name)
+	w.Header().Set("Retry-After", "1")
+	httpError(w, http.StatusServiceUnavailable)
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }
 
 func (h *Handler) serveRemoteObject(w http.ResponseWriter, r *http.Request, rec store.ObjectRecord) {

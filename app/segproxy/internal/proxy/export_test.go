@@ -25,8 +25,8 @@ func TestExportModesAndIntegrity(t *testing.T) {
 	defer func() { _ = st.Close() }()
 
 	rem := newFullMemRemote()
-	cm, _ := NewCacheManager(st, 16<<20)
 	sb := NewStagingBudget(16<<20, 0)
+	cm, _ := NewCacheManager(st, 16<<20, sb)
 	var metaKey [32]byte
 	_, _ = rand.Read(metaKey[:])
 

@@ -91,7 +91,7 @@ func TestFlusherRSEGOrderingCachePromotionAndRetry(t *testing.T) {
 	defer func() { _ = st.Close() }()
 
 	rem := newFullMemRemote()
-	cm, err := NewCacheManager(st, 64<<20)
+	cm, err := NewCacheManager(st, 64<<20, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +204,7 @@ func TestFlusherFenceAndSnapshotPruning(t *testing.T) {
 	defer func() { _ = st.Close() }()
 
 	rem := newFullMemRemote()
-	cm, _ := NewCacheManager(st, 16<<20)
+	cm, _ := NewCacheManager(st, 16<<20, nil)
 	sb := NewStagingBudget(16<<20, 0)
 
 	var fenceFired atomic.Bool
@@ -255,7 +255,7 @@ func TestFlusherFenceAndSnapshotPruning(t *testing.T) {
 	st2, _ := store.Open(dir2)
 	defer func() { _ = st2.Close() }()
 	rem2 := newFullMemRemote()
-	cm2, _ := NewCacheManager(st2, 16<<20)
+	cm2, _ := NewCacheManager(st2, 16<<20, nil)
 	fl2, _ := NewFlusher(FlusherConfig{Store: st2, DataRemote: rem2, Cache: cm2, Staging: NewStagingBudget(16<<20, 0)})
 
 	wid, _ := st2.WriterID(ctx)
@@ -280,7 +280,7 @@ func TestFlusherUnlinksMidflightTombstonedData(t *testing.T) {
 	st, _ := store.Open(dir)
 	defer func() { _ = st.Close() }()
 	rem := newFullMemRemote()
-	cm, _ := NewCacheManager(st, 16<<20)
+	cm, _ := NewCacheManager(st, 16<<20, nil)
 	sb := NewStagingBudget(16<<20, 0)
 	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
 
@@ -310,7 +310,7 @@ func TestFlusherSupersedeWhileFlushingNoBudgetLeak(t *testing.T) {
 	st, _ := store.Open(dir)
 	defer func() { _ = st.Close() }()
 	rem := newFullMemRemote()
-	cm, _ := NewCacheManager(st, 16<<20)
+	cm, _ := NewCacheManager(st, 16<<20, nil)
 	sb := NewStagingBudget(16<<20, 0)
 	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
 
@@ -421,7 +421,7 @@ func TestFlusherAmbiguousMetaPutAndConcurrentMarkDirty(t *testing.T) {
 	st, _ := store.Open(dir)
 	defer func() { _ = st.Close() }()
 	rem := &ambiguousPutRemote{fullMemRemote: newFullMemRemote()}
-	cm, _ := NewCacheManager(st, 16<<20)
+	cm, _ := NewCacheManager(st, 16<<20, nil)
 	fl, _ := NewFlusher(FlusherConfig{
 		Store:           st,
 		DataRemote:      rem,
@@ -551,7 +551,7 @@ func TestFlusherPressureUnblocksBelowSegmentSize(t *testing.T) {
 	st, _ := store.Open(dir)
 	defer func() { _ = st.Close() }()
 	rem := newFullMemRemote()
-	cm, _ := NewCacheManager(st, 16<<20)
+	cm, _ := NewCacheManager(st, 16<<20, nil)
 	// StagingCap=100B, SegmentSize=1MiB: staged 60B is far below SegmentSize,
 	// yet reserving another 60B must trigger pressure flush and unblock!
 	sb := NewStagingBudget(100, 0)
@@ -608,7 +608,7 @@ func TestFlusherOutageBackoffAndExplicitBypass(t *testing.T) {
 
 	rem := &failingPutRemote{fullMemRemote: newFullMemRemote()}
 	rem.failPut.Store(true)
-	cm, _ := NewCacheManager(st, 16<<20)
+	cm, _ := NewCacheManager(st, 16<<20, nil)
 	sb := NewStagingBudget(16<<20, 0)
 
 	fl, err := NewFlusher(FlusherConfig{
@@ -695,5 +695,52 @@ func TestFlusherOutageBackoffAndExplicitBypass(t *testing.T) {
 	}
 	if !fl.pressure.Load() {
 		t.Fatal("expected pressure flag preserved during backed-off skip")
+	}
+}
+
+func TestFlushAndPublishIfDirtySkipsCleanIdleShutdown(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := &failingPutRemote{fullMemRemote: newFullMemRemote()}
+	rem.failPut.Store(true) // Even if remote is unreachable, clean idle shutdown must succeed with 0 PUTs!
+	cm, _ := NewCacheManager(st, 16<<20, nil)
+	sb := NewStagingBudget(16<<20, 0)
+	fl, err := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := fl.FlushAndPublishIfDirty(ctx); err != nil {
+		t.Fatalf("clean idle FlushAndPublishIfDirty failed: %v", err)
+	}
+	if calls := rem.putCalls.Load(); calls != 0 {
+		t.Fatalf("expected 0 remote PUT calls on clean idle shutdown, got %d", calls)
+	}
+	if seq, _ := st.MetaSeq(ctx); seq != 0 {
+		t.Fatalf("expected meta_seq unchanged (0), got %d", seq)
+	}
+
+	// Stage an object and enable remote -> FlushAndPublishIfDirty flushes and publishes seq=1.
+	rem.failPut.Store(false)
+	stageTestObject(t, st, sb, format.TypeData, []byte("shutdown-flush-data"))
+	if err := fl.FlushAndPublishIfDirty(ctx); err != nil {
+		t.Fatalf("dirty FlushAndPublishIfDirty failed: %v", err)
+	}
+	if seq, _ := st.MetaSeq(ctx); seq != 1 {
+		t.Fatalf("expected meta_seq=1 after dirty shutdown flush, got %d", seq)
+	}
+	// Second clean call does nothing.
+	prevCalls := rem.putCalls.Load()
+	if err := fl.FlushAndPublishIfDirty(ctx); err != nil {
+		t.Fatalf("second clean FlushAndPublishIfDirty failed: %v", err)
+	}
+	if rem.putCalls.Load() != prevCalls {
+		t.Fatalf("expected no extra PUTs on clean second call: before=%d after=%d", prevCalls, rem.putCalls.Load())
 	}
 }

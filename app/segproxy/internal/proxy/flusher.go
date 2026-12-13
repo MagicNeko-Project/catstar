@@ -341,6 +341,30 @@ func (f *Flusher) FlushAndPublish(ctx context.Context) error {
 	return err
 }
 
+// FlushAndPublishIfDirty flushes any staged objects and publishes a meta-{seq} snapshot only
+// when staged objects were flushed or metadata state is dirty.
+func (f *Flusher) FlushAndPublishIfDirty(ctx context.Context) error {
+	f.opMu.Lock()
+	var err error
+	if f.fenceErr != nil {
+		err = f.fenceErr
+	} else {
+		var flushedAny bool
+		if _, flushedAny, err = f.flushBatchesLocked(ctx, true, false); err != nil {
+			f.recordOutageFailureLocked(err)
+		} else {
+			err = f.publishMetaIfDirtyLocked(ctx)
+			if err == nil && flushedAny {
+				f.resetOutageBackoffLocked()
+			}
+		}
+	}
+	f.opMu.Unlock()
+
+	f.notifyFence(err)
+	return err
+}
+
 // PublishMetaIfDirty flushes any remaining staged metadata and publishes a snapshot if metadata is dirty.
 func (f *Flusher) PublishMetaIfDirty(ctx context.Context) error {
 	f.opMu.Lock()
@@ -533,13 +557,15 @@ func (f *Flusher) uploadAndCommitBatch(ctx context.Context, batch []store.Object
 				if err := os.Rename(stagingPath, cachePath); err != nil {
 					f.logger.Warn("failed to promote flushed data pack to cache", "name", out.Name, "err", err)
 					_ = os.Remove(stagingPath)
+					f.staging.Release(sz)
 				} else {
-					f.cache.PromoteFromStaging(out.Name, sz, now)
+					f.staging.Release(sz)
+					f.cache.Put(out.Name, sz, now)
 				}
 			} else {
 				_ = os.Remove(stagingPath)
+				f.staging.Release(sz)
 			}
-			f.staging.Release(sz)
 			continue
 		}
 
