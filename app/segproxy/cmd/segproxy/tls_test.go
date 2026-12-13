@@ -8,7 +8,6 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
-	"io"
 	"log/slog"
 	"math/big"
 	"net"
@@ -58,13 +57,13 @@ func TestReloadingCertHandshakeRotationAndFallback(t *testing.T) {
 	keyPath := filepath.Join(dir, "server.key")
 
 	// Missing files fail fast on startup.
-	if _, err := newReloadingCert(certPath, keyPath, slog.New(slog.NewTextHandler(io.Discard, nil))); err == nil {
+	if _, err := newReloadingCert(certPath, keyPath, slog.New(slog.DiscardHandler)); err == nil {
 		t.Fatal("expected error for missing TLS cert/key")
 	}
 
 	writeSelfSignedCertPair(t, certPath, keyPath, 1001)
 	now := time.Now()
-	rc, err := newReloadingCert(certPath, keyPath, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	rc, err := newReloadingCert(certPath, keyPath, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatalf("newReloadingCert failed: %v", err)
 	}

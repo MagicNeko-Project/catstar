@@ -364,7 +364,7 @@ func init() {
 	for i := range crockfordDec {
 		crockfordDec[i] = -1
 	}
-	for i := 0; i < len(crockfordAlphabet); i++ {
+	for i := range len(crockfordAlphabet) {
 		c := crockfordAlphabet[i]
 		crockfordDec[c] = int8(i)
 		if c >= 'A' && c <= 'Z' {
@@ -498,7 +498,7 @@ func decodeULID(id string) (uint64, [10]byte, error) {
 	if len(id) != 26 {
 		return 0, randBytes, fmt.Errorf("invalid ULID length %d", len(id))
 	}
-	for i := 0; i < 26; i++ {
+	for i := range 26 {
 		if crockfordDec[id[i]] < 0 {
 			return 0, randBytes, fmt.Errorf("invalid ULID character %q", id[i])
 		}
@@ -507,13 +507,13 @@ func decodeULID(id string) (uint64, [10]byte, error) {
 		return 0, randBytes, errors.New("ULID timestamp overflow")
 	}
 	var ms uint64
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		ms = (ms << 5) | uint64(crockfordDec[id[i]])
 	}
-	for group := 0; group < 2; group++ {
+	for group := range 2 {
 		var v uint64
 		base := 10 + group*8
-		for i := 0; i < 8; i++ {
+		for i := range 8 {
 			v = (v << 5) | uint64(crockfordDec[id[base+i]])
 		}
 		off := group * 5

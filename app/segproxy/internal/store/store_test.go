@@ -34,7 +34,7 @@ func TestStoreOpenPragmasAndLock(t *testing.T) {
 	defer func() { _ = st.Close() }()
 
 	ctx := context.Background()
-	for i := 0; i < 6; i++ {
+	for i := range 6 {
 		var queryOnly int
 		if err := st.reader.QueryRowContext(ctx, `PRAGMA query_only;`).Scan(&queryOnly); err != nil {
 			t.Fatalf("PRAGMA query_only failed: %v", err)
@@ -270,7 +270,7 @@ func TestStoreSnapshotExportImportEncryptedAndPlain(t *testing.T) {
 	defer func() { _ = st.Close() }()
 
 	ctx := context.Background()
-	for i := 0; i < 400; i++ {
+	for i := range 400 {
 		raw := []byte{byte(i), byte(i >> 8), 'o', 'b', 'j'}
 		sum := sha256.Sum256(raw)
 		name := hex.EncodeToString(sum[:])

@@ -216,10 +216,7 @@ func (c *countingReadCloser) Read(p []byte) (int, error) {
 	if c.remaining <= 0 {
 		return 0, io.EOF
 	}
-	n := int64(len(p))
-	if n > c.remaining {
-		n = c.remaining
-	}
+	n := min(int64(len(p)), c.remaining)
 	c.remaining -= n
 	c.readBytes += n
 	return int(n), nil

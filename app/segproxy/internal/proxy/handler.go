@@ -247,8 +247,8 @@ func repoAllowedForUser(repo, user string) bool {
 		return false
 	}
 	owner := repo
-	if slash := strings.IndexByte(repo, '/'); slash >= 0 {
-		owner = repo[:slash]
+	if before, _, ok := strings.Cut(repo, "/"); ok {
+		owner = before
 	}
 	return owner == user
 }
@@ -574,7 +574,7 @@ func (h *Handler) handlePost(w http.ResponseWriter, r *http.Request, repo string
 func (h *Handler) handleGet(w http.ResponseWriter, r *http.Request, repo string, objType format.ObjectType, name string) {
 	ctx := r.Context()
 
-	for attempt := 0; attempt < maxSegmentLookupTrials; attempt++ {
+	for attempt := range maxSegmentLookupTrials {
 		rec, ok, err := h.store.LookupActiveObject(ctx, repo, objType, name)
 		if err != nil {
 			h.internalErr(w, "lookup object", err)
@@ -838,12 +838,12 @@ func parseSingleRange(header string, size int64) (start, end int64, ok bool) {
 	if spec == "" || strings.Contains(spec, ",") {
 		return 0, 0, false
 	}
-	dash := strings.IndexByte(spec, '-')
-	if dash < 0 {
+	before, after, ok := strings.Cut(spec, "-")
+	if !ok {
 		return 0, 0, false
 	}
-	left := strings.TrimSpace(spec[:dash])
-	right := strings.TrimSpace(spec[dash+1:])
+	left := strings.TrimSpace(before)
+	right := strings.TrimSpace(after)
 
 	if left == "" {
 		// Suffix range: bytes=-N

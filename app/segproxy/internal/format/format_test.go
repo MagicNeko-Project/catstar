@@ -195,7 +195,7 @@ func TestULIDMonotonicAndTimestamp(t *testing.T) {
 	var gen ULIDGenerator
 	fixed := time.Date(2026, 6, 15, 12, 30, 0, 123000000, time.UTC)
 	prev := ""
-	for i := 0; i < 64; i++ {
+	for range 64 {
 		id := gen.Next(fixed)
 		if len(id) != 26 {
 			t.Fatalf("ULID length = %d, want 26", len(id))

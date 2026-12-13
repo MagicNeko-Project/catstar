@@ -138,7 +138,7 @@ func TestInitServeRemotesFreshVsInitializedDegradedStartup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	logger := slog.New(slog.DiscardHandler)
 
 	upMeta := &stubRemoteStore{failAll: false}
 	downData := &stubRemoteStore{failAll: true}

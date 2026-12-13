@@ -120,7 +120,7 @@ func (c *WebDAVClient) doWithRetry(ctx context.Context, opLabel string, buildReq
 	var lastErr error
 	attempts := max(1, c.maxRetries)
 
-	for attempt := 0; attempt < attempts; attempt++ {
+	for attempt := range attempts {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -154,11 +154,11 @@ func (c *WebDAVClient) EnsureDirs(ctx context.Context, dirs ...string) error {
 		if clean == "" {
 			continue
 		}
-		parts := strings.Split(clean, "/")
-		curr := ""
-		for _, part := range parts {
-			curr += "/" + part
-			if err := c.mkcol(ctx, curr); err != nil {
+		var curr strings.Builder
+		for part := range strings.SplitSeq(clean, "/") {
+			curr.WriteByte('/')
+			curr.WriteString(part)
+			if err := c.mkcol(ctx, curr.String()); err != nil {
 				return err
 			}
 		}
