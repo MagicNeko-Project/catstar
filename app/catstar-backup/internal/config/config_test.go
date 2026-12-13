@@ -1,8 +1,10 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -37,6 +39,8 @@ jobs:
 
 	t.Setenv("TEST_TELEGRAM_TOKEN", "123:ABC")
 	t.Setenv("TEST_RESTIC_PASS", "supersecret")
+	t.Setenv("RESTIC_CACHE_DIR", "")
+	t.Setenv("CACHE_DIRECTORY", "")
 
 	parsedConfig, err := Load(configPath)
 	if err != nil {
@@ -61,6 +65,135 @@ jobs:
 	}
 	if primaryJob.Restic.Password != "supersecret" {
 		t.Errorf("expected expanded restic password 'supersecret', got %q", primaryJob.Restic.Password)
+	}
+	if primaryJob.Restic.CacheDir != "" {
+		t.Errorf("expected empty cache directory when unset, got %q", primaryJob.Restic.CacheDir)
+	}
+}
+
+func TestCacheDirectoryResolution(t *testing.T) {
+	sourceDir := t.TempDir()
+	snapshotsDir := t.TempDir()
+	systemdCacheDir := t.TempDir()
+	secondaryCacheDir := t.TempDir()
+	autoCreatedCacheDir := filepath.Join(t.TempDir(), "auto-created-by-restic")
+	yamlCacheDir := t.TempDir()
+	missingCacheDir := filepath.Join(t.TempDir(), "nonexistent")
+
+	baseYAML := fmt.Sprintf(`
+app:
+  machine_name: "Test-Node"
+  timezone: "UTC"
+jobs:
+  - name: "restic_job"
+    type: "restic"
+    restic:
+      root: %q
+      repository: "rest:https://backup.example.com/repo"
+      password: "test-password"
+  - name: "btrfs_job"
+    type: "btrfs_restic"
+    btrfs_restic:
+      snapshots_root: %q
+      repository: "rest:https://backup.example.com/btrfs"
+      password: "test-password"
+      subvolumes:
+        root: "/"
+`, sourceDir, snapshotsDir)
+
+	yamlWithExplicitCache := fmt.Sprintf(`
+app:
+  machine_name: "Test-Node"
+  timezone: "UTC"
+jobs:
+  - name: "restic_job"
+    type: "restic"
+    restic:
+      root: %q
+      repository: "rest:https://backup.example.com/repo"
+      password: "test-password"
+      cache_dir: %q
+  - name: "btrfs_job"
+    type: "btrfs_restic"
+    btrfs_restic:
+      snapshots_root: %q
+      repository: "rest:https://backup.example.com/btrfs"
+      password: "test-password"
+      cache_dir: %q
+      subvolumes:
+        root: "/"
+`, sourceDir, yamlCacheDir, snapshotsDir, yamlCacheDir)
+
+	testCases := []struct {
+		name            string
+		yamlContent     string
+		resticCacheEnv  string
+		systemdCacheEnv string
+		expectedCache   string
+		expectError     bool
+	}{
+		{
+			name:            "SystemdSingleCacheDirectory",
+			yamlContent:     baseYAML,
+			systemdCacheEnv: systemdCacheDir,
+			expectedCache:   systemdCacheDir,
+		},
+		{
+			name:            "SystemdColonDelimitedCacheDirectory",
+			yamlContent:     baseYAML,
+			systemdCacheEnv: systemdCacheDir + ":" + secondaryCacheDir,
+			expectedCache:   systemdCacheDir,
+		},
+		{
+			name:            "ExplicitResticCacheDirLeavesCacheDirUnset",
+			yamlContent:     baseYAML,
+			resticCacheEnv:  autoCreatedCacheDir,
+			systemdCacheEnv: systemdCacheDir,
+			expectedCache:   "",
+		},
+		{
+			name:            "ExplicitYAMLCacheDirOverridesEnvironment",
+			yamlContent:     yamlWithExplicitCache,
+			resticCacheEnv:  autoCreatedCacheDir,
+			systemdCacheEnv: systemdCacheDir,
+			expectedCache:   yamlCacheDir,
+		},
+		{
+			name:            "InvalidSystemdCacheDirectoryFailsValidation",
+			yamlContent:     baseYAML,
+			systemdCacheEnv: missingCacheDir,
+			expectError:     true,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(subtest *testing.T) {
+			configPath := filepath.Join(subtest.TempDir(), "config.yaml")
+			if err := os.WriteFile(configPath, []byte(testCase.yamlContent), 0644); err != nil {
+				subtest.Fatalf("failed to write test config file: %v", err)
+			}
+
+			subtest.Setenv("RESTIC_CACHE_DIR", testCase.resticCacheEnv)
+			subtest.Setenv("CACHE_DIRECTORY", testCase.systemdCacheEnv)
+
+			parsedConfig, err := Load(configPath)
+			if testCase.expectError {
+				if err == nil {
+					subtest.Fatalf("expected validation error, got nil")
+				}
+				return
+			}
+			if err != nil {
+				subtest.Fatalf("expected valid config, got error: %v", err)
+			}
+
+			if parsedConfig.Jobs[0].Restic.CacheDir != testCase.expectedCache {
+				subtest.Errorf("expected restic cache_dir %q, got %q", testCase.expectedCache, parsedConfig.Jobs[0].Restic.CacheDir)
+			}
+			if parsedConfig.Jobs[1].BtrfsRestic.CacheDir != testCase.expectedCache {
+				subtest.Errorf("expected btrfs_restic cache_dir %q, got %q", testCase.expectedCache, parsedConfig.Jobs[1].BtrfsRestic.CacheDir)
+			}
+		})
 	}
 }
 
@@ -118,4 +251,311 @@ notifications:
 			}
 		})
 	}
+}
+
+func TestConfigHardening(t *testing.T) {
+	validDir := t.TempDir()
+	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+
+	t.Run("PreservesBareDollarInSecretsAndEscapesDoubleDollar", func(t *testing.T) {
+		t.Setenv("HOME", "/home/alice")
+		t.Setenv("SECRET_PW", "val: with\nnewline: injected")
+
+		yamlContent := fmt.Sprintf(`
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "r1"
+    type: "restic"
+    restic:
+      root: %q
+      repository: "local:/repo"
+      password: "pa$$HOMEword-$HOME-$${LITERAL}"
+  - name: "r2"
+    type: "restic"
+    restic:
+      root: %q
+      repository: "local:/repo2"
+      password: "${SECRET_PW}"
+`, validDir, validDir)
+
+		p := filepath.Join(t.TempDir(), "cfg.yaml")
+		if err := os.WriteFile(p, []byte(yamlContent), 0644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(p)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := cfg.Jobs[0].Restic.Password; got != "pa$$HOMEword-$HOME-${LITERAL}" {
+			t.Errorf("bare dollar password corrupted: got %q", got)
+		}
+		if got := cfg.Jobs[1].Restic.Password; got != "val: with\nnewline: injected" {
+			t.Errorf("multiline env secret corrupted: got %q", got)
+		}
+	})
+
+	t.Run("RejectsNulBytesInFileAndYAMLEscape", func(t *testing.T) {
+		rawWithNul := "app:\n  machine_name: \"bad\x00name\"\n  timezone: \"UTC\"\n"
+		p := filepath.Join(t.TempDir(), "nul.yaml")
+		if err := os.WriteFile(p, []byte(rawWithNul), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(p); err == nil {
+			t.Fatal("expected error for raw NUL byte in config file")
+		}
+
+		yamlWithEscapedNul := fmt.Sprintf(`
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "r"
+    type: "restic"
+    restic:
+      root: %q
+      repository: "local:/repo"
+      password: "abc\u0000def"
+`, validDir)
+		p2 := filepath.Join(t.TempDir(), "nul_escape.yaml")
+		if err := os.WriteFile(p2, []byte(yamlWithEscapedNul), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(p2); err == nil {
+			t.Fatal("expected error for YAML-escaped NUL byte in config value")
+		}
+	})
+
+	t.Run("RejectsBtrfsGhostSubvolumeAndTraversalKey", func(t *testing.T) {
+		ghostYAML := fmt.Sprintf(`
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "b"
+    type: "btrfs_restic"
+    btrfs_restic:
+      snapshots_root: %q
+      repository: "local:/repo"
+      password: "pw"
+      subvolumes:
+        data: %q
+`, validDir, missingDir)
+		p := filepath.Join(t.TempDir(), "ghost.yaml")
+		_ = os.WriteFile(p, []byte(ghostYAML), 0644)
+		if _, err := Load(p); err == nil {
+			t.Fatal("expected error for nonexistent btrfs subvolume source path")
+		}
+
+		traversalYAML := fmt.Sprintf(`
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "b"
+    type: "btrfs_restic"
+    btrfs_restic:
+      snapshots_root: %q
+      repository: "local:/repo"
+      password: "pw"
+      subvolumes:
+        "../evil": %q
+`, validDir, validDir)
+		p2 := filepath.Join(t.TempDir(), "trav.yaml")
+		_ = os.WriteFile(p2, []byte(traversalYAML), 0644)
+		if _, err := Load(p2); err == nil {
+			t.Fatal("expected error for traversal subvolume key")
+		}
+	})
+
+	t.Run("RejectsNewlineInTarFileNameAndMissingJobBlock", func(t *testing.T) {
+		badFileNameYAML := fmt.Sprintf(`
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "t"
+    type: "tar_ssh"
+    tar_ssh:
+      target: %q
+      ssh_server: "user@host"
+      openssl_type: "aes-128-cbc"
+      openssl_password: "pw"
+      file_name: "/data/backup-\n.tar.zst"
+`, validDir)
+		p := filepath.Join(t.TempDir(), "bad_name.yaml")
+		_ = os.WriteFile(p, []byte(badFileNameYAML), 0644)
+		if _, err := Load(p); err == nil {
+			t.Fatal("expected error for newline in tar_ssh.file_name")
+		}
+
+		missingBlockYAML := `
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "t"
+    type: "tar_ssh"
+`
+		p2 := filepath.Join(t.TempDir(), "missing_block.yaml")
+		_ = os.WriteFile(p2, []byte(missingBlockYAML), 0644)
+		if _, err := Load(p2); err == nil {
+			t.Fatal("expected error for missing tar_ssh block")
+		}
+	})
+
+	t.Run("ResticOneFileSystemDefaultAndOverride", func(t *testing.T) {
+		yamlContent := fmt.Sprintf(`
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "default_ofs"
+    type: "restic"
+    restic:
+      root: %q
+      repository: "local:/repo"
+      password: "pw"
+  - name: "disabled_ofs"
+    type: "restic"
+    restic:
+      root: %q
+      repository: "local:/repo"
+      password: "pw"
+      one_file_system: false
+`, validDir, validDir)
+		p := filepath.Join(t.TempDir(), "ofs.yaml")
+		_ = os.WriteFile(p, []byte(yamlContent), 0644)
+		cfg, err := Load(p)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !cfg.Jobs[0].Restic.UseOneFileSystem() {
+			t.Error("expected one_file_system to default to true")
+		}
+		if cfg.Jobs[1].Restic.UseOneFileSystem() {
+			t.Error("expected one_file_system: false to be honored")
+		}
+	})
+
+	t.Run("FailsClosedOnUnsetEnvVarAndNonHTTPURL", func(t *testing.T) {
+		unsetYAML := `
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+telemetry:
+  ping_start_url: "${DEFINITELY_UNSET_CATSTAR_VAR}"
+`
+		p := filepath.Join(t.TempDir(), "unset.yaml")
+		_ = os.WriteFile(p, []byte(unsetYAML), 0644)
+		if _, err := Load(p); err == nil {
+			t.Fatal("expected error for unset environment variable reference")
+		}
+
+		fileURLYAML := `
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+telemetry:
+  ping_start_url: "file:///etc/passwd"
+`
+		p2 := filepath.Join(t.TempDir(), "fileurl.yaml")
+		_ = os.WriteFile(p2, []byte(fileURLYAML), 0644)
+		if _, err := Load(p2); err == nil {
+			t.Fatal("expected error for non-HTTP scheme in ping_start_url")
+		}
+	})
+
+	t.Run("RejectsUnknownFieldsEmptyJobsAndMismatchedBlocks", func(t *testing.T) {
+		unknownKeyYAML := `
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+  log_levl: "debug"
+jobs:
+  - name: "t"
+    type: "test"
+`
+		p1 := filepath.Join(t.TempDir(), "unknown.yaml")
+		_ = os.WriteFile(p1, []byte(unknownKeyYAML), 0644)
+		if _, err := Load(p1); err == nil {
+			t.Fatal("expected error for unknown YAML field log_levl")
+		}
+
+		emptyJobsYAML := `
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs: []
+`
+		p2 := filepath.Join(t.TempDir(), "empty_jobs.yaml")
+		_ = os.WriteFile(p2, []byte(emptyJobsYAML), 0644)
+		if _, err := Load(p2); err == nil {
+			t.Fatal("expected error for empty jobs list")
+		}
+
+		mismatchedYAML := fmt.Sprintf(`
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "t"
+    type: "test"
+    restic:
+      root: %q
+      repository: "local:/repo"
+      password: "pw"
+`, validDir)
+		p3 := filepath.Join(t.TempDir(), "mismatch.yaml")
+		_ = os.WriteFile(p3, []byte(mismatchedYAML), 0644)
+		if _, err := Load(p3); err == nil {
+			t.Fatal("expected error for extraneous restic block on test job")
+		}
+	})
+
+	t.Run("RejectsDuplicateJobNames", func(t *testing.T) {
+		dupYAML := `
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "daily"
+    type: "test"
+  - name: "daily"
+    type: "test"
+`
+		p := filepath.Join(t.TempDir(), "dup.yaml")
+		_ = os.WriteFile(p, []byte(dupYAML), 0644)
+		if _, err := Load(p); err == nil || !strings.Contains(err.Error(), "duplicate job name") {
+			t.Fatalf("expected duplicate job name error, got: %v", err)
+		}
+	})
+
+	t.Run("ValidatesTarSSHFileNameTemplates", func(t *testing.T) {
+		validNames := []string{
+			"/backups/host-{timestamp}.tar.zst.enc",
+			"/backups/host-100%clean.tar.zst.enc",
+			"/backups/static-name.tar.zst.enc",
+		}
+		for _, name := range validNames {
+			if err := ValidateTarSSHFileName(name); err != nil {
+				t.Errorf("expected %q to be valid, got: %v", name, err)
+			}
+		}
+
+		invalidNames := []string{
+			"/backups/host-{date}.tar.zst.enc",
+			"/backups/host-{timestamp}-{host}.tar.zst.enc",
+			"/backups/host-{timestamp.tar.zst.enc",
+			"/backups/host-{}.tar.zst.enc",
+			"/backups/host-%(%F)T.tar.zst.enc",
+			"/backups/bad\nname.tar.zst.enc",
+		}
+		for _, name := range invalidNames {
+			if err := ValidateTarSSHFileName(name); err == nil {
+				t.Errorf("expected %q to be rejected", name)
+			}
+		}
+	})
 }

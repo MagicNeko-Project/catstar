@@ -23,27 +23,6 @@ alias ydlbest4='yt-dlp -o "%(title)s.%(ext)s" -f "bestvideo[ext=mp4]+bestaudio[e
 # --- Media Player ---
 alias m='mpv'
 
-# --- Service Management (Smart Detection) ---
-# Automatically detects the best available service manager (systemd, launchd, or supervisord)
-() {
-  if (($+commands[systemctl])); then
-    alias ct='systemctl'
-    alias sct='sudo systemctl'
-    alias ctu='systemctl --user'
-    alias jt='journalctl -u'
-    alias sjt='sudo journalctl -u'
-    alias jtf='journalctl -fu'
-    alias sjtf='sudo journalctl -fu'
-    alias jtu='journalctl --user -u'
-    alias jtfu='journalctl --user -fu'
-  elif (($+commands[launchctl])); then
-    alias ct='launchctl'
-    alias lct='launchctl'
-  elif (($+commands[supervisorctl])); then
-    alias ct='supervisorctl'
-  fi
-}
-
 # --- System Maintenance ---
 alias reload='sudo killall -SIGUSR1'
 alias dns='sudo killall -SIGHUP mDNSResponder'
@@ -58,6 +37,7 @@ alias dns='sudo killall -SIGHUP mDNSResponder'
     yay     "yay;yay -Sy;yay -Syu;yay -Si"
     pacman  "sudo pacman;sudo pacman -Sy;sudo pacman -Syu;pacman -Si"
     brew    "brew;brew update;brew update && brew upgrade;brew info"
+    termux  "pkg;pkg update;pkg upgrade;pkg show"
     apt     "sudo apt;sudo apt update;sudo apt update && sudo apt upgrade;apt show"
     dnf     "sudo dnf;sudo dnf check-update;sudo dnf upgrade;dnf info"
     zypper  "sudo zypper;sudo zypper ref;sudo zypper dup;zypper info"
@@ -65,17 +45,21 @@ alias dns='sudo killall -SIGHUP mDNSResponder'
   )
 
   local pm
-  # Priority list for detection
-  for pm in paru yay pacman brew apt dnf zypper apk; do
-    if (( $+commands[$pm] )); then
-      local -a cmds
-      cmds=(${(s:;:)pms[$pm]})
-      alias y=$cmds[1]
-      alias yy=$cmds[2]
-      alias yu=$cmds[3]
-      alias yi=$cmds[4]
-      break
+  local -a cmds
+  # Priority list for detection (detect Termux pkg explicitly to avoid colliding with FreeBSD pkg)
+  for pm in paru yay pacman brew termux apt dnf zypper apk; do
+    if [[ $pm == termux ]]; then
+      (( $+commands[pkg] )) || continue
+      [[ -n $TERMUX_VERSION || $OSTYPE == linux-android* || ( -n $PREFIX && ${PREFIX:a} == */com.termux/files/usr ) ]] || continue
+    elif (( ! $+commands[$pm] )); then
+      continue
     fi
+    cmds=("${(@s:;:)pms[$pm]}")
+    alias y="$cmds[1]"
+    alias yy="$cmds[2]"
+    alias yu="$cmds[3]"
+    alias yi="$cmds[4]"
+    break
   done
 }
 
