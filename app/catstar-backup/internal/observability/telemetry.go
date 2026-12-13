@@ -203,7 +203,7 @@ func NewSecretRedactorFromConfig(cfg *config.Config) *SecretRedactor {
 			secrets = append(secrets, extractRepoSecrets(job.ResticPrune.Repository)...)
 		}
 		if job.TarSSH != nil {
-			secrets = append(secrets, job.TarSSH.OpenSSLPassword)
+			secrets = append(secrets, job.TarSSH.OpenSSLPassword, job.TarSSH.AgePassphrase)
 		}
 	}
 	return NewSecretRedactor(secrets)

@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode"
 
+	"filippo.io/age"
 	"github.com/go-playground/validator/v10"
 	"gopkg.in/yaml.v3"
 )
@@ -160,13 +161,41 @@ type ResticPruneConfig struct {
 	DryRun     bool   `yaml:"dry_run"`
 }
 
+type TarSSHEncryptionMode string
+
+const (
+	TarSSHEncryptionNone          TarSSHEncryptionMode = ""
+	TarSSHEncryptionOpenSSL       TarSSHEncryptionMode = "openssl"
+	TarSSHEncryptionAgeRecipients TarSSHEncryptionMode = "age_recipients"
+	TarSSHEncryptionAgePassphrase TarSSHEncryptionMode = "age_passphrase"
+)
+
 type TarSSHConfig struct {
-	Target          string `yaml:"target" validate:"required,dir"`
-	SSHServer       string `yaml:"ssh_server" validate:"required"`
-	OpenSSLType     string `yaml:"openssl_type" validate:"required"`
-	OpenSSLPassword string `yaml:"openssl_password" validate:"required"`
-	FileName        string `yaml:"file_name" validate:"required"`
-	TimestampFormat string `yaml:"timestamp_format"`
+	Target          string   `yaml:"target" validate:"required,dir"`
+	SSHServer       string   `yaml:"ssh_server" validate:"required"`
+	OpenSSLType     string   `yaml:"openssl_type,omitempty"`
+	OpenSSLPassword string   `yaml:"openssl_password,omitempty"`
+	AgeRecipients   []string `yaml:"age_recipients,omitempty"`
+	AgePassphrase   string   `yaml:"age_passphrase,omitempty"`
+	FileName        string   `yaml:"file_name" validate:"required"`
+	TimestampFormat string   `yaml:"timestamp_format"`
+}
+
+// EncryptionMode returns the configured encryption mode for a validated TarSSHConfig.
+func (c *TarSSHConfig) EncryptionMode() TarSSHEncryptionMode {
+	if c == nil {
+		return TarSSHEncryptionNone
+	}
+	if len(c.AgeRecipients) > 0 {
+		return TarSSHEncryptionAgeRecipients
+	}
+	if c.AgePassphrase != "" {
+		return TarSSHEncryptionAgePassphrase
+	}
+	if c.OpenSSLType != "" || c.OpenSSLPassword != "" {
+		return TarSSHEncryptionOpenSSL
+	}
+	return TarSSHEncryptionNone
 }
 
 // Load reads and parses YAML configuration from the specified path,
@@ -291,7 +320,7 @@ func validateJobs(cfg *Config) error {
 			if job.TarSSH == nil {
 				return fmt.Errorf("job %q is missing tar_ssh configuration block", job.Name)
 			}
-			if err := ValidateTarSSHFileName(job.TarSSH.FileName); err != nil {
+			if err := ValidateTarSSH(job.TarSSH); err != nil {
 				return fmt.Errorf("job %q: %w", job.Name, err)
 			}
 		case StrategyTypeTest:
@@ -423,6 +452,66 @@ func ValidateResticGroupBy(raw string) error {
 		}
 		seen[canonical] = struct{}{}
 	}
+	return nil
+}
+
+// ValidateTarSSH checks tar_ssh filename templates and enforces exactly one
+// valid, mutually exclusive encryption mode (age_recipients, age_passphrase, or openssl).
+func ValidateTarSSH(cfg *TarSSHConfig) error {
+	if cfg == nil {
+		return fmt.Errorf("tar_ssh configuration is nil")
+	}
+	if err := ValidateTarSSHFileName(cfg.FileName); err != nil {
+		return err
+	}
+
+	hasOpenSSL := cfg.OpenSSLType != "" || cfg.OpenSSLPassword != ""
+	hasAgeRecipients := len(cfg.AgeRecipients) > 0
+	hasAgePassphrase := cfg.AgePassphrase != ""
+
+	modeCount := 0
+	if hasOpenSSL {
+		modeCount++
+	}
+	if hasAgeRecipients {
+		modeCount++
+	}
+	if hasAgePassphrase {
+		modeCount++
+	}
+
+	if modeCount == 0 {
+		return fmt.Errorf("tar_ssh requires exactly one encryption mode (age_recipients, age_passphrase, or openssl_type + openssl_password)")
+	}
+	if modeCount > 1 {
+		return fmt.Errorf("tar_ssh encryption modes (age_recipients, age_passphrase, openssl) are mutually exclusive")
+	}
+
+	if hasOpenSSL {
+		if cfg.OpenSSLType == "" {
+			return fmt.Errorf("tar_ssh.openssl_type is required when openssl_password is set")
+		}
+		if cfg.OpenSSLPassword == "" {
+			return fmt.Errorf("tar_ssh.openssl_password is required when openssl_type is set")
+		}
+		return nil
+	}
+
+	if hasAgeRecipients {
+		seen := make(map[string]struct{}, len(cfg.AgeRecipients))
+		for _, rawRecipient := range cfg.AgeRecipients {
+			parsed, err := age.ParseX25519Recipient(rawRecipient)
+			if err != nil {
+				return fmt.Errorf("invalid tar_ssh.age_recipients entry %q: %w", rawRecipient, err)
+			}
+			canonical := parsed.String()
+			if _, dup := seen[canonical]; dup {
+				return fmt.Errorf("duplicate tar_ssh.age_recipients entry %q", canonical)
+			}
+			seen[canonical] = struct{}{}
+		}
+	}
+
 	return nil
 }
 

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"filippo.io/age"
 )
 
 func TestLoadAndValidateYAML(t *testing.T) {
@@ -858,4 +860,125 @@ jobs:
 			}
 		}
 	})
+}
+
+func TestLoadTarSSHEncryptionModes(t *testing.T) {
+	id1, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatalf("GenerateX25519Identity: %v", err)
+	}
+	id2, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatalf("GenerateX25519Identity: %v", err)
+	}
+	recipient1 := id1.Recipient().String()
+	recipient2 := id2.Recipient().String()
+	targetDir := t.TempDir()
+
+	writeAndLoad := func(t *testing.T, tarBlock string) (*Config, error) {
+		t.Helper()
+		yamlText := fmt.Sprintf(`
+app:
+  machine_name: "Node-1"
+  timezone: "UTC"
+jobs:
+  - name: "tar-job"
+    type: "tar_ssh"
+    tar_ssh:
+      target: %q
+      ssh_server: "user@backup.example.com"
+      file_name: "/data/backup-{timestamp}.tar.zst.age"
+%s`, targetDir, tarBlock)
+		path := filepath.Join(t.TempDir(), "tar.yaml")
+		if err := os.WriteFile(path, []byte(yamlText), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		return Load(path)
+	}
+
+	t.Run("AgeRecipientsValid", func(t *testing.T) {
+		cfg, err := writeAndLoad(t, fmt.Sprintf("      age_recipients:\n        - %q\n        - %q\n", recipient1, recipient2))
+		if err != nil {
+			t.Fatalf("expected valid age_recipients config, got: %v", err)
+		}
+		if got := cfg.Jobs[0].TarSSH.EncryptionMode(); got != TarSSHEncryptionAgeRecipients {
+			t.Fatalf("EncryptionMode() = %q, want %q", got, TarSSHEncryptionAgeRecipients)
+		}
+	})
+
+	t.Run("AgePassphraseValid", func(t *testing.T) {
+		cfg, err := writeAndLoad(t, "      age_passphrase: \"correct-horse-battery-staple\"\n")
+		if err != nil {
+			t.Fatalf("expected valid age_passphrase config, got: %v", err)
+		}
+		if got := cfg.Jobs[0].TarSSH.EncryptionMode(); got != TarSSHEncryptionAgePassphrase {
+			t.Fatalf("EncryptionMode() = %q, want %q", got, TarSSHEncryptionAgePassphrase)
+		}
+	})
+
+	t.Run("OpenSSLValid", func(t *testing.T) {
+		cfg, err := writeAndLoad(t, "      openssl_type: \"aes-256-cbc\"\n      openssl_password: \"legacy-secret\"\n")
+		if err != nil {
+			t.Fatalf("expected valid openssl config, got: %v", err)
+		}
+		if got := cfg.Jobs[0].TarSSH.EncryptionMode(); got != TarSSHEncryptionOpenSSL {
+			t.Fatalf("EncryptionMode() = %q, want %q", got, TarSSHEncryptionOpenSSL)
+		}
+	})
+
+	invalidCases := []struct {
+		name    string
+		block   string
+		wantErr string
+	}{
+		{
+			name:    "NoEncryptionMode",
+			block:   "",
+			wantErr: "requires exactly one encryption mode",
+		},
+		{
+			name:    "OpenSSLTypeWithoutPassword",
+			block:   "      openssl_type: \"aes-256-cbc\"\n",
+			wantErr: "openssl_password is required",
+		},
+		{
+			name:    "OpenSSLPasswordWithoutType",
+			block:   "      openssl_password: \"secret\"\n",
+			wantErr: "openssl_type is required",
+		},
+		{
+			name:    "MixAgeRecipientsAndPassphrase",
+			block:   fmt.Sprintf("      age_recipients: [%q]\n      age_passphrase: \"secret\"\n", recipient1),
+			wantErr: "mutually exclusive",
+		},
+		{
+			name:    "MixAgeRecipientsAndOpenSSL",
+			block:   fmt.Sprintf("      age_recipients: [%q]\n      openssl_type: \"aes-256-cbc\"\n      openssl_password: \"secret\"\n", recipient1),
+			wantErr: "mutually exclusive",
+		},
+		{
+			name:    "MixAgePassphraseAndOpenSSL",
+			block:   "      age_passphrase: \"secret\"\n      openssl_type: \"aes-256-cbc\"\n      openssl_password: \"secret\"\n",
+			wantErr: "mutually exclusive",
+		},
+		{
+			name:    "InvalidAgeRecipient",
+			block:   "      age_recipients: [\"not-a-valid-age-key\"]\n",
+			wantErr: "invalid tar_ssh.age_recipients",
+		},
+		{
+			name:    "DuplicateAgeRecipient",
+			block:   fmt.Sprintf("      age_recipients: [%q, %q]\n", recipient1, recipient1),
+			wantErr: "duplicate tar_ssh.age_recipients",
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := writeAndLoad(t, tc.block)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got: %v", tc.wantErr, err)
+			}
+		})
+	}
 }

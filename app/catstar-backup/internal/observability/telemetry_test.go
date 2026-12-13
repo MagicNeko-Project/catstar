@@ -439,3 +439,32 @@ func TestSecretRedactor_RedactsMaintenanceJobSecrets(t *testing.T) {
 		}
 	}
 }
+
+func TestSecretRedactor_RedactsAgePassphraseNotPublicRecipients(t *testing.T) {
+	const publicKey = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"
+	cfg := &config.Config{
+		Jobs: []config.JobConfig{
+			{
+				Name: "tar-age-pass",
+				Type: config.StrategyTypeTarSSH,
+				TarSSH: &config.TarSSHConfig{
+					AgePassphrase: "AGE_PASSPHRASE_SECRET",
+				},
+			},
+			{
+				Name: "tar-age-pub",
+				Type: config.StrategyTypeTarSSH,
+				TarSSH: &config.TarSSHConfig{
+					AgeRecipients: []string{publicKey},
+				},
+			},
+		},
+	}
+	redactor := NewSecretRedactorFromConfig(cfg)
+	if got := redactor.Redact("pass=AGE_PASSPHRASE_SECRET"); got != "pass=[REDACTED]" {
+		t.Errorf("expected AgePassphrase to be redacted, got %q", got)
+	}
+	if got := redactor.Redact("recipient=" + publicKey); got != "recipient="+publicKey {
+		t.Errorf("expected public AgeRecipient to remain unredacted, got %q", got)
+	}
+}
