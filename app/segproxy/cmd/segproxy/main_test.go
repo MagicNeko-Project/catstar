@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
 	"time"
@@ -175,5 +176,17 @@ func TestInitServeRemotesFreshVsInitializedDegradedStartup(t *testing.T) {
 	defer cancelExpired()
 	if _, _, herr := proxy.HydrateMissingPinnedMetaBestEffort(expiredCtx, st, downData, logger); herr != nil {
 		t.Fatalf("HydrateMissingPinnedMetaBestEffort with expired deadline returned fatal err: %v", herr)
+	}
+}
+
+func TestAdminVerifyRejectsInvalidSampleQueryParams(t *testing.T) {
+	mux := buildAdminMux(nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	for _, query := range []string{"sample=abc", "sample=-1", "sample_percent=abc", "sample_percent=-5", "sample_percent=101", "sample_percent=NaN", "sample_percent=Inf"} {
+		req := httptest.NewRequest(http.MethodPost, "/verify?"+query, nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("POST /verify?%s status = %d, want 400", query, rec.Code)
+		}
 	}
 }

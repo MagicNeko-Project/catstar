@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/MagicNeko-Project/segproxy/internal/format"
 )
@@ -479,7 +480,7 @@ func (s *Store) Undelete(ctx context.Context, repo *string, sinceUnix int64, typ
 		count, _ = res.RowsAffected()
 	} else {
 		for _, t := range types {
-			args := append(append([]any(nil), baseArgs...), string(t))
+			args := append(slices.Clone(baseArgs), string(t))
 			res, err := tx.ExecContext(ctx, `UPDATE objects SET live_state = 'ACTIVE', tombstoned_at = NULL WHERE `+baseCondition+` AND type = ?`, args...)
 			if err != nil {
 				return 0, err

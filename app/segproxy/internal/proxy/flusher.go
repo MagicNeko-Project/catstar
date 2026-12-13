@@ -109,9 +109,7 @@ func (b *outageBackoff) record(err error, base, maxDelay time.Duration) {
 	if delay <= 0 {
 		delay = base
 	}
-	if delay > maxDelay {
-		delay = maxDelay
-	}
+	delay = min(delay, maxDelay)
 	b.until = time.Now().Add(delay)
 	b.lastErr = err.Error()
 	if delay >= maxDelay/2 {
@@ -981,19 +979,18 @@ func ParseMetaEntries(entries []remote.RemoteEntry) []MetaSnapshotEntry {
 
 // ParseMetaSeqFilename parses seq from meta-000000000001.db.zst[.enc].
 func ParseMetaSeqFilename(name string) (uint64, bool) {
-	if !strings.HasPrefix(name, "meta-") {
+	rest, ok := strings.CutPrefix(name, "meta-")
+	if !ok {
 		return 0, false
 	}
-	rest := strings.TrimPrefix(name, "meta-")
-	switch {
-	case strings.HasSuffix(rest, ".db.zst.enc"):
-		rest = strings.TrimSuffix(rest, ".db.zst.enc")
-	case strings.HasSuffix(rest, ".db.zst"):
-		rest = strings.TrimSuffix(rest, ".db.zst")
-	default:
+	if trimmed, ok := strings.CutSuffix(rest, ".db.zst.enc"); ok {
+		rest = trimmed
+	} else if trimmed, ok := strings.CutSuffix(rest, ".db.zst"); ok {
+		rest = trimmed
+	} else {
 		return 0, false
 	}
-	if len(rest) == 0 {
+	if rest == "" {
 		return 0, false
 	}
 	seq, err := strconv.ParseUint(rest, 10, 64)

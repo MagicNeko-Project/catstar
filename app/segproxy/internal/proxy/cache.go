@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -194,10 +194,7 @@ func (b *StagingBudget) Release(n int64) {
 		return
 	}
 	b.mu.Lock()
-	b.used -= n
-	if b.used < 0 {
-		b.used = 0
-	}
+	b.used = max(0, b.used-n)
 	close(b.notify)
 	b.notify = make(chan struct{})
 	b.mu.Unlock()
@@ -268,8 +265,8 @@ func (m *CacheManager) RebuildFromDisk() error {
 			mtime: info.ModTime(),
 		})
 	}
-	sort.Slice(items, func(i, j int) bool {
-		return items[i].mtime.Before(items[j].mtime)
+	slices.SortFunc(items, func(a, b diskItem) int {
+		return a.mtime.Compare(b.mtime)
 	})
 
 	m.mu.Lock()

@@ -526,10 +526,10 @@ func (c *Compactor) sweepOrphanSegments(ctx context.Context, now time.Time) (del
 	}
 
 	for _, ent := range entries {
-		if !strings.HasSuffix(ent.Name, ".seg") {
+		segID, ok := strings.CutSuffix(ent.Name, ".seg")
+		if !ok {
 			continue
 		}
-		segID := strings.TrimSuffix(ent.Name, ".seg")
 		if _, ok := known[segID]; ok {
 			continue
 		}

@@ -1220,9 +1220,8 @@ func parseTypesParam(raw string) ([]format.ObjectType, error) {
 	if s == "" {
 		return nil, nil
 	}
-	parts := strings.Split(s, ",")
-	out := make([]format.ObjectType, 0, len(parts))
-	for _, p := range parts {
+	var out []format.ObjectType
+	for p := range strings.SplitSeq(s, ",") {
 		t, err := format.ParseObjectType(strings.TrimSpace(p))
 		if err != nil {
 			return nil, err

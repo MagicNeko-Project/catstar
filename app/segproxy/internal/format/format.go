@@ -412,16 +412,12 @@ func (g *ULIDGenerator) Next(t time.Time) string {
 				ms++
 			}
 			g.lastMS = ms
-			if _, err := io.ReadFull(rand.Reader, g.lastRand[:]); err != nil {
-				panic(fmt.Sprintf("ulid rand failure: %v", err))
-			}
+			_, _ = rand.Read(g.lastRand[:])
 		}
 	} else {
 		g.seeded = true
 		g.lastMS = ms
-		if _, err := io.ReadFull(rand.Reader, g.lastRand[:]); err != nil {
-			panic(fmt.Sprintf("ulid rand failure: %v", err))
-		}
+		_, _ = rand.Read(g.lastRand[:])
 	}
 
 	var raw [16]byte

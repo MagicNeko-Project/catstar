@@ -8,10 +8,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/MagicNeko-Project/segproxy/internal/format"
@@ -371,13 +372,7 @@ func exportObjectsFromSegments(
 		m[store.ObjectKey(rec.Repo, rec.Type, rec.Name)] = rec
 	}
 
-	segIDs := make([]string, 0, len(bySeg))
-	for segID := range bySeg {
-		segIDs = append(segIDs, segID)
-	}
-	sort.Strings(segIDs)
-
-	for _, segID := range segIDs {
+	for _, segID := range slices.Sorted(maps.Keys(bySeg)) {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -467,19 +462,7 @@ func exportFromRawSegments(
 		return ExportReport{}, fmt.Errorf("list remote /segments/: %w", err)
 	}
 
-	var segIDs []string
-	for _, ent := range entries {
-		if !strings.HasSuffix(ent.Name, ".seg") {
-			continue
-		}
-		segID := strings.TrimSuffix(ent.Name, ".seg")
-		if _, err := format.ParseULIDTime(segID); err != nil {
-			logger.Warn("skipping non-ULID segment file", "file", ent.Name)
-			continue
-		}
-		segIDs = append(segIDs, segID)
-	}
-	sort.Strings(segIDs)
+	segIDs := sortedRemoteSegmentIDs(entries, logger)
 
 	_, destStatErr := os.Stat(destDir)
 	destPreExisted := destStatErr == nil
@@ -605,12 +588,7 @@ func exportFromRawSegments(
 		if layoutInitialized {
 			cleanupExportDest(destDir, destPreExisted)
 		}
-		repos := make([]string, 0, len(seenRepos))
-		for r := range seenRepos {
-			repos = append(repos, r)
-		}
-		sort.Strings(repos)
-		return ExportReport{}, formatAmbiguousRepoError(repos)
+		return ExportReport{}, formatAmbiguousRepoError(slices.Sorted(maps.Keys(seenRepos)))
 	}
 	if !layoutInitialized {
 		if err := initResticRepoLayout(destDir); err != nil {

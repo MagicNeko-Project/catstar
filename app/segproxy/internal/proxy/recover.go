@@ -7,11 +7,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -196,27 +194,26 @@ func formatStagingFilename(repo string, objType format.ObjectType, name string) 
 func parseStagingFilename(stagingName string) (string, format.ObjectType, string, bool) {
 	var repo string
 	restName := stagingName
-	if tilde := strings.IndexByte(stagingName, '~'); tilde > 0 {
-		repo = strings.ReplaceAll(stagingName[:tilde], "@", "/")
+	if encodedRepo, after, ok := strings.Cut(stagingName, "~"); ok && encodedRepo != "" {
+		repo = strings.ReplaceAll(encodedRepo, "@", "/")
 		if err := format.ValidateRepoName(repo); err != nil {
 			return "", "", "", false
 		}
-		restName = stagingName[tilde+1:]
+		restName = after
 	}
-	dash := strings.IndexByte(restName, '-')
-	if dash <= 0 {
+	typeStr, rest, ok := strings.Cut(restName, "-")
+	if !ok || typeStr == "" {
 		return "", "", "", false
 	}
-	objType, err := format.ParseObjectType(restName[:dash])
+	objType, err := format.ParseObjectType(typeStr)
 	if err != nil {
 		return "", "", "", false
 	}
-	rest := restName[dash+1:]
-	dot := strings.IndexByte(rest, '.')
-	if dot <= 0 {
+	name, _, ok := strings.Cut(rest, ".")
+	if !ok || name == "" {
 		return "", "", "", false
 	}
-	return repo, objType, rest[:dot], true
+	return repo, objType, name, true
 }
 
 type fenceCheckResult struct {
@@ -797,10 +794,10 @@ func replayTailSegments(ctx context.Context, st *store.Store, dataRemote remote.
 		}
 	}
 	for _, ent := range entries {
-		if !strings.HasSuffix(ent.Name, ".seg") {
+		segID, ok := strings.CutSuffix(ent.Name, ".seg")
+		if !ok {
 			continue
 		}
-		segID := strings.TrimSuffix(ent.Name, ".seg")
 		if _, ok := known[segID]; ok {
 			continue
 		}
@@ -811,7 +808,7 @@ func replayTailSegments(ctx context.Context, st *store.Store, dataRemote remote.
 			tailSegs = append(tailSegs, segID)
 		}
 	}
-	sort.Strings(tailSegs)
+	slices.Sort(tailSegs)
 
 	for _, segID := range tailSegs {
 		warn, err := scanAndApplySegment(ctx, st, dataRemote, segID, false, logger)
@@ -882,19 +879,7 @@ func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) error {
 	}
 	defer func() { _ = st.Close() }()
 
-	var segIDs []string
-	for _, ent := range entries {
-		if !strings.HasSuffix(ent.Name, ".seg") {
-			continue
-		}
-		segID := strings.TrimSuffix(ent.Name, ".seg")
-		if _, err := format.ParseULIDTime(segID); err != nil {
-			logger.Warn("skipping non-ULID segment file", "file", ent.Name)
-			continue
-		}
-		segIDs = append(segIDs, segID)
-	}
-	sort.Strings(segIDs)
+	segIDs := sortedRemoteSegmentIDs(entries, logger)
 
 	for _, segID := range segIDs {
 		warn, err := scanAndApplySegment(ctx, st, cfg.DataRemote, segID, true, logger)
@@ -1037,156 +1022,21 @@ func scanAndApplySegment(ctx context.Context, st *store.Store, dataRemote remote
 	return scanWarn, nil
 }
 
-// VerifyConfig configures read-only remote inventory and random SHA-256 byte-range sampling.
-type VerifyConfig struct {
-	Store         *store.Store
-	DataRemote    remote.RemoteStore
-	MetaRemote    remote.RemoteStore
-	MetaKey       []byte
-	Pins          *ReaderPins
-	SamplePercent float64
-	SampleCount   int
-}
-
-// VerifyReport summarizes remote consistency and sample verification results.
-type VerifyReport struct {
-	ActiveSegments   int      `json:"active_segments"`
-	MissingSegments  []string `json:"missing_segments,omitempty"`
-	SizeMismatches   []string `json:"size_mismatches,omitempty"`
-	LatestMetaFile   string   `json:"latest_meta_file,omitempty"`
-	MetaVerified     bool     `json:"meta_verified"`
-	MetaError        string   `json:"meta_error,omitempty"`
-	SamplesAttempted int      `json:"samples_attempted"`
-	SamplesFailed    []string `json:"samples_failed,omitempty"`
-}
-
-// Verify performs read-only remote inventory verification and optional SHA-256 range sampling.
-func Verify(ctx context.Context, cfg VerifyConfig) (VerifyReport, error) {
-	if cfg.Store == nil || cfg.DataRemote == nil {
-		return VerifyReport{}, errors.New("VerifyConfig missing Store or DataRemote")
-	}
-	metaRemote := cfg.MetaRemote
-	if metaRemote == nil {
-		metaRemote = cfg.DataRemote
-	}
-
-	var report VerifyReport
-
-	activeSegs, err := cfg.Store.ActiveSegments(ctx)
-	if err != nil {
-		return report, err
-	}
-	report.ActiveSegments = len(activeSegs)
-
-	remoteSegEntries, err := cfg.DataRemote.List(ctx, "/segments")
-	if err != nil && !errors.Is(err, remote.ErrNotFound) {
-		return report, fmt.Errorf("list remote /segments/: %w", err)
-	}
-	remoteByID := make(map[string]remote.RemoteEntry, len(remoteSegEntries))
-	for _, e := range remoteSegEntries {
-		if before, ok := strings.CutSuffix(e.Name, ".seg"); ok {
-			remoteByID[before] = e
-		}
-	}
-
-	for _, seg := range activeSegs {
-		ent, ok := remoteByID[seg.SegID]
+func sortedRemoteSegmentIDs(entries []remote.RemoteEntry, logger *slog.Logger) []string {
+	var segIDs []string
+	for _, ent := range entries {
+		segID, ok := strings.CutSuffix(ent.Name, ".seg")
 		if !ok {
-			report.MissingSegments = append(report.MissingSegments, seg.SegID)
 			continue
 		}
-		if ent.Size >= 0 && ent.Size != seg.TotalBytes {
-			report.SizeMismatches = append(report.SizeMismatches, fmt.Sprintf("%s (local=%d remote=%d)", seg.SegID, seg.TotalBytes, ent.Size))
-		}
-	}
-
-	// Verify latest remote meta snapshot readability/integrity (strictly read-only).
-	metaEntries, merr := metaRemote.List(ctx, "/meta")
-	if merr != nil && !errors.Is(merr, remote.ErrNotFound) {
-		report.MetaError = merr.Error()
-	} else if parsed := ParseMetaEntries(metaEntries); len(parsed) > 0 {
-		latest := parsed[len(parsed)-1]
-		report.LatestMetaFile = latest.Name
-		tmpMeta := filepath.Join(cfg.Store.TmpDir(), "verify-"+format.NewULID()+"-"+latest.Name)
-		tmpDB := filepath.Join(cfg.Store.TmpDir(), "verify-"+format.NewULID()+".db")
-		defer func() {
-			_ = os.Remove(tmpMeta)
-			_ = os.Remove(tmpDB)
-		}()
-		if derr := downloadToFile(ctx, metaRemote, "/meta/"+latest.Name, tmpMeta); derr != nil {
-			report.MetaError = derr.Error()
-		} else if _, ierr := store.ImportSnapshot(ctx, tmpMeta, latest.Name, tmpDB, cfg.MetaKey); ierr != nil {
-			report.MetaError = ierr.Error()
-		} else {
-			report.MetaVerified = true
-		}
-	}
-
-	// Sample ACTIVE REMOTE objects directly from dataRemote bypassing local cache.
-	if cfg.SampleCount > 0 || cfg.SamplePercent > 0 {
-		objs, err := cfg.Store.ActiveRemoteObjects(ctx, nil)
-		if err != nil {
-			return report, err
-		}
-		k := cfg.SampleCount
-		if cfg.SamplePercent > 0 {
-			pctCount := int((float64(len(objs)) * cfg.SamplePercent) / 100.0)
-			if pctCount < 1 && len(objs) > 0 {
-				pctCount = 1
+		if _, err := format.ParseULIDTime(segID); err != nil {
+			if logger != nil {
+				logger.Warn("skipping non-ULID segment file", "file", ent.Name)
 			}
-			k = max(k, pctCount)
+			continue
 		}
-		if k > len(objs) {
-			k = len(objs)
-		}
-		if k > 0 {
-			perm := rand.Perm(len(objs))
-			for i := 0; i < k; i++ {
-				obj := objs[perm[i]]
-				pinnedSegID := ""
-				if cfg.Pins != nil && obj.Size > 0 {
-					if cfg.Pins.Acquire(obj.SegID) {
-						pinnedSegID = obj.SegID
-					} else {
-						refreshed, ok, lerr := cfg.Store.LookupActiveObject(ctx, obj.Repo, obj.Type, obj.Name)
-						if lerr != nil || !ok || refreshed.SyncState != "REMOTE" || refreshed.SegID == "" {
-							continue
-						}
-						obj = refreshed
-						if obj.Size > 0 {
-							if !cfg.Pins.Acquire(obj.SegID) {
-								continue
-							}
-							pinnedSegID = obj.SegID
-						}
-					}
-				}
-				report.SamplesAttempted++
-				verr := verifyRemoteObjectRange(ctx, cfg.DataRemote, obj)
-				if pinnedSegID != "" {
-					cfg.Pins.Release(pinnedSegID)
-				}
-				if verr != nil {
-					report.SamplesFailed = append(report.SamplesFailed, fmt.Sprintf("%s/%s: %v", obj.Type, obj.Name, verr))
-				}
-			}
-		}
+		segIDs = append(segIDs, segID)
 	}
-
-	return report, nil
-}
-
-func verifyRemoteObjectRange(ctx context.Context, dataRemote remote.RemoteStore, obj store.ObjectRecord) error {
-	if obj.Size == 0 {
-		if sha256.Sum256(nil) != obj.SHA256 {
-			return errors.New("zero-byte sha256 mismatch")
-		}
-		return nil
-	}
-	rc, err := dataRemote.GetRange(ctx, "/segments/"+obj.SegID+".seg", obj.PayloadOffset, obj.PayloadOffset+obj.Size-1)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = rc.Close() }()
-	return copyAndVerifyPayload(io.Discard, rc, uint64(obj.Size), obj.SHA256)
+	slices.Sort(segIDs)
+	return segIDs
 }

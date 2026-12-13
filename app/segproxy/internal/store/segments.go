@@ -197,7 +197,7 @@ func selectStagedBatch(staged []ObjectRecord, minSegmentBytes, maxSegmentBytes i
 		return nil
 	}
 
-	sorted := append([]ObjectRecord(nil), staged...)
+	sorted := slices.Clone(staged)
 	sortBySizeDesc(sorted)
 
 	var chosen []ObjectRecord
@@ -458,32 +458,11 @@ func (s *Store) CommitCompaction(
 		if err != nil {
 			return nil, err
 		}
-		for rows.Next() {
-			var repo, tStr, name, stagingName string
-			var shaBytes []byte
-			var size int64
-			var pinned int
-			if err := rows.Scan(&repo, &tStr, &name, &shaBytes, &size, &pinned, &stagingName); err != nil {
-				_ = rows.Close()
-				return nil, err
-			}
-			var sha [32]byte
-			copy(sha[:], shaBytes)
-			purged = append(purged, PurgedObjectRef{
-				Repo:        repo,
-				Type:        format.ObjectType(tStr),
-				Name:        name,
-				SHA256:      sha,
-				Size:        size,
-				PinnedLocal: pinned == 1,
-				StagingName: stagingName,
-			})
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
+		batchPurged, err := scanPurgedObjectRefs(rows)
+		if err != nil {
 			return nil, err
 		}
-		_ = rows.Close()
+		purged = append(purged, batchPurged...)
 
 		// Only transition oldID to DRAINING if zero objects still point to it (guards against mid-compaction resurrection).
 		var remaining int64
@@ -507,13 +486,36 @@ func (s *Store) CommitCompaction(
 	if err != nil {
 		return nil, err
 	}
-	for localRows.Next() {
+	localPurged, err := scanPurgedObjectRefs(localRows)
+	if err != nil {
+		return nil, err
+	}
+	purged = append(purged, localPurged...)
+
+	if len(newSegments) > 0 || len(sourceSegIDs) > 0 || len(purged) > 0 {
+		if _, err := tx.ExecContext(ctx, bumpMetaDirtySQL); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	for _, seg := range newSegments {
+		_ = s.segIDGen.Seed(seg.SegID)
+	}
+	return purged, nil
+}
+
+func scanPurgedObjectRefs(rows *sql.Rows) ([]PurgedObjectRef, error) {
+	defer func() { _ = rows.Close() }()
+	var purged []PurgedObjectRef
+	for rows.Next() {
 		var repo, tStr, name, stagingName string
 		var shaBytes []byte
 		var size int64
 		var pinned int
-		if err := localRows.Scan(&repo, &tStr, &name, &shaBytes, &size, &pinned, &stagingName); err != nil {
-			_ = localRows.Close()
+		if err := rows.Scan(&repo, &tStr, &name, &shaBytes, &size, &pinned, &stagingName); err != nil {
 			return nil, err
 		}
 		var sha [32]byte
@@ -528,23 +530,8 @@ func (s *Store) CommitCompaction(
 			StagingName: stagingName,
 		})
 	}
-	if err := localRows.Err(); err != nil {
-		_ = localRows.Close()
+	if err := rows.Err(); err != nil {
 		return nil, err
-	}
-	_ = localRows.Close()
-
-	if len(newSegments) > 0 || len(sourceSegIDs) > 0 || len(purged) > 0 {
-		if _, err := tx.ExecContext(ctx, bumpMetaDirtySQL); err != nil {
-			return nil, err
-		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	for _, seg := range newSegments {
-		_ = s.segIDGen.Seed(seg.SegID)
 	}
 	return purged, nil
 }

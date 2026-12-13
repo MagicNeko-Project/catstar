@@ -666,4 +666,9 @@ func TestStoreMultiRepoIsolationAndWireByteAccounting(t *testing.T) {
 	if exists, _ := st.RepoExists(ctx, ""); exists {
 		t.Fatal("unexpected root repo reported before creation")
 	}
+
+	var nilStore *Store
+	if err := nilStore.Close(); err != nil {
+		t.Fatalf("(*Store)(nil).Close() = %v, want nil", err)
+	}
 }

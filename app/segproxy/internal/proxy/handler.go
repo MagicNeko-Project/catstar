@@ -997,32 +997,32 @@ func loadHtpasswd(path string) (*htpasswdValidator, error) {
 		return nil, err
 	}
 	users := make(map[string]string)
-	for i, rawLine := range strings.Split(string(data), "\n") {
-		lineNo := i + 1
+	lineNo := 0
+	for rawLine := range strings.SplitSeq(string(data), "\n") {
+		lineNo++
 		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		idx := strings.IndexByte(line, ':')
-		if idx <= 0 {
+		rawUser, rawHash, ok := strings.Cut(line, ":")
+		if !ok || rawUser == "" {
 			return nil, fmt.Errorf("htpasswd %s:%d: malformed entry", path, lineNo)
 		}
-		user := strings.TrimSpace(line[:idx])
-		hashed := strings.TrimSpace(line[idx+1:])
+		user := strings.TrimSpace(rawUser)
+		hashed := strings.TrimSpace(rawHash)
 		if user == "" || hashed == "" {
 			return nil, fmt.Errorf("htpasswd %s:%d: empty username or password hash", path, lineNo)
 		}
-		switch {
-		case strings.HasPrefix(hashed, "{SHA}"):
-			decoded, derr := base64.StdEncoding.DecodeString(hashed[5:])
+		if shaPart, ok := strings.CutPrefix(hashed, "{SHA}"); ok {
+			decoded, derr := base64.StdEncoding.DecodeString(shaPart)
 			if derr != nil || len(decoded) != sha1.Size {
 				return nil, fmt.Errorf("htpasswd %s:%d: invalid {SHA} hash for user %q", path, lineNo, user)
 			}
-		case strings.HasPrefix(hashed, "$2a$"), strings.HasPrefix(hashed, "$2b$"), strings.HasPrefix(hashed, "$2y$"):
+		} else if strings.HasPrefix(hashed, "$2a$") || strings.HasPrefix(hashed, "$2b$") || strings.HasPrefix(hashed, "$2y$") {
 			if _, berr := bcrypt.Cost([]byte(hashed)); berr != nil {
 				return nil, fmt.Errorf("htpasswd %s:%d: invalid bcrypt hash for user %q: %w", path, lineNo, user, berr)
 			}
-		default:
+		} else {
 			return nil, fmt.Errorf("htpasswd %s:%d: unsupported password hash format for user %q (expected bcrypt or {SHA})", path, lineNo, user)
 		}
 		users[user] = hashed
@@ -1052,12 +1052,11 @@ func (v *htpasswdValidator) Validate(user, password string) bool {
 	v.mu.Unlock()
 
 	var match bool
-	switch {
-	case strings.HasPrefix(hashed, "{SHA}"):
+	if shaPart, ok := strings.CutPrefix(hashed, "{SHA}"); ok {
 		sum := sha1.Sum([]byte(password))
 		b64 := base64.StdEncoding.EncodeToString(sum[:])
-		match = subtle.ConstantTimeCompare([]byte(hashed[5:]), []byte(b64)) == 1
-	case strings.HasPrefix(hashed, "$2a$"), strings.HasPrefix(hashed, "$2b$"), strings.HasPrefix(hashed, "$2y$"):
+		match = subtle.ConstantTimeCompare([]byte(shaPart), []byte(b64)) == 1
+	} else if strings.HasPrefix(hashed, "$2a$") || strings.HasPrefix(hashed, "$2b$") || strings.HasPrefix(hashed, "$2y$") {
 		match = bcrypt.CompareHashAndPassword([]byte(hashed), []byte(password)) == nil
 	}
 	if !match {
