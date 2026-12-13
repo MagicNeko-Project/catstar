@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"filippo.io/age"
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/MagicNeko-Project/catstar-backup/internal/clock"
@@ -568,4 +569,210 @@ func TestTarSSHPipeline_TarExit1DoesNotMaskZstdWriteError(t *testing.T) {
 	if err := engine.Execute(context.Background()); err == nil {
 		t.Fatal("expected zstd write failure when openssl exited 0 early even though tar exited 1")
 	}
+}
+
+func decryptAge(t *testing.T, ciphertext []byte, identities ...age.Identity) []byte {
+	t.Helper()
+	r, err := age.Decrypt(bytes.NewReader(ciphertext), identities...)
+	if err != nil {
+		t.Fatalf("age.Decrypt failed: %v", err)
+	}
+	plain, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("failed reading decrypted age stream: %v", err)
+	}
+	return plain
+}
+
+func TestTarSSHPipeline_AgeRecipientsRoundTrip(t *testing.T) {
+	if _, err := exec.LookPath("tar"); err != nil {
+		t.Skip("tar binary not available")
+	}
+
+	identity, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatalf("GenerateX25519Identity: %v", err)
+	}
+
+	srcDir, wantPayload := makeRandomSourceDir(t, 256*1024)
+	outFile := filepath.Join(t.TempDir(), "archive.tar.zst.age")
+
+	fakeBin := t.TempDir()
+	writeHelperStub(t, fakeBin, "ssh", "write_file", "TAR_SSH_HELPER_OUT="+outFile)
+	t.Setenv("PATH", fakeBin+":"+os.Getenv("PATH"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	cfg := &config.TarSSHConfig{
+		Target:        srcDir,
+		SSHServer:     "user@example.invalid",
+		AgeRecipients: []string{identity.Recipient().String()},
+		FileName:      outFile,
+	}
+
+	engine := NewTarSSHEngine("tar_age_pub", cfg, discardLogger(), NewDefaultCommandFactory(discardLogger()), clock.NewMockClock(time.Unix(0, 0)))
+	if err := engine.Execute(ctx); err != nil {
+		t.Fatalf("age_recipients pipeline failed: %v", err)
+	}
+
+	ciphertext, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("ReadFile(%q): %v", outFile, err)
+	}
+	zstBytes := decryptAge(t, ciphertext, identity)
+	tarBytes := decompressZstd(t, zstBytes)
+
+	tr := tar.NewReader(bytes.NewReader(tarBytes))
+	found := false
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("failed reading decrypted tar stream: %v", err)
+		}
+		if filepath.Base(hdr.Name) == "payload.bin" {
+			got, err := io.ReadAll(tr)
+			if err != nil {
+				t.Fatalf("failed reading payload.bin: %v", err)
+			}
+			if !bytes.Equal(got, wantPayload) {
+				t.Fatalf("restored payload.bin mismatch: got %d bytes, want %d bytes", len(got), len(wantPayload))
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("decrypted tar stream missing payload.bin")
+	}
+}
+
+func TestTarSSHPipeline_AgePassphraseDataFlowAndNoOpenSSL(t *testing.T) {
+	const passphrase = "test-age-passphrase"
+	mockFactory := NewMockCommandFactory()
+	mockFactory.CustomHandlers["tar"] = func(process *MockProcess) error {
+		_, err := process.Stdout.Write([]byte("age-passphrase-payload"))
+		return err
+	}
+
+	var captured []byte
+	var mu sync.Mutex
+	mockFactory.CustomHandlers["ssh"] = func(process *MockProcess) error {
+		data, err := io.ReadAll(process.Stdin)
+		if err != nil {
+			return err
+		}
+		mu.Lock()
+		captured = data
+		mu.Unlock()
+		return nil
+	}
+
+	cfg := &config.TarSSHConfig{
+		Target:        "/",
+		SSHServer:     "user@host",
+		AgePassphrase: passphrase,
+		FileName:      "backup-{timestamp}.tar.zst.age",
+	}
+
+	engine := NewTarSSHEngine("tar_age_pass", cfg, discardLogger(), mockFactory, clock.NewMockClock(time.Date(2026, 5, 21, 12, 0, 0, 0, time.UTC)))
+	if err := engine.Execute(context.Background()); err != nil {
+		t.Fatalf("age_passphrase pipeline failed: %v", err)
+	}
+
+	if len(mockFactory.Processes) != 2 {
+		t.Fatalf("expected 2 processes (tar, ssh) with no openssl, got %d", len(mockFactory.Processes))
+	}
+	for _, proc := range mockFactory.Processes {
+		if proc.Name == "openssl" {
+			t.Fatal("openssl process must not be created in age mode")
+		}
+	}
+
+	identity, err := age.NewScryptIdentity(passphrase)
+	if err != nil {
+		t.Fatalf("NewScryptIdentity: %v", err)
+	}
+	mu.Lock()
+	ciphertext := captured
+	mu.Unlock()
+
+	plain := decompressZstd(t, decryptAge(t, ciphertext, identity))
+	if string(plain) != "age-passphrase-payload" {
+		t.Fatalf("expected %q, got %q", "age-passphrase-payload", string(plain))
+	}
+}
+
+func TestTarSSHPipeline_AgeErrorAndExitPolicy(t *testing.T) {
+	identity, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatalf("GenerateX25519Identity: %v", err)
+	}
+	newAgeCfg := func() *config.TarSSHConfig {
+		return &config.TarSSHConfig{
+			Target:        "/",
+			SSHServer:     "user@host",
+			AgeRecipients: []string{identity.Recipient().String()},
+			FileName:      "backup-{timestamp}.tar.zst.age",
+		}
+	}
+
+	t.Run("TarExit1WarningStillProducesValidArchive", func(t *testing.T) {
+		mockFactory := NewMockCommandFactory()
+		mockFactory.CustomHandlers["tar"] = func(process *MockProcess) error {
+			_, _ = process.Stdout.Write([]byte("changed-during-read"))
+			return processExitError{code: tarExitCodeFilesChanged}
+		}
+		var captured []byte
+		mockFactory.CustomHandlers["ssh"] = func(process *MockProcess) error {
+			var err error
+			captured, err = io.ReadAll(process.Stdin)
+			return err
+		}
+
+		engine := NewTarSSHEngine("tar_age_warn", newAgeCfg(), discardLogger(), mockFactory, clock.NewMockClock(time.Unix(0, 0)))
+		if err := engine.Execute(context.Background()); err != nil {
+			t.Fatalf("expected tar exit 1 to succeed as warning, got: %v", err)
+		}
+		got := decompressZstd(t, decryptAge(t, captured, identity))
+		if string(got) != "changed-during-read" {
+			t.Fatalf("expected %q, got %q", "changed-during-read", string(got))
+		}
+	})
+
+	t.Run("TarExit2FailsPipeline", func(t *testing.T) {
+		mockFactory := NewMockCommandFactory()
+		mockFactory.CustomHandlers["tar"] = func(process *MockProcess) error {
+			return processExitError{code: 2}
+		}
+
+		engine := NewTarSSHEngine("tar_age_fatal", newAgeCfg(), discardLogger(), mockFactory, clock.NewMockClock(time.Unix(0, 0)))
+		err := engine.Execute(context.Background())
+		if err == nil {
+			t.Fatal("expected tar exit 2 to fail")
+		}
+		var exitStatus interface{ ExitCode() int }
+		if !errors.As(err, &exitStatus) || exitStatus.ExitCode() != 2 {
+			t.Fatalf("expected exit code 2, got: %v", err)
+		}
+	})
+
+	t.Run("SSHImmediateExit255PreservesExitCode", func(t *testing.T) {
+		mockFactory := NewMockCommandFactory()
+		mockFactory.CustomHandlers["ssh"] = func(process *MockProcess) error {
+			return processExitError{code: 255}
+		}
+
+		engine := NewTarSSHEngine("tar_age_ssh_fail", newAgeCfg(), discardLogger(), mockFactory, clock.NewMockClock(time.Unix(0, 0)))
+		err := engine.Execute(context.Background())
+		if err == nil {
+			t.Fatal("expected ssh exit 255 to fail")
+		}
+		var exitStatus interface{ ExitCode() int }
+		if !errors.As(err, &exitStatus) || exitStatus.ExitCode() != 255 {
+			t.Fatalf("expected ssh exit code 255 to be preserved, got: %v", err)
+		}
+	})
 }

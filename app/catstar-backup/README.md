@@ -29,18 +29,31 @@ All configured jobs execute sequentially even when an earlier job fails, and err
 ### Nested BTRFS Subvolumes
 * **`restic` jobs** pass `--one-file-system` by default (`one_file_system: true`). Because Linux assigns nested BTRFS subvolumes a distinct `st_dev`, Restic skips their contents unless `one_file_system: false` is set or each nested subvolume is configured as its own job.
 * **`btrfs_restic` jobs** rely on `btrfs subvolume snapshot -r`, which by kernel design does not snapshot nested subvolumes (nested mount points appear as empty directories inside the snapshot). Configure each subvolume explicitly under `btrfs_restic.subvolumes` to include its contents. Each run acquires a non-blocking exclusive `flock` on the `snapshots_root` directory descriptor (held through post-run cleanup) so overlapping runs fail fast rather than deleting active snapshots.
+* **`tar_ssh` jobs** always pass `--one-file-system`, so nested BTRFS subvolumes are archived as empty directories with exit code `0`. Use `restic` or `btrfs_restic` when backing up multi-subvolume layouts.
 
 ### Restoring `tar_ssh` Archives
-`tar_ssh` requires GNU `tar` (for `--xattrs`, `--acls`, `--numeric-owner`, `--one-file-system`, and exit code `1` handling) and streams `tar | in-process zstd | openssl enc -<cipher> -pbkdf2 -salt | ssh` over OS pipes with no remote byte-count ACK: real `openssl`/`ssh` failures exit non-zero, while a misconfigured remote command that exits `0` early on an archive smaller than the OS pipe buffer (~64 KiB on Linux) cannot be detected locally.
+`tar_ssh` requires GNU `tar` (for `--xattrs`, `--acls`, `--numeric-owner`, `--one-file-system`, and exit code `1` handling) and supports three mutually exclusive encryption modes:
+* **`age_recipients`** *(recommended)*: in-process streaming `age` X25519 public-key encryption (`tar | in-process zstd | in-process age | ssh`); the backup host only stores public `age1...` keys and cannot decrypt historical archives.
+* **`age_passphrase`**: in-process streaming `age` scrypt passphrase encryption (`tar | in-process zstd | in-process age | ssh`).
+* **`openssl_type` + `openssl_password`** *(legacy)*: `tar | in-process zstd | openssl enc -<cipher> -pbkdf2 -salt | ssh`.
 
-Restore current archives (`-pbkdf2`; `--xattrs-include='*'` is required on GNU `tar` extract to restore non-`user.*` namespaces such as `security.capability`):
+All modes stream over OS pipes with no remote byte-count ACK: real downstream failures exit non-zero, while a misconfigured remote command that exits `0` early on an archive smaller than the OS pipe buffer (~64 KiB on Linux) cannot be detected locally (`age` AEAD still detects truncation on restore).
+
+Restore `age` archives (`--xattrs-include='*'` is required on GNU `tar` extract to restore non-`user.*` namespaces such as `security.capability`; omit `-i key.txt` to prompt for a passphrase when encrypted with `age_passphrase`):
+```bash
+age -d -i key.txt backup.tar.zst.age \
+  | zstd -d \
+  | tar -xpf - --xattrs --xattrs-include='*' --acls --numeric-owner -C /restore/target
+```
+
+Restore OpenSSL archives (`-pbkdf2`):
 ```bash
 openssl enc -d -aes-256-cbc -pbkdf2 -salt -in backup.tar.zst.enc \
   | zstd -d \
   | tar -xpf - --xattrs --xattrs-include='*' --acls --numeric-owner -C /restore/target
 ```
 
-Restore legacy archives created without `-pbkdf2` (replace cipher to match; add `-md md5` if the archive was created with OpenSSL < 1.1.0 and decrypted on OpenSSL 1.1.1+/3.x):
+Restore legacy OpenSSL archives created without `-pbkdf2` (replace cipher to match; add `-md md5` if the archive was created with OpenSSL < 1.1.0 and decrypted on OpenSSL 1.1.1+/3.x):
 ```bash
 openssl enc -d -aes-256-cbc -salt -in legacy-backup.tar.zst.enc \
   | zstd -d \

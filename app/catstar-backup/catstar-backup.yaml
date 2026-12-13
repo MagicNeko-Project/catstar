@@ -55,7 +55,8 @@ jobs:
     tar_ssh:
       target: "/"
       ssh_server: "user@backup-nas.local"
-      openssl_type: "aes-256-cbc"
-      openssl_password: "${TAR_OPENSSL_PASSWORD}"
-      file_name: "/data/backup-{timestamp}.tar.zst.enc"
+      # Mutually exclusive encryption modes: age_recipients (recommended), age_passphrase, or openssl_type + openssl_password.
+      age_recipients:
+        - "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"
+      file_name: "/data/backup-{timestamp}.tar.zst.age"
       timestamp_format: "2006-01-02_150405"
