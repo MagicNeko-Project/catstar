@@ -19,6 +19,8 @@ import (
 	"github.com/MagicNeko-Project/segproxy/internal/store"
 )
 
+var errRemoteRead = errors.New("remote data read failed")
+
 // StartupRecover cleans transient scratch files, rolls FLUSHING rows back to STAGED,
 // enforces the single-writer fence against /meta/, reconciles staging/cache, and heals missing meta/ files.
 func StartupRecover(
@@ -30,11 +32,30 @@ func StartupRecover(
 	staging *StagingBudget,
 	logger *slog.Logger,
 ) error {
-	if logger == nil {
-		logger = slog.Default()
-	}
 	if metaRemote == nil {
 		metaRemote = dataRemote
+	}
+	if err := StartupRecoverLocalAndFence(ctx, st, metaRemote, cacheMgr, staging, logger); err != nil {
+		return err
+	}
+	if err := hydrateMissingPinnedMeta(ctx, st, dataRemote, logger); err != nil {
+		return fmt.Errorf("hydrate pinned metadata: %w", err)
+	}
+	return nil
+}
+
+// StartupRecoverLocalAndFence performs all local startup recovery and enforces the single-writer
+// fence against metaRemote without touching dataRemote.
+func StartupRecoverLocalAndFence(
+	ctx context.Context,
+	st *store.Store,
+	metaRemote remote.RemoteStore,
+	cacheMgr *CacheManager,
+	staging *StagingBudget,
+	logger *slog.Logger,
+) error {
+	if logger == nil {
+		logger = slog.Default()
 	}
 
 	purgeTempFiles(st.TmpDir(), false)
@@ -69,10 +90,6 @@ func StartupRecover(
 		return err
 	}
 	cacheMgr.EvictIfNeeded()
-
-	if err := hydrateMissingPinnedMeta(ctx, st, dataRemote, logger); err != nil {
-		return fmt.Errorf("hydrate pinned metadata: %w", err)
-	}
 	return nil
 }
 
@@ -479,6 +496,66 @@ func hydrateMissingPinnedMeta(ctx context.Context, st *store.Store, dataRemote r
 	return nil
 }
 
+// HydrateMissingPinnedMetaBestEffort links any locally staged pinned metadata into meta/ and
+// attempts to fetch missing REMOTE pinned metadata from dataRemote. Remote transport/timeout errors
+// are returned via (unhydrated, firstRemoteErr, nil) instead of aborting startup; local SQLite,
+// filesystem, integrity, or context.Canceled errors return a non-nil err.
+func HydrateMissingPinnedMetaBestEffort(
+	ctx context.Context,
+	st *store.Store,
+	dataRemote remote.RemoteStore,
+	logger *slog.Logger,
+) (unhydrated int, firstRemoteErr error, err error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	pinned, err := st.ActivePinnedObjects(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	var missingRemote []store.ObjectRecord
+	for _, rec := range pinned {
+		metaPath := st.MetaPath(rec.Repo, rec.Type, rec.SHA256)
+		if _, statErr := os.Stat(metaPath); statErr == nil {
+			continue
+		}
+		if rec.StagingName != "" {
+			stagingPath := st.StagingPath(rec.StagingName)
+			if _, serr := os.Stat(stagingPath); serr == nil {
+				_ = linkMetaFile(stagingPath, metaPath)
+				continue
+			}
+		}
+		if rec.SyncState != "REMOTE" || rec.SegID == "" {
+			continue
+		}
+		missingRemote = append(missingRemote, rec)
+	}
+	for i, rec := range missingRemote {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return unhydrated, firstRemoteErr, ctx.Err()
+		}
+		metaPath := st.MetaPath(rec.Repo, rec.Type, rec.SHA256)
+		if ferr := fetchAndVerifyToPath(ctx, dataRemote, rec, metaPath); ferr != nil {
+			if errors.Is(ferr, context.Canceled) {
+				return unhydrated, firstRemoteErr, ferr
+			}
+			if errors.Is(ferr, errRemoteRead) || errors.Is(ferr, context.DeadlineExceeded) {
+				if firstRemoteErr == nil {
+					firstRemoteErr = ferr
+				}
+				unhydrated += len(missingRemote) - i
+				logger.Warn("deferred pinned metadata hydration during data-remote outage",
+					"remaining", len(missingRemote)-i, "err", ferr)
+				return unhydrated, firstRemoteErr, nil
+			}
+			return unhydrated, firstRemoteErr, fmt.Errorf("hydrate %s/%s from %s: %w", rec.Type, rec.Name, rec.SegID, ferr)
+		}
+		logger.Debug("hydrated pinned metadata object", "type", rec.Type, "name", rec.Name)
+	}
+	return 0, nil, nil
+}
+
 func fetchAndVerifyToPath(ctx context.Context, dataRemote remote.RemoteStore, rec store.ObjectRecord, destPath string) error {
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o750); err != nil {
 		return err
@@ -500,7 +577,7 @@ func fetchAndVerifyToPath(ctx context.Context, dataRemote remote.RemoteStore, re
 		rc, err := dataRemote.GetRange(ctx, "/segments/"+rec.SegID+".seg", rec.PayloadOffset, rec.PayloadOffset+rec.Size-1)
 		if err != nil {
 			_ = f.Close()
-			return err
+			return fmt.Errorf("%w: %w", errRemoteRead, err)
 		}
 		err = copyAndVerifyPayload(f, rc, uint64(rec.Size), rec.SHA256)
 		_ = rc.Close()

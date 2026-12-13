@@ -360,6 +360,35 @@ func (s *Store) RotateWriterID(ctx context.Context) (string, error) {
 	return id, nil
 }
 
+// IsDataRemoteVerified reports whether this data-dir has previously connected to data-remote
+// or already holds persisted repository state.
+func (s *Store) IsDataRemoteVerified(ctx context.Context) (bool, error) {
+	if val, err := s.getKV(ctx, "data_remote_verified"); err == nil && val == "1" {
+		return true, nil
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	if seq, err := s.MetaSeq(ctx); err != nil {
+		return false, err
+	} else if seq > 0 {
+		return true, nil
+	}
+	var exists int
+	err := s.reader.QueryRowContext(ctx, `
+		SELECT 1 WHERE EXISTS (SELECT 1 FROM segments)
+		   OR EXISTS (SELECT 1 FROM objects)
+		   OR EXISTS (SELECT 1 FROM repos)`).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// MarkDataRemoteVerified records that data-remote connectivity and /segments/ setup succeeded.
+func (s *Store) MarkDataRemoteVerified(ctx context.Context) error {
+	return s.setKV(ctx, "data_remote_verified", "1")
+}
+
 // EnsureRepo registers repo in the repos table idempotently and marks metadata dirty if newly created.
 func (s *Store) EnsureRepo(ctx context.Context, repo string, nowUnix int64) error {
 	if err := format.ValidateRepoName(repo); err != nil {
