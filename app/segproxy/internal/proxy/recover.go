@@ -459,6 +459,9 @@ func restoreLatestMetaSnapshot(
 			continue
 		}
 		logger.Info("restored meta.db from snapshot", "file", cand.Name, "seq", cand.Seq)
+		if len(res.BadNames) > 0 {
+			logger.Warn("fell back to an older metadata snapshot; deletions recorded only in corrupt trailing snapshot(s) may reappear", "corrupt_snapshots", res.BadNames)
+		}
 		return res, nil
 	}
 	return restoredMetaSnapshot{}, errors.New("no valid meta snapshot could be restored")
@@ -693,9 +696,6 @@ func Bootstrap(ctx context.Context, cfg BootstrapConfig) error {
 	purgeTempFiles(tmpDir, false)
 	maxSeenSeq := restoredMeta.MaxSeenSeq
 	badMetaName := restoredMeta.BadNames
-	if len(badMetaName) > 0 {
-		logger.Warn("fell back to an older metadata snapshot; deletions recorded only in corrupt trailing snapshot(s) may reappear", "corrupt_snapshots", badMetaName)
-	}
 
 	st, err := store.Open(cfg.DataDir)
 	if err != nil {

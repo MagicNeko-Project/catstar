@@ -357,7 +357,7 @@ func (s *Store) CountCompactSkipped(ctx context.Context, maxCreatedAt int64, gra
 	if err := s.reader.QueryRowContext(ctx, `
 		SELECT
 			COALESCE(SUM(CASE WHEN created_at >= ? AND CAST(retained_bytes AS REAL) / total_bytes < ? THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN created_at < ? AND CAST(retained_bytes AS REAL) / total_bytes >= ? AND CAST(active_bytes AS REAL) / total_bytes < ? THEN 1 ELSE 0 END), 0)
+			COALESCE(SUM(CASE WHEN CAST(retained_bytes AS REAL) / total_bytes >= ? AND CAST(active_bytes AS REAL) / total_bytes < ? THEN 1 ELSE 0 END), 0)
 		FROM (
 			SELECT
 				s.created_at,
@@ -382,7 +382,7 @@ func (s *Store) CountCompactSkipped(ctx context.Context, maxCreatedAt int64, gra
 			WHERE s.state = 'ACTIVE'
 			  AND s.total_bytes > 0
 			GROUP BY s.seg_id
-		)`, maxCreatedAt, threshold, maxCreatedAt, threshold, threshold, graceCutoff).Scan(&counts.MinSegmentAge, &counts.TombstoneGrace); err != nil {
+		)`, maxCreatedAt, threshold, threshold, threshold, graceCutoff).Scan(&counts.MinSegmentAge, &counts.TombstoneGrace); err != nil {
 		return CompactSkipCounts{}, err
 	}
 	if err := s.reader.QueryRowContext(ctx, `

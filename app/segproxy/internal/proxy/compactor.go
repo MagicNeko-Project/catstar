@@ -241,7 +241,8 @@ func (c *Compactor) CompactOnceReport(ctx context.Context) (CompactReport, error
 		return report, fmt.Errorf("publish meta before drain delete: %w", err)
 	}
 
-	drainingDeleted, pinnedSkipped, err := c.deleteReadyDrainingSegments(ctx)
+	drainNow := time.Now().Unix()
+	drainingDeleted, pinnedSkipped, err := c.deleteReadyDrainingSegments(ctx, drainNow)
 	if err != nil {
 		return report, err
 	}
@@ -259,7 +260,10 @@ func (c *Compactor) CompactOnceReport(ctx context.Context) (CompactReport, error
 		return report, err
 	}
 
-	if skipped, err := c.store.CountCompactSkipped(ctx, minSegCreatedAt, graceCutoff, c.compactThreshold, now.Unix()); err == nil {
+	skipped, err := c.store.CountCompactSkipped(ctx, minSegCreatedAt, graceCutoff, c.compactThreshold, drainNow)
+	if err != nil {
+		c.logger.Warn("count skipped compaction segments failed", "err", err)
+	} else {
 		report.SkippedMinSegmentAge = skipped.MinSegmentAge
 		report.SkippedTombstoneGrace = skipped.TombstoneGrace
 		report.SkippedDrainDelay = skipped.DrainDelay
@@ -479,8 +483,8 @@ func copyAndVerifyPayload(dst io.Writer, src io.Reader, length uint64, expected 
 	return nil
 }
 
-func (c *Compactor) deleteReadyDrainingSegments(ctx context.Context) (deleted int, pinnedSkipped int, err error) {
-	ready, err := c.store.DrainingSegmentsReady(ctx, time.Now().Unix())
+func (c *Compactor) deleteReadyDrainingSegments(ctx context.Context, nowUnix int64) (deleted int, pinnedSkipped int, err error) {
+	ready, err := c.store.DrainingSegmentsReady(ctx, nowUnix)
 	if err != nil {
 		return 0, 0, err
 	}

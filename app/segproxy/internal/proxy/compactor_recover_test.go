@@ -1781,12 +1781,19 @@ func TestCompactOnceReportTracksSkippedSafetyGates(t *testing.T) {
 	pins := NewReaderPins()
 	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
 
-	// Flush one segment with 2000B object, then delete it with expired tombstone so retained=0.
+	// Flush seg1 with expired tombstone (retained=0) and seg2 with in-grace tombstone (retained=100%, active=0).
 	delName := stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("D"), 2000))
 	if err := fl.FlushAndPublish(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.DeleteObject(ctx, "", format.TypeData, delName, time.Now().Add(-200*time.Second).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	graceName := stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("G"), 2000))
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DeleteObject(ctx, "", format.TypeData, graceName, time.Now().Unix()); err != nil {
 		t.Fatal(err)
 	}
 	// Plant a fresh crash-orphan segment (< 24h old).
@@ -1797,7 +1804,7 @@ func TestCompactOnceReportTracksSkippedSafetyGates(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1) With 24h MinSegmentAge, the segment is skipped due to min_segment_age and the orphan due to orphan_min_age.
+	// 1) With 24h MinSegmentAge: seg1 is skipped by min_segment_age, seg2 by tombstone_grace, and orphan by orphan_min_age.
 	compStrict, err := NewCompactor(CompactorConfig{
 		Store:            st,
 		DataRemote:       rem,
@@ -1819,8 +1826,8 @@ func TestCompactOnceReportTracksSkippedSafetyGates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompactOnceReport (strict) failed: %v", err)
 	}
-	if rep.CandidatesFound != 0 || rep.SkippedMinSegmentAge != 1 || rep.SkippedOrphanMinAge != 1 {
-		t.Fatalf("strict report = %+v, want CandidatesFound=0 SkippedMinSegmentAge=1 SkippedOrphanMinAge=1", rep)
+	if rep.CandidatesFound != 0 || rep.SkippedMinSegmentAge != 1 || rep.SkippedTombstoneGrace != 1 || rep.SkippedOrphanMinAge != 1 {
+		t.Fatalf("strict report = %+v, want CandidatesFound=0 SkippedMinSegmentAge=1 SkippedTombstoneGrace=1 SkippedOrphanMinAge=1", rep)
 	}
 
 	// 2) With short MinSegmentAge but long DrainDelay, segment repacks and enters DRAINING (held by drain_delay).
