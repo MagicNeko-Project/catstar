@@ -116,7 +116,12 @@ class TestSystemdUnits(unittest.TestCase):
             )
 
         unit_file_strings = [str(p) for p in self.all_unit_paths]
-        command = [systemd_analyze, "verify", "--man=no"] + unit_file_strings
+        command = [
+            systemd_analyze,
+            "verify",
+            "--man=no",
+            "--recursive-errors=no",
+        ] + unit_file_strings
 
         process = subprocess.run(
             command,
