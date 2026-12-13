@@ -213,10 +213,6 @@ func (c *Compactor) CompactOnce(ctx context.Context) error {
 	if err := c.flusher.PublishMetaIfDirty(ctx); err != nil {
 		return fmt.Errorf("publish meta before drain delete: %w", err)
 	}
-	// Enforce single-writer fence even when clean so an idle stale writer never deletes another writer's segments.
-	if err := c.flusher.CheckFence(ctx); err != nil {
-		return fmt.Errorf("fence check before remote delete: %w", err)
-	}
 
 	if err := c.deleteReadyDrainingSegments(ctx); err != nil {
 		return err

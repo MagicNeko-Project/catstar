@@ -71,7 +71,7 @@ func TestExportModesAndIntegrity(t *testing.T) {
 	// Flush a tail segment AFTER the latest meta-{seq} snapshot to verify tail replay during export.
 	data2Name := stageTestObject(t, st, sb, format.TypeData, data2Bytes)
 	fl.opMu.Lock()
-	_, _, err = fl.flushBatchesLocked(ctx, true, false)
+	_, err = fl.flushBatchesLocked(ctx, true, false)
 	fl.opMu.Unlock()
 	if err != nil {
 		t.Fatal(err)

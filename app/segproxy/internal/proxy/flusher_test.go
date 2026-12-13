@@ -1110,12 +1110,8 @@ func TestFlusherCommitErrorSignalsRevert(t *testing.T) {
 
 	// Close the store so CommitFlushedSegment fails after Put succeeds.
 	_ = st.Close()
-	_, _, needsRevert, err := fl.uploadAndCommitBatchCore(ctx, batch)
-	if err == nil {
+	if _, _, err := fl.uploadAndCommitBatchCore(ctx, batch); err == nil {
 		t.Fatal("expected CommitFlushedSegment error on closed store")
-	}
-	if !needsRevert {
-		t.Fatal("expected needsRevert=true when CommitFlushedSegment fails")
 	}
 }
 

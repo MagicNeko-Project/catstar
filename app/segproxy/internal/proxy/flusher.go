@@ -302,17 +302,12 @@ func (f *Flusher) flushIfTriggeredLocked(ctx context.Context, checkIdle bool) er
 		}
 
 		if needFlush {
-			var flushedAny bool
-			highPriMeta, flushedAny, err = f.flushBatchesLocked(ctx, forceAll, false)
+			highPriMeta, err = f.flushBatchesLocked(ctx, forceAll, false)
 			if err != nil {
 				if underPressure {
 					f.pressure.Store(true)
 				}
-				f.dataBackoff.record(err, f.outageBackoffBase, f.outageBackoffMax)
 				return err
-			}
-			if flushedAny {
-				f.dataBackoff.reset()
 			}
 		}
 	}
@@ -326,18 +321,13 @@ func (f *Flusher) flushIfTriggeredLocked(ctx context.Context, checkIdle bool) er
 			if f.dataBackoff.active(time.Now()) {
 				return nil
 			}
-			if _, flushedAny, ferr := f.flushBatchesLocked(ctx, true, true); ferr != nil {
-				f.dataBackoff.record(ferr, f.outageBackoffBase, f.outageBackoffMax)
+			if _, ferr := f.flushBatchesLocked(ctx, true, true); ferr != nil {
 				return ferr
-			} else if flushedAny {
-				f.dataBackoff.reset()
 			}
 		}
 		if err := f.publishMetaLocked(ctx, false); err != nil {
-			f.metaBackoff.record(err, f.outageBackoffBase, f.outageBackoffMax)
 			return err
 		}
-		f.metaBackoff.reset()
 	}
 
 	return nil
@@ -349,17 +339,8 @@ func (f *Flusher) FlushAndPublish(ctx context.Context) error {
 	var err error
 	if f.fenceErr != nil {
 		err = f.fenceErr
-	} else {
-		if _, _, err = f.flushBatchesLocked(ctx, true, false); err != nil {
-			f.dataBackoff.record(err, f.outageBackoffBase, f.outageBackoffMax)
-		} else {
-			f.dataBackoff.reset()
-			if err = f.publishMetaLocked(ctx, false); err != nil {
-				f.metaBackoff.record(err, f.outageBackoffBase, f.outageBackoffMax)
-			} else {
-				f.metaBackoff.reset()
-			}
-		}
+	} else if _, err = f.flushBatchesLocked(ctx, true, false); err == nil {
+		err = f.publishMetaLocked(ctx, false)
 	}
 	f.opMu.Unlock()
 
@@ -430,19 +411,11 @@ func (f *Flusher) publishMetaIfDirtyLocked(ctx context.Context, allowSameSeqOwne
 		return err
 	}
 	if hasMeta {
-		if _, flushedAny, ferr := f.flushBatchesLocked(ctx, true, true); ferr != nil {
-			f.dataBackoff.record(ferr, f.outageBackoffBase, f.outageBackoffMax)
+		if _, ferr := f.flushBatchesLocked(ctx, true, true); ferr != nil {
 			return ferr
-		} else if flushedAny {
-			f.dataBackoff.reset()
 		}
 	}
-	if err := f.publishMetaLocked(ctx, allowSameSeqOwnerMismatch); err != nil {
-		f.metaBackoff.record(err, f.outageBackoffBase, f.outageBackoffMax)
-		return err
-	}
-	f.metaBackoff.reset()
-	return nil
+	return f.publishMetaLocked(ctx, allowSameSeqOwnerMismatch)
 }
 
 func (f *Flusher) shouldPublishMeta(highPriMeta bool, checkIdle bool) bool {
@@ -461,14 +434,13 @@ func (f *Flusher) shouldPublishMeta(highPriMeta bool, checkIdle bool) bool {
 }
 
 type flushWorkerResult struct {
-	segID       string
-	batch       []store.ObjectRecord
-	hadHighPri  bool
-	needsRevert bool
-	err         error
+	segID      string
+	batch      []store.ObjectRecord
+	hadHighPri bool
+	err        error
 }
 
-func (f *Flusher) flushBatchesLocked(ctx context.Context, forceAll bool, metadataOnly bool) (bool, bool, error) {
+func (f *Flusher) flushBatchesLocked(ctx context.Context, forceAll bool, metadataOnly bool) (bool, error) {
 	var (
 		sawHighPriMeta bool
 		flushedAny     bool
@@ -500,9 +472,7 @@ func (f *Flusher) flushBatchesLocked(ctx context.Context, forceAll bool, metadat
 			if firstErr == nil {
 				firstErr = res.err
 			}
-			if res.needsRevert {
-				f.revertFailedBatch(res.segID, res.batch)
-			}
+			f.revertFailedBatch(res.segID, res.batch)
 			return
 		}
 		flushedAny = true
@@ -527,13 +497,12 @@ func (f *Flusher) flushBatchesLocked(ctx context.Context, forceAll bool, metadat
 			}
 			inFlight++
 			go func(b []store.ObjectRecord) {
-				segID, hadHighPri, needsRevert, uerr := f.uploadAndCommitBatchCore(ctx, b)
+				segID, hadHighPri, uerr := f.uploadAndCommitBatchCore(ctx, b)
 				doneCh <- flushWorkerResult{
-					segID:       segID,
-					batch:       b,
-					hadHighPri:  hadHighPri,
-					needsRevert: needsRevert,
-					err:         uerr,
+					segID:      segID,
+					batch:      b,
+					hadHighPri: hadHighPri,
+					err:        uerr,
 				}
 			}(batch)
 		}
@@ -560,7 +529,12 @@ func (f *Flusher) flushBatchesLocked(ctx context.Context, forceAll bool, metadat
 	if pressured && firstErr != nil {
 		f.pressure.Store(true)
 	}
-	return sawHighPriMeta, flushedAny, firstErr
+	if firstErr != nil {
+		f.dataBackoff.record(firstErr, f.outageBackoffBase, f.outageBackoffMax)
+	} else if flushedAny {
+		f.dataBackoff.reset()
+	}
+	return sawHighPriMeta, firstErr
 }
 
 func (f *Flusher) revertFailedBatch(segID string, batch []store.ObjectRecord) {
@@ -580,14 +554,14 @@ func (f *Flusher) revertFailedBatch(segID string, batch []store.ObjectRecord) {
 }
 
 func (f *Flusher) uploadAndCommitBatch(ctx context.Context, batch []store.ObjectRecord) (bool, error) {
-	segID, hadHighPri, needsRevert, err := f.uploadAndCommitBatchCore(ctx, batch)
-	if err != nil && needsRevert {
+	segID, hadHighPri, err := f.uploadAndCommitBatchCore(ctx, batch)
+	if err != nil {
 		f.revertFailedBatch(segID, batch)
 	}
 	return hadHighPri, err
 }
 
-func (f *Flusher) uploadAndCommitBatchCore(ctx context.Context, batch []store.ObjectRecord) (string, bool, bool, error) {
+func (f *Flusher) uploadAndCommitBatchCore(ctx context.Context, batch []store.ObjectRecord) (string, bool, error) {
 	segID := f.store.NewSegmentID()
 	entries := make([]segmentStreamEntry, 0, len(batch))
 	placements := make([]store.FlushedItemPlacement, 0, len(batch))
@@ -604,7 +578,7 @@ func (f *Flusher) uploadAndCommitBatchCore(ctx context.Context, batch []store.Ob
 		}
 		hdrBytes, err := hdr.EncodeBytes()
 		if err != nil {
-			return segID, false, true, err
+			return segID, false, err
 		}
 		payloadOffset := totalBytes + int64(len(hdrBytes))
 		entries = append(entries, segmentStreamEntry{
@@ -634,7 +608,7 @@ func (f *Flusher) uploadAndCommitBatchCore(ctx context.Context, batch []store.Ob
 		return newSegmentStreamReader(entries), nil
 	})
 	if err != nil {
-		return segID, false, true, fmt.Errorf("upload segment %s: %w", segID, err)
+		return segID, false, fmt.Errorf("upload segment %s: %w", segID, err)
 	}
 
 	// Detach SQLite commit from caller cancellation once the remote upload has succeeded.
@@ -644,7 +618,7 @@ func (f *Flusher) uploadAndCommitBatchCore(ctx context.Context, batch []store.Ob
 	createdAt := segmentCreatedAtUnix(segID)
 	outcomes, err := f.store.CommitFlushedSegment(commitCtx, segID, totalBytes, createdAt, placements)
 	if err != nil {
-		return segID, false, true, fmt.Errorf("commit flushed segment %s: %w", segID, err)
+		return segID, false, fmt.Errorf("commit flushed segment %s: %w", segID, err)
 	}
 
 	// Post-commit local transitions: handle active, tombstoned, and superseded placements.
@@ -700,7 +674,7 @@ func (f *Flusher) uploadAndCommitBatchCore(ctx context.Context, batch []store.Ob
 	f.stateMu.Unlock()
 
 	f.logger.Info("flushed segment", "seg_id", segID, "objects", committedCount, "bytes", totalBytes)
-	return segID, hadHighPri, false, nil
+	return segID, hadHighPri, nil
 }
 
 func segmentCreatedAtUnix(segID string) int64 {
@@ -710,7 +684,14 @@ func segmentCreatedAtUnix(segID string) int64 {
 	return time.Now().Unix()
 }
 
-func (f *Flusher) publishMetaLocked(ctx context.Context, allowSameSeqOwnerMismatch bool) error {
+func (f *Flusher) publishMetaLocked(ctx context.Context, allowSameSeqOwnerMismatch bool) (retErr error) {
+	defer func() {
+		if retErr != nil {
+			f.metaBackoff.record(retErr, f.outageBackoffBase, f.outageBackoffMax)
+		} else {
+			f.metaBackoff.reset()
+		}
+	}()
 	fc, err := checkRemoteMetaFenceWithOpts(ctx, f.store, f.metaRemote, allowSameSeqOwnerMismatch)
 	if err != nil {
 		if errors.Is(err, ErrSplitBrainFence) {

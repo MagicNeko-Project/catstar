@@ -105,6 +105,18 @@ func Export(ctx context.Context, cfg ExportConfig) (ExportReport, error) {
 	return exportFromRemoteMeta(ctx, cfg.DestDir, cfg.Repo, repoSpecified, cfg.DataRemote, metaRemote, cfg.MetaKey, logger)
 }
 
+func formatAmbiguousRepoError(repos []string) error {
+	formatted := make([]string, len(repos))
+	for i, r := range repos {
+		if r == "" {
+			formatted[i] = `"" (root)`
+		} else {
+			formatted[i] = r
+		}
+	}
+	return fmt.Errorf("multiple or named repositories exist; specify --repo (available: %s)", strings.Join(formatted, ", "))
+}
+
 func resolveExportRepo(ctx context.Context, st *store.Store, requested string, specified bool) (string, error) {
 	if specified {
 		return requested, nil
@@ -116,15 +128,7 @@ func resolveExportRepo(ctx context.Context, st *store.Store, requested string, s
 	if len(repos) == 0 || (len(repos) == 1 && repos[0] == "") {
 		return "", nil
 	}
-	formatted := make([]string, len(repos))
-	for i, r := range repos {
-		if r == "" {
-			formatted[i] = `"" (root)`
-		} else {
-			formatted[i] = r
-		}
-	}
-	return "", fmt.Errorf("multiple or named repositories exist; specify --repo (available: %s)", strings.Join(formatted, ", "))
+	return "", formatAmbiguousRepoError(repos)
 }
 
 func validateEmptyDestDir(destDir string) error {
@@ -605,15 +609,7 @@ func exportFromRawSegments(
 			repos = append(repos, r)
 		}
 		sort.Strings(repos)
-		formatted := make([]string, len(repos))
-		for i, r := range repos {
-			if r == "" {
-				formatted[i] = `"" (root)`
-			} else {
-				formatted[i] = r
-			}
-		}
-		return ExportReport{}, fmt.Errorf("multiple or named repositories exist; specify --repo (available: %s)", strings.Join(formatted, ", "))
+		return ExportReport{}, formatAmbiguousRepoError(repos)
 	}
 	if !layoutInitialized {
 		if err := initResticRepoLayout(destDir); err != nil {
