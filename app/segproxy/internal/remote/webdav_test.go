@@ -205,3 +205,167 @@ func TestWebDAVClientEdgeCases(t *testing.T) {
 		t.Fatalf("PROPFIND missing err = %v, want ErrNotFound", err)
 	}
 }
+
+func TestWebDAVClientPropfindParsingAndDrainCap(t *testing.T) {
+	var streamedBytes atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "PROPFIND":
+			w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+			w.WriteHeader(http.StatusMultiStatus)
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>
+      /meta/
+    </D:href>
+    <D:propstat>
+      <D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>
+      <D:status>HTTP/1.1 200</D:status>
+    </D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>
+      /meta/meta-000000000001.db.zst
+    </D:href>
+    <D:propstat>
+      <D:prop>
+        <D:getcontentlength>42</D:getcontentlength>
+        <D:resourcetype/>
+      </D:prop>
+      <D:status>HTTP/1.1 200</D:status>
+    </D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/meta/ignored.db.zst</D:href>
+    <D:propstat>
+      <D:prop><D:resourcetype/></D:prop>
+      <D:status>HTTP/1.1 404</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>`)
+		case r.Method == http.MethodGet && r.URL.Path == "/huge200":
+			w.WriteHeader(http.StatusOK)
+			chunk := bytes.Repeat([]byte("Z"), 32*1024)
+			for i := 0; i < 64; i++ { // 2 MiB total
+				n, err := w.Write(chunk)
+				streamedBytes.Add(int64(n))
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
+				if err != nil {
+					return
+				}
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewWebDAVClient(srv.URL, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	entries, err := client.List(ctx, "/meta")
+	if err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name != "meta-000000000001.db.zst" || entries[0].Size != 42 {
+		t.Fatalf("List = %+v, want single meta-000000000001.db.zst (42B)", entries)
+	}
+
+	if _, err := client.GetRange(ctx, "/huge200", 10, 20); err == nil {
+		t.Fatal("expected error for 200 OK on start>0 range request")
+	}
+	if got := streamedBytes.Load(); got >= 1024*1024 {
+		t.Fatalf("drainAndClose consumed %d bytes on unexpected 200 OK, expected bounded drain", got)
+	}
+}
+
+func TestWebDAVClientRetriesIdempotentOperations(t *testing.T) {
+	var mkcolCalls, getCalls, rangeCalls, listCalls, delCalls, forbiddenCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "MKCOL":
+			if mkcolCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodGet:
+			if r.URL.Path == "/forbidden" {
+				forbiddenCalls.Add(1)
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			if r.Header.Get("Range") != "" {
+				if rangeCalls.Add(1) == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				http.ServeContent(w, r, "", time.Unix(1700000000, 0), strings.NewReader("0123456789"))
+				return
+			}
+			if getCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "hello")
+		case "PROPFIND":
+			if listCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			w.WriteHeader(http.StatusMultiStatus)
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"></D:multistatus>`)
+		case http.MethodDelete:
+			if delCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewWebDAVClient(srv.URL, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	if err := client.EnsureDirs(ctx, "/segments"); err != nil || mkcolCalls.Load() != 2 {
+		t.Fatalf("EnsureDirs err=%v calls=%d, want nil & 2", err, mkcolCalls.Load())
+	}
+	rc, _, err := client.GetStream(ctx, "/obj")
+	if err != nil || getCalls.Load() != 2 {
+		t.Fatalf("GetStream err=%v calls=%d, want nil & 2", err, getCalls.Load())
+	}
+	_ = rc.Close()
+
+	rrc, err := client.GetRange(ctx, "/obj", 2, 5)
+	if err != nil || rangeCalls.Load() != 2 {
+		t.Fatalf("GetRange err=%v calls=%d, want nil & 2", err, rangeCalls.Load())
+	}
+	got, _ := io.ReadAll(rrc)
+	_ = rrc.Close()
+	if string(got) != "2345" {
+		t.Fatalf("GetRange body = %q, want 2345", got)
+	}
+
+	if _, err := client.List(ctx, "/segments"); err != nil || listCalls.Load() != 2 {
+		t.Fatalf("List err=%v calls=%d, want nil & 2", err, listCalls.Load())
+	}
+	if err := client.Delete(ctx, "/obj"); err != nil || delCalls.Load() != 2 {
+		t.Fatalf("Delete err=%v calls=%d, want nil & 2", err, delCalls.Load())
+	}
+	if _, _, err := client.GetStream(ctx, "/forbidden"); err == nil || forbiddenCalls.Load() != 1 {
+		t.Fatalf("403 GetStream err=%v calls=%d, want error & 1", err, forbiddenCalls.Load())
+	}
+}

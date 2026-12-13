@@ -39,8 +39,9 @@ type RemoteStore interface {
 }
 
 const (
-	defaultMaxPutAttempts = 4
-	baseRetryDelay        = 200 * time.Millisecond
+	defaultMaxRetryAttempts = 4
+	baseRetryDelay          = 200 * time.Millisecond
+	maxDrainBytes           = 64 * 1024
 )
 
 // WebDAVClient implements RemoteStore over HTTP/WebDAV (tested with rclone serve webdav).
@@ -86,7 +87,7 @@ func NewWebDAVClient(rawURL string, httpClient *http.Client) (*WebDAVClient, err
 	return &WebDAVClient{
 		baseURL:    parsed,
 		client:     httpClient,
-		maxRetries: defaultMaxPutAttempts,
+		maxRetries: defaultMaxRetryAttempts,
 	}, nil
 }
 
@@ -107,8 +108,39 @@ func (c *WebDAVClient) targetURL(remotePath string, isDir bool) string {
 }
 
 func drainAndClose(body io.ReadCloser) {
-	_, _ = io.Copy(io.Discard, body)
+	_, _ = io.CopyN(io.Discard, body, maxDrainBytes)
 	_ = body.Close()
+}
+
+func (c *WebDAVClient) doWithRetry(ctx context.Context, opLabel string, buildReq func() (*http.Request, error)) (*http.Response, error) {
+	var lastErr error
+	attempts := max(1, c.maxRetries)
+
+	for attempt := 0; attempt < attempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		req, err := buildReq()
+		if err != nil {
+			return nil, err
+		}
+		resp, err := c.client.Do(req)
+		if err == nil {
+			if !isRetryableStatus(resp.StatusCode) {
+				return resp, nil
+			}
+			drainAndClose(resp.Body)
+			lastErr = fmt.Errorf("%s: HTTP %s", opLabel, resp.Status)
+		} else {
+			lastErr = fmt.Errorf("%s: %w", opLabel, err)
+		}
+		if attempt+1 < attempts {
+			if sleepErr := sleepWithJitter(ctx, baseRetryDelay<<attempt); sleepErr != nil {
+				return nil, lastErr
+			}
+		}
+	}
+	return nil, lastErr
 }
 
 // EnsureDirs creates each directory path (and parent components) idempotently using MKCOL.
@@ -131,13 +163,12 @@ func (c *WebDAVClient) EnsureDirs(ctx context.Context, dirs ...string) error {
 }
 
 func (c *WebDAVClient) mkcol(ctx context.Context, dir string) error {
-	req, err := http.NewRequestWithContext(ctx, "MKCOL", c.targetURL(dir, true), nil)
+	target := c.targetURL(dir, true)
+	resp, err := c.doWithRetry(ctx, "MKCOL "+dir, func() (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, "MKCOL", target, nil)
+	})
 	if err != nil {
 		return err
-	}
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("MKCOL %s: %w", dir, err)
 	}
 	drainAndClose(resp.Body)
 
@@ -233,13 +264,12 @@ func sleepWithJitter(ctx context.Context, d time.Duration) error {
 
 // GetStream opens a full remote object stream and returns its Content-Length (or -1 if unknown).
 func (c *WebDAVClient) GetStream(ctx context.Context, remotePath string) (io.ReadCloser, int64, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.targetURL(remotePath, false), nil)
+	target := c.targetURL(remotePath, false)
+	resp, err := c.doWithRetry(ctx, "GET "+remotePath, func() (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	})
 	if err != nil {
 		return nil, 0, err
-	}
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, 0, fmt.Errorf("GET %s: %w", remotePath, err)
 	}
 	if resp.StatusCode == http.StatusNotFound {
 		drainAndClose(resp.Body)
@@ -258,16 +288,19 @@ func (c *WebDAVClient) GetRange(ctx context.Context, remotePath string, start, e
 		return nil, fmt.Errorf("invalid range [%d, %d]", start, end)
 	}
 	expected := end - start + 1
+	target := c.targetURL(remotePath, false)
+	rangeHeader := fmt.Sprintf("bytes=%d-%d", start, end)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.targetURL(remotePath, false), nil)
+	resp, err := c.doWithRetry(ctx, "GET Range "+remotePath, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Range", rangeHeader)
+		return req, nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("GET Range %s: %w", remotePath, err)
 	}
 
 	if resp.StatusCode == http.StatusNotFound {
@@ -315,13 +348,12 @@ func (l *limitedReadCloser) Close() error {
 
 // Delete removes remotePath, treating 404 Not Found as success.
 func (c *WebDAVClient) Delete(ctx context.Context, remotePath string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.targetURL(remotePath, false), nil)
+	target := c.targetURL(remotePath, false)
+	resp, err := c.doWithRetry(ctx, "DELETE "+remotePath, func() (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodDelete, target, nil)
+	})
 	if err != nil {
 		return err
-	}
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("DELETE %s: %w", remotePath, err)
 	}
 	drainAndClose(resp.Body)
 
@@ -362,16 +394,17 @@ type propfindResourceType struct {
 // List enumerates non-collection entries directly under dir using WebDAV PROPFIND Depth: 1.
 func (c *WebDAVClient) List(ctx context.Context, dir string) ([]RemoteEntry, error) {
 	target := c.targetURL(dir, true)
-	req, err := http.NewRequestWithContext(ctx, "PROPFIND", target, bytes.NewBufferString(propfindRequestBody))
+	resp, err := c.doWithRetry(ctx, "PROPFIND "+dir, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, "PROPFIND", target, bytes.NewBufferString(propfindRequestBody))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Depth", "1")
+		req.Header.Set("Content-Type", "application/xml; charset=utf-8")
+		return req, nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	req.Header.Set("Depth", "1")
-	req.Header.Set("Content-Type", "application/xml; charset=utf-8")
-
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("PROPFIND %s: %w", dir, err)
 	}
 	defer drainAndClose(resp.Body)
 
@@ -397,14 +430,15 @@ func (c *WebDAVClient) List(ctx context.Context, dir string) ([]RemoteEntry, err
 			continue
 		}
 
-		hrefPath := r.Href
-		if u, err := url.Parse(r.Href); err == nil && u.Path != "" {
+		rawHref := strings.TrimSpace(r.Href)
+		hrefPath := rawHref
+		if u, err := url.Parse(rawHref); err == nil && u.Path != "" {
 			hrefPath = u.Path
-		} else if unescaped, uerr := url.PathUnescape(r.Href); uerr == nil {
+		} else if unescaped, uerr := url.PathUnescape(rawHref); uerr == nil {
 			hrefPath = unescaped
 		}
 		trimmedPath := strings.TrimRight(hrefPath, "/")
-		if trimmedPath == dirPath || strings.HasSuffix(r.Href, "/") {
+		if trimmedPath == dirPath || strings.HasSuffix(rawHref, "/") {
 			continue
 		}
 		name := path.Base(trimmedPath)
@@ -423,8 +457,11 @@ func (c *WebDAVClient) List(ctx context.Context, dir string) ([]RemoteEntry, err
 
 func extractEntryProps(propstats []propfindPropstat) (isCollection bool, size int64, modTime time.Time, ok bool) {
 	for _, ps := range propstats {
-		if ps.Status != "" && !strings.Contains(ps.Status, " 200 ") {
-			continue
+		if ps.Status != "" {
+			fields := strings.Fields(ps.Status)
+			if len(fields) < 2 || fields[1] != "200" {
+				continue
+			}
 		}
 		ok = true
 		if ps.Prop.ResourceType.Collection != nil {
