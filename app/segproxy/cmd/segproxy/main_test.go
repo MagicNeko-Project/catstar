@@ -77,6 +77,8 @@ func TestRunServeRejectsInvalidFlags(t *testing.T) {
 		{"--data-remote", "http://127.0.0.1:8081", "--cache-max-pack-size", "0"},
 		{"--data-remote", "http://127.0.0.1:8081", "--cache-max-pack-size", "not-a-size"},
 		{"--data-remote", "http://127.0.0.1:8081", "--private-repos"},
+		{"--data-remote", "http://127.0.0.1:8081", "--tls-cert", "/tmp/cert.pem"},
+		{"--data-remote", "http://127.0.0.1:8081", "--tls-key", "/tmp/key.pem"},
 	}
 	for _, args := range cases {
 		if code := runServe(args); code != 2 {

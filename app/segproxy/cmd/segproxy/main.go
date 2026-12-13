@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -134,6 +135,8 @@ type commonConfig struct {
 	compactMinSegmentAge time.Duration
 	compactDrainDelay    time.Duration
 	listenAddr           string
+	tlsCertPath          string
+	tlsKeyPath           string
 	htpasswdPath         string
 	privateRepos         bool
 }
@@ -186,6 +189,8 @@ func runServe(args []string) int {
 	fs.DurationVar(&cfg.compactDrainDelay, "compact-drain-delay", cfg.compactDrainDelay, "Delay after repacking before deleting DRAINING source segments remotely")
 	fs.StringVar(&cfg.htpasswdPath, "htpasswd", cfg.htpasswdPath, "Optional htpasswd file for Basic Auth")
 	fs.BoolVar(&cfg.privateRepos, "private-repos", cfg.privateRepos, "Restrict each authenticated user to /<user> and /<user>/* repos (requires --htpasswd)")
+	fs.StringVar(&cfg.tlsCertPath, "tls-cert", cfg.tlsCertPath, "Optional PEM certificate file to enable HTTPS on --listen (auto-reloads on change)")
+	fs.StringVar(&cfg.tlsKeyPath, "tls-key", cfg.tlsKeyPath, "Optional PEM private key file to enable HTTPS on --listen (requires --tls-cert)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -273,6 +278,10 @@ func runServe(args []string) int {
 	}
 	if cfg.privateRepos && cfg.htpasswdPath == "" {
 		fmt.Fprintln(os.Stderr, "--private-repos requires --htpasswd")
+		return 2
+	}
+	if (cfg.tlsCertPath == "") != (cfg.tlsKeyPath == "") {
+		fmt.Fprintln(os.Stderr, "--tls-cert and --tls-key must both be set")
 		return 2
 	}
 	metaKey, err := store.ReadMetaKeyFile(cfg.metaKeyFile)
@@ -387,6 +396,15 @@ func runServe(args []string) int {
 		return 1
 	}
 
+	var tlsCert *reloadingCert
+	if cfg.tlsCertPath != "" {
+		tlsCert, err = newReloadingCert(cfg.tlsCertPath, cfg.tlsKeyPath, logger)
+		if err != nil {
+			logger.Error("init TLS certificate failed", "err", err)
+			return 1
+		}
+	}
+
 	httpLn, err := net.Listen("tcp", cfg.listenAddr)
 	if err != nil {
 		logger.Error("listen HTTP failed", "addr", cfg.listenAddr, "err", err)
@@ -396,6 +414,12 @@ func runServe(args []string) int {
 		Handler:           handler,
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       120 * time.Second,
+	}
+	if tlsCert != nil {
+		httpSrv.TLSConfig = &tls.Config{
+			MinVersion:     tls.VersionTLS12,
+			GetCertificate: tlsCert.GetCertificate,
+		}
 	}
 
 	var adminSrv *http.Server
@@ -438,8 +462,14 @@ func runServe(args []string) int {
 
 	errCh := make(chan error, 2)
 	go func() {
-		if err := httpSrv.Serve(httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- fmt.Errorf("HTTP server: %w", err)
+		var serveErr error
+		if httpSrv.TLSConfig != nil {
+			serveErr = httpSrv.ServeTLS(httpLn, "", "")
+		} else {
+			serveErr = httpSrv.Serve(httpLn)
+		}
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("HTTP server: %w", serveErr)
 		}
 	}()
 	if adminSrv != nil {
@@ -450,7 +480,7 @@ func runServe(args []string) int {
 		}()
 	}
 
-	logger.Info("segproxy serving", "listen", httpLn.Addr().String(), "data_dir", cfg.dataDir)
+	logger.Info("segproxy serving", "listen", httpLn.Addr().String(), "tls", tlsCert != nil, "data_dir", cfg.dataDir)
 
 	var exitCode int
 	select {
