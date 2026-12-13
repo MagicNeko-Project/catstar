@@ -1,0 +1,207 @@
+package remote
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestWebDAVClientLifecycle(t *testing.T) {
+	var putCalls atomic.Int32
+	stored := map[string][]byte{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "MKCOL":
+			if r.URL.Path == "/segments/" {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodPut:
+			if len(r.TransferEncoding) != 0 || r.ContentLength < 0 {
+				t.Errorf("unexpected chunked or missing Content-Length: TE=%v CL=%d", r.TransferEncoding, r.ContentLength)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			n := putCalls.Add(1)
+			if n == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			stored[r.URL.Path] = body
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodGet:
+			data, ok := stored[r.URL.Path]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			http.ServeContent(w, r, "", time.Unix(1700000000, 0), bytes.NewReader(data))
+		case "PROPFIND":
+			w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+			w.WriteHeader(http.StatusMultiStatus)
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>/segments/</D:href>
+    <D:propstat>
+      <D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/segments/test%2520file.seg</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:getcontentlength>16</D:getcontentlength>
+        <D:getlastmodified>Tue, 14 Nov 2023 22:13:20 GMT</D:getlastmodified>
+        <D:resourcetype/>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>`)
+		case http.MethodDelete:
+			if _, ok := stored[r.URL.Path]; !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			delete(stored, r.URL.Path)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewWebDAVClient(srv.URL, srv.Client())
+	if err != nil {
+		t.Fatalf("NewWebDAVClient failed: %v", err)
+	}
+
+	ctx := context.Background()
+	if err := client.EnsureDirs(ctx, "segments", "meta/sub"); err != nil {
+		t.Fatalf("EnsureDirs failed: %v", err)
+	}
+
+	payload := []byte("0123456789ABCDEF")
+	err = client.Put(ctx, "/segments/test%20file.seg", int64(len(payload)), func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(payload)), nil
+	})
+	if err != nil {
+		t.Fatalf("Put failed: %v", err)
+	}
+	if putCalls.Load() != 2 {
+		t.Fatalf("putCalls = %d, want 2 (1 retry after 503)", putCalls.Load())
+	}
+
+	rc, size, err := client.GetStream(ctx, "/segments/test%20file.seg")
+	if err != nil {
+		t.Fatalf("GetStream failed: %v", err)
+	}
+	got, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if size != int64(len(payload)) || !bytes.Equal(got, payload) {
+		t.Fatalf("GetStream = (%d, %q), want (%d, %q)", size, got, len(payload), payload)
+	}
+
+	rrc, err := client.GetRange(ctx, "/segments/test%20file.seg", 4, 9)
+	if err != nil {
+		t.Fatalf("GetRange failed: %v", err)
+	}
+	rgot, _ := io.ReadAll(rrc)
+	_ = rrc.Close()
+	if string(rgot) != "456789" {
+		t.Fatalf("GetRange = %q, want 456789", rgot)
+	}
+
+	entries, err := client.List(ctx, "/segments")
+	if err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name != "test%20file.seg" || entries[0].Size != 16 {
+		t.Fatalf("List = %+v, unexpected", entries)
+	}
+
+	if err := client.Delete(ctx, "/segments/test%20file.seg"); err != nil {
+		t.Fatalf("Delete existing failed: %v", err)
+	}
+	if err := client.Delete(ctx, "/segments/missing.seg"); err != nil {
+		t.Fatalf("Delete missing failed: %v", err)
+	}
+	if _, _, err := client.GetStream(ctx, "/segments/missing.seg"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing GetStream err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestWebDAVClientEdgeCases(t *testing.T) {
+	var putAttempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPut && r.URL.Path == "/empty":
+			if r.ContentLength != 0 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodPut && r.URL.Path == "/forbidden":
+			putAttempts.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+		case r.Method == http.MethodGet && r.URL.Path == "/full200":
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, strings.Repeat("A", 32))
+		case r.Method == "PROPFIND" && r.URL.Path == "/missing/":
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewWebDAVClient(srv.URL, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	if err := client.Put(ctx, "/empty", 0, nil); err != nil {
+		t.Fatalf("zero-byte Put failed: %v", err)
+	}
+	if err := client.Put(ctx, "/forbidden", 1, func() (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader("x")), nil
+	}); err == nil || putAttempts.Load() != 1 {
+		t.Fatalf("403 Put err=%v attempts=%d, want 1 non-retried attempt", err, putAttempts.Load())
+	}
+
+	if _, err := client.GetRange(ctx, "/full200", 5, 10); err == nil || !strings.Contains(fmt.Sprint(err), "200") {
+		t.Fatalf("expected error on 200 with start>0, got %v", err)
+	}
+
+	rrc, err := client.GetRange(ctx, "/full200", 0, 7)
+	if err != nil {
+		t.Fatalf("200 with start=0 GetRange failed: %v", err)
+	}
+	b, _ := io.ReadAll(rrc)
+	_ = rrc.Close()
+	if string(b) != "AAAAAAAA" {
+		t.Fatalf("200 start=0 Range = %q, want 8 A's", b)
+	}
+
+	if _, err := client.List(ctx, "/missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("PROPFIND missing err = %v, want ErrNotFound", err)
+	}
+}
