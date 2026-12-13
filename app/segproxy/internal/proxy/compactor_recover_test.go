@@ -79,13 +79,13 @@ func TestCompactorGraceRetentionDrainPinAndOrphanGC(t *testing.T) {
 	// - expMeta & expData tombstoned 200s ago (past 100s grace)
 	// - graceData tombstoned 10s ago (within 100s grace)
 	now := time.Now()
-	if _, err := st.DeleteObject(ctx, format.TypeSnapshots, expMetaName, now.Add(-200*time.Second).Unix()); err != nil {
+	if _, err := st.DeleteObject(ctx, "", format.TypeSnapshots, expMetaName, now.Add(-200*time.Second).Unix()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.DeleteObject(ctx, format.TypeData, expDataName, now.Add(-200*time.Second).Unix()); err != nil {
+	if _, err := st.DeleteObject(ctx, "", format.TypeData, expDataName, now.Add(-200*time.Second).Unix()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.DeleteObject(ctx, format.TypeData, graceName, now.Add(-10*time.Second).Unix()); err != nil {
+	if _, err := st.DeleteObject(ctx, "", format.TypeData, graceName, now.Add(-10*time.Second).Unix()); err != nil {
 		t.Fatal(err)
 	}
 	// Hold a reader pin on oldSegID to verify DRAINING segment is NOT deleted while active reader exists!
@@ -109,13 +109,13 @@ func TestCompactorGraceRetentionDrainPinAndOrphanGC(t *testing.T) {
 	}
 
 	// Expired metadata meta/ file must be unlinked; graceData must still be revivable via Undelete!
-	if _, err := os.Stat(st.MetaPath(format.TypeSnapshots, expMetaName)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(st.MetaPath("", format.TypeSnapshots, expMetaName)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected expired meta/ file unlinked, stat err=%v", err)
 	}
-	if _, ok, _ := st.LookupObjectAnyState(ctx, format.TypeData, expDataName); ok {
+	if _, ok, _ := st.LookupObjectAnyState(ctx, "", format.TypeData, expDataName); ok {
 		t.Fatal("expected expired data row deleted from SQLite")
 	}
-	if _, ok, _ := st.LookupActiveObject(ctx, format.TypeData, keepName); !ok {
+	if _, ok, _ := st.LookupActiveObject(ctx, "", format.TypeData, keepName); !ok {
 		t.Fatal("expected keepName active")
 	}
 
@@ -142,11 +142,11 @@ func TestCompactorGraceRetentionDrainPinAndOrphanGC(t *testing.T) {
 	}
 
 	// Revive graceData via Undelete -> still present in the newly compacted segment!
-	revived, err := st.Undelete(ctx, now.Add(-60*time.Second).Unix(), nil)
+	revived, err := st.Undelete(ctx, nil, now.Add(-60*time.Second).Unix(), nil)
 	if err != nil || revived != 1 {
 		t.Fatalf("Undelete graceData = %d err=%v", revived, err)
 	}
-	rec, ok, err := st.LookupActiveObject(ctx, format.TypeData, graceName)
+	rec, ok, err := st.LookupActiveObject(ctx, "", format.TypeData, graceName)
 	if err != nil || !ok || rec.SegID == oldSegID {
 		t.Fatalf("expected graceData moved to new segment, got %+v ok=%v err=%v", rec, ok, err)
 	}
@@ -207,16 +207,16 @@ func TestBootstrapFallbackTailReplayAndRebuildFromSegments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, _ := stBoot.LookupActiveObject(ctx, format.TypeData, data1Name); !ok {
+	if _, ok, _ := stBoot.LookupActiveObject(ctx, "", format.TypeData, data1Name); !ok {
 		t.Fatal("missing data1 after bootstrap")
 	}
-	if _, ok, _ := stBoot.LookupActiveObject(ctx, format.TypeData, data2Name); !ok {
+	if _, ok, _ := stBoot.LookupActiveObject(ctx, "", format.TypeData, data2Name); !ok {
 		t.Fatal("missing tail-segment data2 after bootstrap")
 	}
-	if _, ok, _ := stBoot.LookupActiveObject(ctx, format.TypeData, stagedOnlyName); ok {
+	if _, ok, _ := stBoot.LookupActiveObject(ctx, "", format.TypeData, stagedOnlyName); ok {
 		t.Fatal("unexpected unuploaded stagedOnly row survived bootstrap")
 	}
-	if _, err := os.Stat(stBoot.MetaPath(format.TypeConfig, "config")); err != nil {
+	if _, err := os.Stat(stBoot.MetaPath("", format.TypeConfig, "config")); err != nil {
 		t.Fatalf("missing hydrated config in meta/: %v", err)
 	}
 
@@ -262,13 +262,13 @@ func TestBootstrapFallbackTailReplayAndRebuildFromSegments(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = stReb.Close() }()
-	if _, ok, _ := stReb.LookupActiveObject(ctx, format.TypeData, data1Name); !ok {
+	if _, ok, _ := stReb.LookupActiveObject(ctx, "", format.TypeData, data1Name); !ok {
 		t.Fatal("missing data1 after rebuild-from-segments")
 	}
-	if _, ok, _ := stReb.LookupActiveObject(ctx, format.TypeData, data2Name); !ok {
+	if _, ok, _ := stReb.LookupActiveObject(ctx, "", format.TypeData, data2Name); !ok {
 		t.Fatal("missing data2 after rebuild-from-segments")
 	}
-	if _, err := os.Stat(stReb.MetaPath(format.TypeConfig, "config")); err != nil {
+	if _, err := os.Stat(stReb.MetaPath("", format.TypeConfig, "config")); err != nil {
 		t.Fatalf("missing config in meta/ after rebuild: %v", err)
 	}
 }
@@ -292,7 +292,7 @@ func TestStartupRecoverPromotesOrphanStagingAndEnforcesFence(t *testing.T) {
 	name := format.ObjectNameFromDigest(format.TypeData, sum)
 	stagingName := "data-" + name + "." + format.NewULID()
 	_ = os.WriteFile(st.StagingPath(stagingName), data, 0o600)
-	_, _ = st.UpsertStagedObject(ctx, format.TypeData, name, int64(len(data)), sum, stagingName, time.Now().Unix())
+	_, _ = st.UpsertStagedObject(ctx, "", format.TypeData, name, int64(len(data)), sum, stagingName, time.Now().Unix())
 	batch, _ := st.ClaimStagedBatch(ctx, 0, 1<<20, false)
 	// Simulate CommitFlushedSegment succeeded, but process crashed BEFORE os.Rename(staging -> cache)!
 	segID := format.NewULID()
@@ -362,7 +362,7 @@ func TestCompactorCrashBeforePublishAndFatalRecoveryError(t *testing.T) {
 	segID := segs[0].SegID
 
 	// Tombstone expired pack, then commit compaction directly (simulating crash BEFORE PublishMetaIfDirty!).
-	if _, err := st.DeleteObject(ctx, format.TypeData, dataName, time.Now().Add(-400*time.Hour).Unix()); err != nil {
+	if _, err := st.DeleteObject(ctx, "", format.TypeData, dataName, time.Now().Add(-400*time.Hour).Unix()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.CommitCompaction(ctx, nil, nil, []string{segID}, time.Now().Add(-336*time.Hour).Unix(), time.Now().Add(-time.Second).Unix()); err != nil {
@@ -711,10 +711,10 @@ func TestCompactorAbortsRepackWhenFreeDiskBelowHeadroom(t *testing.T) {
 		t.Fatal(err)
 	}
 	oldTS := time.Now().Add(-500 * time.Hour).Unix()
-	if _, err := st.DeleteObject(ctx, format.TypeData, d1, oldTS); err != nil {
+	if _, err := st.DeleteObject(ctx, "", format.TypeData, d1, oldTS); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.DeleteObject(ctx, format.TypeData, d2, oldTS); err != nil {
+	if _, err := st.DeleteObject(ctx, "", format.TypeData, d2, oldTS); err != nil {
 		t.Fatal(err)
 	}
 
@@ -810,5 +810,189 @@ func TestCompactorFencesIdleWriterBeforeOrphanSweep(t *testing.T) {
 	}
 	if _, _, gerr := rem.GetStream(ctx, "/segments/"+otherSegID+".seg"); gerr != nil {
 		t.Fatalf("fenced idle writer deleted another writer's segment: %v", gerr)
+	}
+}
+
+func TestMultiRepoMixedSegmentCoalesceCompactRebuildAndExport(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := newFullMemRemote()
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+	fl, err := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	repoA := "alice/laptop"
+	repoB := "bob/nas"
+	if err := st.EnsureRepo(ctx, repoA, 100); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.EnsureRepo(ctx, repoB, 100); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgA := []byte(`{"id":"repo-a"}`)
+	cfgB := []byte(`{"id":"repo-b"}`)
+	dataA := bytes.Repeat([]byte("A"), 200)
+	dataB := bytes.Repeat([]byte("B"), 200)
+	dropB := bytes.Repeat([]byte("X"), 1200)
+
+	stageTestObjectForRepo(t, st, sb, repoA, format.TypeConfig, cfgA)
+	stageTestObjectForRepo(t, st, sb, repoB, format.TypeConfig, cfgB)
+	nameA := stageTestObjectForRepo(t, st, sb, repoA, format.TypeData, dataA)
+	nameB := stageTestObjectForRepo(t, st, sb, repoB, format.TypeData, dataB)
+	dropBName := stageTestObjectForRepo(t, st, sb, repoB, format.TypeData, dropB)
+
+	// Both repos coalesce into a single mixed remote .seg file.
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	segs, _ := rem.List(ctx, "/segments")
+	if len(segs) != 1 {
+		t.Fatalf("expected 1 mixed-repo segment, got %d", len(segs))
+	}
+
+	// Expire dropB in repoB and compact -> surviving objects from BOTH repos repack cleanly.
+	time.Sleep(1100 * time.Millisecond)
+	oldTS := time.Now().Add(-500 * time.Hour).Unix()
+	if _, err := st.DeleteObject(ctx, repoB, format.TypeData, dropBName, oldTS); err != nil {
+		t.Fatal(err)
+	}
+	comp, err := NewCompactor(CompactorConfig{
+		Store:            st,
+		DataRemote:       rem,
+		Flusher:          fl,
+		Pins:             NewReaderPins(),
+		Staging:          sb,
+		SegmentMaxSize:   1 << 20,
+		TombstoneGrace:   100 * time.Hour,
+		CompactThreshold: 0.50,
+		MinSegmentAge:    time.Millisecond,
+		DrainDelay:       time.Millisecond,
+		MinFreeDisk:      1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := comp.CompactOnce(ctx); err != nil {
+		t.Fatalf("CompactOnce failed: %v", err)
+	}
+
+	// Repo-scoped Undelete revives only the requested repo.
+	nowTS := time.Now().Unix()
+	if _, err := st.DeleteObject(ctx, repoA, format.TypeData, nameA, nowTS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DeleteObject(ctx, repoB, format.TypeData, nameB, nowTS); err != nil {
+		t.Fatal(err)
+	}
+	revA, err := st.Undelete(ctx, &repoA, nowTS-10, nil)
+	if err != nil || revA != 1 {
+		t.Fatalf("Undelete(repoA) = (%d, %v), want (1, nil)", revA, err)
+	}
+	if _, ok, _ := st.LookupActiveObject(ctx, repoA, format.TypeData, nameA); !ok {
+		t.Fatal("expected repoA data revived")
+	}
+	if _, ok, _ := st.LookupActiveObject(ctx, repoB, format.TypeData, nameB); ok {
+		t.Fatal("expected repoB data to remain tombstoned")
+	}
+	if _, err := st.Undelete(ctx, &repoB, nowTS-10, nil); err != nil {
+		t.Fatal(err)
+	}
+	fl.MarkMetaDirty()
+	if err := fl.PublishMetaIfDirty(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Export without --repo must fail fast when named repos exist.
+	if _, err := Export(ctx, ExportConfig{DestDir: filepath.Join(t.TempDir(), "ambig"), DataRemote: rem}); err == nil {
+		t.Fatal("expected Export without Repo to fail when named repos exist")
+	}
+
+	// Export repoA from meta-{seq} and repoB from raw segments.
+	destA := filepath.Join(t.TempDir(), "exp-a")
+	repA, err := Export(ctx, ExportConfig{DestDir: destA, Repo: repoA, DataRemote: rem})
+	if err != nil || repA.ObjectsExported != 2 {
+		t.Fatalf("Export(repoA) = (%+v, %v), want 2 objects", repA, err)
+	}
+	gotCfgA, err := os.ReadFile(filepath.Join(destA, "config"))
+	if err != nil || !bytes.Equal(gotCfgA, cfgA) {
+		t.Fatalf("exported repoA config = %q err=%v, want %q", gotCfgA, err, cfgA)
+	}
+
+	destB := filepath.Join(t.TempDir(), "exp-b")
+	repB, err := Export(ctx, ExportConfig{DestDir: destB, Repo: repoB, DataRemote: rem, FromSegments: true})
+	if err != nil || repB.ObjectsExported < 2 {
+		t.Fatalf("Export(repoB, FromSegments) = (%+v, %v), want >=2 objects", repB, err)
+	}
+	gotCfgB, err := os.ReadFile(filepath.Join(destB, "config"))
+	if err != nil || !bytes.Equal(gotCfgB, cfgB) {
+		t.Fatalf("exported repoB config = %q err=%v, want %q", gotCfgB, err, cfgB)
+	}
+
+	// RebuildFromSegments restores both repos and hydrates isolated meta/ paths.
+	metas, _ := rem.List(ctx, "/meta")
+	for _, m := range metas {
+		_ = rem.Delete(ctx, "/meta/"+m.Name)
+	}
+	rebDir := t.TempDir()
+	if err := RebuildFromSegments(ctx, BootstrapConfig{
+		DataDir:    rebDir,
+		DataRemote: rem,
+		DiskCap:    64 << 20,
+		StagingCap: 16 << 20,
+	}); err != nil {
+		t.Fatalf("RebuildFromSegments failed: %v", err)
+	}
+	stReb, err := store.Open(rebDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stReb.Close() }()
+	// RebuildFromSegments must NOT fabricate a phantom root repo "".
+	rebRepos, err := stReb.ListRepos(ctx)
+	if err != nil || len(rebRepos) != 2 || rebRepos[0] != repoA || rebRepos[1] != repoB {
+		t.Fatalf("rebuilt ListRepos = %+v err=%v, want [%s %s]", rebRepos, err, repoA, repoB)
+	}
+	// Explicit root repo export works alongside named repos when RepoSpecified=true.
+	stageTestObjectForRepo(t, st, sb, "", format.TypeConfig, []byte(`{"id":"root-repo"}`))
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	destRoot := filepath.Join(t.TempDir(), "exp-root")
+	repRoot, err := Export(ctx, ExportConfig{DestDir: destRoot, Repo: "", RepoSpecified: true, DataRemote: rem})
+	if err != nil || repRoot.ObjectsExported != 1 {
+		t.Fatalf("Export(explicit root) = (%+v, %v), want 1 object", repRoot, err)
+	}
+	// Staging filename round-trip for root, 1-segment, and 2-segment repos.
+	for _, repo := range []string{"", "laptop", "alice/laptop"} {
+		fn := formatStagingFilename(repo, format.TypeData, nameA)
+		gotRepo, gotType, gotName, ok := parseStagingFilename(fn)
+		if !ok || gotRepo != repo || gotType != format.TypeData || gotName != nameA {
+			t.Fatalf("parseStagingFilename(%q) = (%q, %q, %q, %v)", fn, gotRepo, gotType, gotName, ok)
+		}
+	}
+	for _, tc := range []struct {
+		repo string
+		cfg  []byte
+		data string
+	}{
+		{repoA, cfgA, nameA},
+		{repoB, cfgB, nameB},
+	} {
+		if _, ok, _ := stReb.LookupActiveObject(ctx, tc.repo, format.TypeData, tc.data); !ok {
+			t.Fatalf("missing %s data after rebuild", tc.repo)
+		}
+		raw, err := os.ReadFile(stReb.MetaPath(tc.repo, format.TypeConfig, "config"))
+		if err != nil || !bytes.Equal(raw, tc.cfg) {
+			t.Fatalf("rebuilt %s config = %q err=%v, want %q", tc.repo, raw, err, tc.cfg)
+		}
 	}
 }

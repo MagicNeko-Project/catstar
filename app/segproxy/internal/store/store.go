@@ -203,7 +203,12 @@ func initSchema(db *sql.DB) error {
 			created_at  INTEGER NOT NULL,
 			drain_until INTEGER
 		);`,
+		`CREATE TABLE IF NOT EXISTS repos (
+			repo       TEXT PRIMARY KEY,
+			created_at INTEGER NOT NULL
+		);`,
 		`CREATE TABLE IF NOT EXISTS objects (
+			repo           TEXT NOT NULL DEFAULT '',
 			type           TEXT NOT NULL CHECK (type IN ('config', 'keys', 'snapshots', 'index', 'data')),
 			name           TEXT NOT NULL,
 			size           INTEGER NOT NULL,
@@ -217,9 +222,9 @@ func initSchema(db *sql.DB) error {
 			pinned_local   INTEGER NOT NULL DEFAULT 0,
 			created_at     INTEGER NOT NULL,
 			tombstoned_at  INTEGER,
-			PRIMARY KEY (type, name)
+			PRIMARY KEY (repo, type, name)
 		);`,
-		`CREATE INDEX IF NOT EXISTS idx_objects_live_type  ON objects(type, live_state);`,
+		`CREATE INDEX IF NOT EXISTS idx_objects_live_type  ON objects(repo, type, live_state);`,
 		`CREATE INDEX IF NOT EXISTS idx_objects_sync       ON objects(sync_state);`,
 		`CREATE INDEX IF NOT EXISTS idx_objects_seg        ON objects(seg_id) WHERE seg_id IS NOT NULL;`,
 		`CREATE INDEX IF NOT EXISTS idx_objects_tombstoned ON objects(tombstoned_at) WHERE live_state = 'TOMBSTONED';`,
@@ -267,9 +272,14 @@ func (s *Store) Close() error {
 	return errors.Join(err1, err2)
 }
 
-func (s *Store) DataDir() string              { return s.dataDir }
-func (s *Store) DBPath() string               { return s.dbPath }
-func (s *Store) LocksDir() string             { return filepath.Join(s.dataDir, "locks") }
+func (s *Store) DataDir() string { return s.dataDir }
+func (s *Store) DBPath() string  { return s.dbPath }
+func (s *Store) LocksDir(repo string) string {
+	if repo == "" {
+		return filepath.Join(s.dataDir, "locks")
+	}
+	return filepath.Join(s.dataDir, "locks", "repos", filepath.FromSlash(repo), "locks")
+}
 func (s *Store) StagingDir() string           { return filepath.Join(s.dataDir, "staging") }
 func (s *Store) CacheDir() string             { return filepath.Join(s.dataDir, "cache") }
 func (s *Store) TmpDir() string               { return filepath.Join(s.dataDir, "tmp") }
@@ -277,11 +287,15 @@ func (s *Store) CachePath(name string) string { return filepath.Join(s.dataDir, 
 func (s *Store) StagingPath(stagingName string) string {
 	return filepath.Join(s.dataDir, "staging", stagingName)
 }
-func (s *Store) MetaPath(t format.ObjectType, name string) string {
-	if t == format.TypeConfig {
-		return filepath.Join(s.dataDir, "meta", "config")
+func (s *Store) MetaPath(repo string, t format.ObjectType, name string) string {
+	base := filepath.Join(s.dataDir, "meta")
+	if repo != "" {
+		base = filepath.Join(base, "repos", filepath.FromSlash(repo))
 	}
-	return filepath.Join(s.dataDir, "meta", string(t), name)
+	if t == format.TypeConfig {
+		return filepath.Join(base, "config")
+	}
+	return filepath.Join(base, string(t), name)
 }
 
 func (s *Store) getKV(ctx context.Context, key string) (string, error) {
@@ -348,7 +362,75 @@ func (s *Store) RotateWriterID(ctx context.Context) (string, error) {
 }
 
 func (s *Store) SetRepoInitialized(ctx context.Context) error {
-	return s.setKV(ctx, "repo_initialized", "1")
+	return s.EnsureRepo(ctx, "", time.Now().Unix())
+}
+
+// EnsureRepo registers repo in the repos table idempotently and marks metadata dirty if newly created.
+func (s *Store) EnsureRepo(ctx context.Context, repo string, nowUnix int64) error {
+	if err := format.ValidateRepoName(repo); err != nil {
+		return err
+	}
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO repos (repo, created_at) VALUES (?, ?)`, repo, nowUnix)
+	if err != nil {
+		return err
+	}
+	if repo == "" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO kv(key, value) VALUES('repo_initialized', '1') ON CONFLICT(key) DO UPDATE SET value='1'`); err != nil {
+			return err
+		}
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		if _, err := tx.ExecContext(ctx, bumpMetaDirtySQL); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// RepoExists reports whether repo is registered in repos or owns any object.
+func (s *Store) RepoExists(ctx context.Context, repo string) (bool, error) {
+	var exists int
+	err := s.reader.QueryRowContext(ctx, `
+		SELECT 1 FROM repos WHERE repo = ?
+		UNION
+		SELECT 1 FROM objects WHERE repo = ?
+		LIMIT 1`, repo, repo).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ListRepos returns all known repository names sorted ascending.
+func (s *Store) ListRepos(ctx context.Context) ([]string, error) {
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT repo FROM repos
+		UNION
+		SELECT DISTINCT repo FROM objects
+		ORDER BY repo ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []string
+	for rows.Next() {
+		var r string
+		if err := rows.Scan(&r); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 // BeginMetaPublish records inflight_meta_seq before uploading a metadata snapshot.

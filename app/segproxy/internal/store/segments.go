@@ -29,6 +29,7 @@ type CompactCandidate struct {
 
 // FlushedItemPlacement records an object's offset inside a newly uploaded segment.
 type FlushedItemPlacement struct {
+	Repo          string
 	Type          format.ObjectType
 	Name          string
 	Gen           int64
@@ -45,6 +46,7 @@ type FlushedObjectOutcome struct {
 
 // CompactMove describes an object relocated from oldSegID to newSegID at newPayloadOffset.
 type CompactMove struct {
+	Repo             string
 	Type             format.ObjectType
 	Name             string
 	OldSegID         string
@@ -54,6 +56,7 @@ type CompactMove struct {
 
 // PurgedObjectRef identifies an expired object removed from SQLite during compaction.
 type PurgedObjectRef struct {
+	Repo        string
 	Type        format.ObjectType
 	Name        string
 	Size        int64
@@ -63,11 +66,17 @@ type PurgedObjectRef struct {
 
 // RecoveredSegmentObject describes a verified RSEG record discovered in a remote segment.
 type RecoveredSegmentObject struct {
+	Repo          string
 	Type          format.ObjectType
 	Name          string
 	Size          int64
 	SHA256        [32]byte
 	PayloadOffset int64
+}
+
+// ObjectKey returns a collision-free map key for (repo, objType, name).
+func ObjectKey(repo string, objType format.ObjectType, name string) string {
+	return repo + "\x00" + string(objType) + "/" + name
 }
 
 // ClaimStagedBatch packs STAGED objects by descending size up to maxSegmentBytes, refuses
@@ -80,7 +89,7 @@ func (s *Store) ClaimStagedBatch(ctx context.Context, minSegmentBytes, maxSegmen
 	defer func() { _ = tx.Rollback() }()
 
 	query := `
-		SELECT type, name, size, sha256, live_state, sync_state, gen, staging_name, seg_id, payload_offset, pinned_local, created_at, tombstoned_at
+		SELECT repo, type, name, size, sha256, live_state, sync_state, gen, staging_name, seg_id, payload_offset, pinned_local, created_at, tombstoned_at
 		FROM objects
 		WHERE sync_state = 'STAGED'`
 	if metadataOnly {
@@ -116,8 +125,8 @@ func (s *Store) ClaimStagedBatch(ctx context.Context, minSegmentBytes, maxSegmen
 		c := &candidates[i]
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE objects SET sync_state = 'FLUSHING'
-			WHERE type = ? AND name = ? AND sync_state = 'STAGED' AND gen = ?`,
-			string(c.Type), c.Name, c.Gen); err != nil {
+			WHERE repo = ? AND type = ? AND name = ? AND sync_state = 'STAGED' AND gen = ?`,
+			c.Repo, string(c.Type), c.Name, c.Gen); err != nil {
 			return nil, err
 		}
 		c.SyncState = "FLUSHING"
@@ -153,6 +162,9 @@ func sortBySizeDesc(items []ObjectRecord) {
 		if c := cmp.Compare(a.CreatedAt, b.CreatedAt); c != 0 {
 			return c
 		}
+		if c := cmp.Compare(a.Repo, b.Repo); c != 0 {
+			return c
+		}
 		if c := cmp.Compare(rsegTypeRank(a.Type), rsegTypeRank(b.Type)); c != 0 {
 			return c
 		}
@@ -166,6 +178,9 @@ func sortRSEGOrder(items []ObjectRecord) {
 			return c
 		}
 		if c := cmp.Compare(a.CreatedAt, b.CreatedAt); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Repo, b.Repo); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.Name, b.Name)
@@ -186,7 +201,7 @@ func selectStagedBatch(staged []ObjectRecord, minSegmentBytes, maxSegmentBytes i
 	var chosen []ObjectRecord
 	var total int64
 	for _, rec := range sorted {
-		recSize := int64(format.RSEGHeaderSize) + rec.Size
+		recSize := int64(format.RSEGHeaderSizeForRepo(rec.Repo)) + rec.Size
 		if len(chosen) > 0 && maxSegmentBytes > 0 && recSize > maxSegmentBytes-total {
 			continue
 		}
@@ -217,8 +232,8 @@ func (s *Store) RevertFlushingToStaged(ctx context.Context, items []ObjectRecord
 	for _, item := range items {
 		res, err := tx.ExecContext(ctx, `
 			UPDATE objects SET sync_state = 'STAGED'
-			WHERE type = ? AND name = ? AND sync_state = 'FLUSHING' AND gen = ?`,
-			string(item.Type), item.Name, item.Gen)
+			WHERE repo = ? AND type = ? AND name = ? AND sync_state = 'FLUSHING' AND gen = ?`,
+			item.Repo, string(item.Type), item.Name, item.Gen)
 		if err != nil {
 			return nil, err
 		}
@@ -261,9 +276,9 @@ func (s *Store) CommitFlushedSegment(ctx context.Context, segID string, totalByt
 		err := tx.QueryRowContext(ctx, `
 			UPDATE objects
 			SET sync_state = 'REMOTE', seg_id = ?, payload_offset = ?, staging_name = NULL
-			WHERE type = ? AND name = ? AND sync_state = 'FLUSHING' AND gen = ?
+			WHERE repo = ? AND type = ? AND name = ? AND sync_state = 'FLUSHING' AND gen = ?
 			RETURNING live_state`,
-			segID, p.PayloadOffset, string(p.Type), p.Name, p.Gen).Scan(&liveState)
+			segID, p.PayloadOffset, p.Repo, string(p.Type), p.Name, p.Gen).Scan(&liveState)
 		if errors.Is(err, sql.ErrNoRows) {
 			outcomes = append(outcomes, FlushedObjectOutcome{
 				FlushedItemPlacement: p,
@@ -299,7 +314,7 @@ func (s *Store) CompactCandidates(ctx context.Context, maxCreatedAt int64, grace
 				CASE
 					WHEN o.live_state = 'ACTIVE'
 					  OR (o.live_state = 'TOMBSTONED' AND o.tombstoned_at > ?)
-					THEN o.size + 48
+					THEN o.size + 48 + CASE WHEN o.repo != '' THEN 2 + LENGTH(o.repo) ELSE 0 END
 					ELSE 0
 				END
 			), 0) AS retained_bytes
@@ -330,7 +345,7 @@ func (s *Store) CompactCandidates(ctx context.Context, maxCreatedAt int64, grace
 // SegmentRetainedObjects returns all objects in segID that are ACTIVE or within tombstone grace.
 func (s *Store) SegmentRetainedObjects(ctx context.Context, segID string, graceCutoff int64) (map[string]ObjectRecord, error) {
 	rows, err := s.reader.QueryContext(ctx, `
-		SELECT type, name, size, sha256, live_state, sync_state, gen, staging_name, seg_id, payload_offset, pinned_local, created_at, tombstoned_at
+		SELECT repo, type, name, size, sha256, live_state, sync_state, gen, staging_name, seg_id, payload_offset, pinned_local, created_at, tombstoned_at
 		FROM objects
 		WHERE seg_id = ?
 		  AND (live_state = 'ACTIVE' OR (live_state = 'TOMBSTONED' AND tombstoned_at > ?))`, segID, graceCutoff)
@@ -345,7 +360,7 @@ func (s *Store) SegmentRetainedObjects(ctx context.Context, segID string, graceC
 		if err != nil {
 			return nil, err
 		}
-		out[string(rec.Type)+"/"+rec.Name] = rec
+		out[ObjectKey(rec.Repo, rec.Type, rec.Name)] = rec
 	}
 	return out, rows.Err()
 }
@@ -378,8 +393,8 @@ func (s *Store) CommitCompaction(
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE objects
 			SET seg_id = ?, payload_offset = ?
-			WHERE type = ? AND name = ? AND seg_id = ?`,
-			m.NewSegID, m.NewPayloadOffset, string(m.Type), m.Name, m.OldSegID); err != nil {
+			WHERE repo = ? AND type = ? AND name = ? AND seg_id = ?`,
+			m.NewSegID, m.NewPayloadOffset, m.Repo, string(m.Type), m.Name, m.OldSegID); err != nil {
 			return nil, err
 		}
 	}
@@ -389,19 +404,20 @@ func (s *Store) CommitCompaction(
 		rows, err := tx.QueryContext(ctx, `
 			DELETE FROM objects
 			WHERE live_state = 'TOMBSTONED' AND tombstoned_at <= ? AND seg_id = ?
-			RETURNING type, name, size, pinned_local, COALESCE(staging_name, '')`, graceCutoff, oldID)
+			RETURNING repo, type, name, size, pinned_local, COALESCE(staging_name, '')`, graceCutoff, oldID)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
-			var tStr, name, stagingName string
+			var repo, tStr, name, stagingName string
 			var size int64
 			var pinned int
-			if err := rows.Scan(&tStr, &name, &size, &pinned, &stagingName); err != nil {
+			if err := rows.Scan(&repo, &tStr, &name, &size, &pinned, &stagingName); err != nil {
 				_ = rows.Close()
 				return nil, err
 			}
 			purged = append(purged, PurgedObjectRef{
+				Repo:        repo,
 				Type:        format.ObjectType(tStr),
 				Name:        name,
 				Size:        size,
@@ -433,19 +449,20 @@ func (s *Store) CommitCompaction(
 	localRows, err := tx.QueryContext(ctx, `
 		DELETE FROM objects
 		WHERE live_state = 'TOMBSTONED' AND tombstoned_at <= ? AND seg_id IS NULL AND sync_state = 'STAGED'
-		RETURNING type, name, size, pinned_local, COALESCE(staging_name, '')`, graceCutoff)
+		RETURNING repo, type, name, size, pinned_local, COALESCE(staging_name, '')`, graceCutoff)
 	if err != nil {
 		return nil, err
 	}
 	for localRows.Next() {
-		var tStr, name, stagingName string
+		var repo, tStr, name, stagingName string
 		var size int64
 		var pinned int
-		if err := localRows.Scan(&tStr, &name, &size, &pinned, &stagingName); err != nil {
+		if err := localRows.Scan(&repo, &tStr, &name, &size, &pinned, &stagingName); err != nil {
 			_ = localRows.Close()
 			return nil, err
 		}
 		purged = append(purged, PurgedObjectRef{
+			Repo:        repo,
 			Type:        format.ObjectType(tStr),
 			Name:        name,
 			Size:        size,
@@ -581,14 +598,17 @@ func (s *Store) ApplyRecoveredSegment(ctx context.Context, segID string, totalBy
 	}
 
 	for _, item := range items {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO repos (repo, created_at) VALUES (?, ?)`, item.Repo, createdAt); err != nil {
+			return err
+		}
 		pinned := 0
 		if format.IsPinnedMetadata(item.Type) {
 			pinned = 1
 		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO objects (type, name, size, sha256, live_state, sync_state, gen, seg_id, payload_offset, pinned_local, created_at)
-			VALUES (?, ?, ?, ?, 'ACTIVE', 'REMOTE', 1, ?, ?, ?, ?)
-			ON CONFLICT(type, name) DO UPDATE SET
+			INSERT INTO objects (repo, type, name, size, sha256, live_state, sync_state, gen, seg_id, payload_offset, pinned_local, created_at)
+			VALUES (?, ?, ?, ?, ?, 'ACTIVE', 'REMOTE', 1, ?, ?, ?, ?)
+			ON CONFLICT(repo, type, name) DO UPDATE SET
 				size = excluded.size,
 				sha256 = excluded.sha256,
 				live_state = 'ACTIVE',
@@ -604,7 +624,7 @@ func (s *Store) ApplyRecoveredSegment(ctx context.Context, segID string, totalBy
 				(SELECT s.created_at FROM segments s WHERE s.seg_id = objects.seg_id),
 				objects.created_at
 			)`,
-			string(item.Type), item.Name, item.Size, item.SHA256[:], segID, item.PayloadOffset, pinned, createdAt); err != nil {
+			item.Repo, string(item.Type), item.Name, item.Size, item.SHA256[:], segID, item.PayloadOffset, pinned, createdAt); err != nil {
 			return err
 		}
 	}

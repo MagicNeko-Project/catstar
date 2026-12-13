@@ -35,13 +35,15 @@ func (d destErrorWriter) Write(p []byte) (int, error) {
 
 // ExportConfig configures exporting a segproxy repository into a standard local restic repository.
 type ExportConfig struct {
-	DestDir      string
-	DataRemote   remote.RemoteStore
-	MetaRemote   remote.RemoteStore
-	MetaKey      []byte
-	DataDir      string
-	FromSegments bool
-	Logger       *slog.Logger
+	DestDir       string
+	Repo          string
+	RepoSpecified bool
+	DataRemote    remote.RemoteStore
+	MetaRemote    remote.RemoteStore
+	MetaKey       []byte
+	DataDir       string
+	FromSegments  bool
+	Logger        *slog.Logger
 }
 
 // ExportReport summarizes objects written during an export operation.
@@ -86,17 +88,43 @@ func Export(ctx context.Context, cfg ExportConfig) (ExportReport, error) {
 		logger = slog.Default()
 	}
 
+	repoSpecified := cfg.RepoSpecified || cfg.Repo != ""
+	if err := format.ValidateRepoName(cfg.Repo); err != nil {
+		return ExportReport{}, fmt.Errorf("invalid repo %q: %w", cfg.Repo, err)
+	}
 	if err := validateEmptyDestDir(cfg.DestDir); err != nil {
 		return ExportReport{}, err
 	}
 
 	if cfg.FromSegments {
-		return exportFromRawSegments(ctx, cfg.DestDir, cfg.DataRemote, logger)
+		return exportFromRawSegments(ctx, cfg.DestDir, cfg.Repo, cfg.DataRemote, logger)
 	}
 	if cfg.DataDir != "" {
-		return exportFromLocalDataDir(ctx, cfg.DestDir, cfg.DataDir, cfg.DataRemote, logger)
+		return exportFromLocalDataDir(ctx, cfg.DestDir, cfg.Repo, repoSpecified, cfg.DataDir, cfg.DataRemote, logger)
 	}
-	return exportFromRemoteMeta(ctx, cfg.DestDir, cfg.DataRemote, metaRemote, cfg.MetaKey, logger)
+	return exportFromRemoteMeta(ctx, cfg.DestDir, cfg.Repo, repoSpecified, cfg.DataRemote, metaRemote, cfg.MetaKey, logger)
+}
+
+func resolveExportRepo(ctx context.Context, st *store.Store, requested string, specified bool) (string, error) {
+	if specified {
+		return requested, nil
+	}
+	repos, err := st.ListRepos(ctx)
+	if err != nil {
+		return "", err
+	}
+	if len(repos) == 0 || (len(repos) == 1 && repos[0] == "") {
+		return "", nil
+	}
+	formatted := make([]string, len(repos))
+	for i, r := range repos {
+		if r == "" {
+			formatted[i] = `"" (root)`
+		} else {
+			formatted[i] = r
+		}
+	}
+	return "", fmt.Errorf("multiple or named repositories exist; specify --repo (available: %s)", strings.Join(formatted, ", "))
 }
 
 func validateEmptyDestDir(destDir string) error {
@@ -151,6 +179,8 @@ func exportObjectPath(destDir string, objType format.ObjectType, name string) (s
 func exportFromRemoteMeta(
 	ctx context.Context,
 	destDir string,
+	requestedRepo string,
+	repoSpecified bool,
 	dataRemote remote.RemoteStore,
 	metaRemote remote.RemoteStore,
 	metaKey []byte,
@@ -185,7 +215,11 @@ func exportFromRemoteMeta(
 		return ExportReport{}, fmt.Errorf("replay tail segments: %w", err)
 	}
 
-	objs, err := st.ActiveRemoteObjects(ctx)
+	targetRepo, err := resolveExportRepo(ctx, st, requestedRepo, repoSpecified)
+	if err != nil {
+		return ExportReport{}, err
+	}
+	objs, err := st.ActiveRemoteObjects(ctx, &targetRepo)
 	if err != nil {
 		return ExportReport{}, err
 	}
@@ -204,6 +238,8 @@ func exportFromRemoteMeta(
 func exportFromLocalDataDir(
 	ctx context.Context,
 	destDir string,
+	requestedRepo string,
+	repoSpecified bool,
 	dataDir string,
 	dataRemote remote.RemoteStore,
 	logger *slog.Logger,
@@ -226,7 +262,11 @@ func exportFromLocalDataDir(
 	}
 	defer func() { _ = st.Close() }()
 
-	objs, err := st.ActiveAllObjects(ctx)
+	targetRepo, err := resolveExportRepo(ctx, st, requestedRepo, repoSpecified)
+	if err != nil {
+		return ExportReport{}, err
+	}
+	objs, err := st.ActiveAllObjects(ctx, &targetRepo)
 	if err != nil {
 		return ExportReport{}, err
 	}
@@ -275,7 +315,7 @@ func exportFromLocalDataDir(
 func tryCopyVerifiedLocalObject(st *store.Store, rec store.ObjectRecord, dstPath string) (bool, error) {
 	candidates := make([]string, 0, 3)
 	if format.IsPinnedMetadata(rec.Type) {
-		candidates = append(candidates, st.MetaPath(rec.Type, rec.Name))
+		candidates = append(candidates, st.MetaPath(rec.Repo, rec.Type, rec.Name))
 	}
 	if rec.StagingName != "" {
 		candidates = append(candidates, st.StagingPath(rec.StagingName))
@@ -324,7 +364,7 @@ func exportObjectsFromSegments(
 			m = make(map[string]store.ObjectRecord)
 			bySeg[rec.SegID] = m
 		}
-		m[string(rec.Type)+"/"+rec.Name] = rec
+		m[store.ObjectKey(rec.Repo, rec.Type, rec.Name)] = rec
 	}
 
 	segIDs := make([]string, 0, len(bySeg))
@@ -378,8 +418,9 @@ func streamExportSegment(
 		}
 
 		name := format.ObjectNameFromDigest(hdr.Type, hdr.SHA256)
-		key := string(hdr.Type) + "/" + name
-		payloadOffset := offset + int64(format.RSEGHeaderSize)
+		key := store.ObjectKey(hdr.Repo, hdr.Type, name)
+		hdrSize := int64(hdr.HeaderSize())
+		payloadOffset := offset + hdrSize
 
 		rec, want := needed[key]
 		if want && rec.PayloadOffset == payloadOffset && uint64(rec.Size) == hdr.PayloadLen && rec.SHA256 == hdr.SHA256 {
@@ -399,7 +440,7 @@ func streamExportSegment(
 			}
 		}
 
-		offset += int64(format.RSEGHeaderSize) + int64(hdr.PayloadLen)
+		offset += hdrSize + int64(hdr.PayloadLen)
 	}
 
 	if len(needed) > 0 {
@@ -411,6 +452,7 @@ func streamExportSegment(
 func exportFromRawSegments(
 	ctx context.Context,
 	destDir string,
+	targetRepo string,
 	dataRemote remote.RemoteStore,
 	logger *slog.Logger,
 ) (ExportReport, error) {
@@ -476,6 +518,20 @@ func exportFromRawSegments(
 			}
 
 			name := format.ObjectNameFromDigest(hdr.Type, hdr.SHA256)
+			hdrSize := int64(hdr.HeaderSize())
+			if hdr.Repo != targetRepo {
+				if _, err := io.CopyN(io.Discard, rc, int64(hdr.PayloadLen)); err != nil {
+					if ctx.Err() != nil {
+						_ = rc.Close()
+						return report, ctx.Err()
+					}
+					logger.Warn("truncated skipped-repo payload during raw export", "seg_id", segID, "repo", hdr.Repo, "err", err)
+					report.Warnings++
+					break
+				}
+				offset += hdrSize + int64(hdr.PayloadLen)
+				continue
+			}
 			key := string(hdr.Type) + "/" + name
 			dstPath, err := exportObjectPath(destDir, hdr.Type, name)
 			if err != nil {
@@ -493,7 +549,7 @@ func exportFromRawSegments(
 					report.Warnings++
 					break
 				}
-				offset += int64(format.RSEGHeaderSize) + int64(hdr.PayloadLen)
+				offset += hdrSize + int64(hdr.PayloadLen)
 				continue
 			}
 
@@ -518,7 +574,7 @@ func exportFromRawSegments(
 				report.BytesExported += int64(hdr.PayloadLen)
 			}
 			exported[key] = int64(hdr.PayloadLen)
-			offset += int64(format.RSEGHeaderSize) + int64(hdr.PayloadLen)
+			offset += hdrSize + int64(hdr.PayloadLen)
 		}
 		_ = rc.Close()
 	}

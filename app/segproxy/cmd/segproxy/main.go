@@ -497,7 +497,7 @@ func buildAdminMux(
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		count, err := st.Undelete(r.Context(), sinceUnix, types)
+		count, err := st.Undelete(r.Context(), nil, sinceUnix, types)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -749,7 +749,7 @@ func runUndelete(args []string) int {
 	}
 	defer func() { _ = st.Close() }()
 
-	revived, err := st.Undelete(ctx, sinceUnix, types)
+	revived, err := st.Undelete(ctx, nil, sinceUnix, types)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "undelete failed: %v\n", err)
 		return 1

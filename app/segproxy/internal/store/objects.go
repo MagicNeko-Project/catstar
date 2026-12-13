@@ -11,6 +11,7 @@ import (
 
 // ObjectRecord mirrors a row in the objects table.
 type ObjectRecord struct {
+	Repo          string
 	Type          format.ObjectType
 	Name          string
 	Size          int64
@@ -68,7 +69,10 @@ type DeleteResult struct {
 }
 
 // UpsertStagedObject inserts or updates an ingested object atomically.
-func (s *Store) UpsertStagedObject(ctx context.Context, objType format.ObjectType, name string, size int64, sha [32]byte, stagingName string, nowUnix int64) (UpsertResult, error) {
+func (s *Store) UpsertStagedObject(ctx context.Context, repo string, objType format.ObjectType, name string, size int64, sha [32]byte, stagingName string, nowUnix int64) (UpsertResult, error) {
+	if err := format.ValidateRepoName(repo); err != nil {
+		return UpsertResult{}, err
+	}
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
 		return UpsertResult{}, err
@@ -89,7 +93,7 @@ func (s *Store) UpsertStagedObject(ctx context.Context, objType format.ObjectTyp
 		SELECT o.sha256, o.size, o.live_state, o.sync_state, o.gen, o.staging_name, o.seg_id, s.state
 		FROM objects o
 		LEFT JOIN segments s ON s.seg_id = o.seg_id
-		WHERE o.type = ? AND o.name = ?`, string(objType), name).
+		WHERE o.repo = ? AND o.type = ? AND o.name = ?`, repo, string(objType), name).
 		Scan(&existingSHA, &existingSize, &liveState, &syncState, &gen, &prevStagingName, &segID, &segState)
 
 	pinned := 0
@@ -99,9 +103,9 @@ func (s *Store) UpsertStagedObject(ctx context.Context, objType format.ObjectTyp
 
 	if errors.Is(err, sql.ErrNoRows) {
 		_, err = tx.ExecContext(ctx, `
-			INSERT INTO objects (type, name, size, sha256, live_state, sync_state, gen, staging_name, pinned_local, created_at)
-			VALUES (?, ?, ?, ?, 'ACTIVE', 'STAGED', 1, ?, ?, ?)`,
-			string(objType), name, size, sha[:], stagingName, pinned, nowUnix)
+			INSERT INTO objects (repo, type, name, size, sha256, live_state, sync_state, gen, staging_name, pinned_local, created_at)
+			VALUES (?, ?, ?, ?, ?, 'ACTIVE', 'STAGED', 1, ?, ?, ?)`,
+			repo, string(objType), name, size, sha[:], stagingName, pinned, nowUnix)
 		if err != nil {
 			return UpsertResult{}, err
 		}
@@ -128,7 +132,7 @@ func (s *Store) UpsertStagedObject(ctx context.Context, objType format.ObjectTyp
 		_, err = tx.ExecContext(ctx, `
 			UPDATE objects
 			SET live_state = 'ACTIVE', tombstoned_at = NULL
-			WHERE type = ? AND name = ?`, string(objType), name)
+			WHERE repo = ? AND type = ? AND name = ?`, repo, string(objType), name)
 		if err != nil {
 			return UpsertResult{}, err
 		}
@@ -153,8 +157,8 @@ func (s *Store) UpsertStagedObject(ctx context.Context, objType format.ObjectTyp
 		SET size = ?, sha256 = ?, live_state = 'ACTIVE', sync_state = 'STAGED',
 		    gen = ?, staging_name = ?, seg_id = NULL, payload_offset = NULL,
 		    pinned_local = ?, created_at = ?, tombstoned_at = NULL
-		WHERE type = ? AND name = ?`,
-		size, sha[:], newGen, stagingName, pinned, nowUnix, string(objType), name)
+		WHERE repo = ? AND type = ? AND name = ?`,
+		size, sha[:], newGen, stagingName, pinned, nowUnix, repo, string(objType), name)
 	if err != nil {
 		return UpsertResult{}, err
 	}
@@ -170,11 +174,11 @@ func (s *Store) UpsertStagedObject(ctx context.Context, objType format.ObjectTyp
 }
 
 // LookupActiveObject fetches metadata for a non-tombstoned object.
-func (s *Store) LookupActiveObject(ctx context.Context, objType format.ObjectType, name string) (ObjectRecord, bool, error) {
+func (s *Store) LookupActiveObject(ctx context.Context, repo string, objType format.ObjectType, name string) (ObjectRecord, bool, error) {
 	row := s.reader.QueryRowContext(ctx, `
-		SELECT type, name, size, sha256, live_state, sync_state, gen, staging_name, seg_id, payload_offset, pinned_local, created_at, tombstoned_at
+		SELECT repo, type, name, size, sha256, live_state, sync_state, gen, staging_name, seg_id, payload_offset, pinned_local, created_at, tombstoned_at
 		FROM objects
-		WHERE type = ? AND name = ? AND live_state = 'ACTIVE'`, string(objType), name)
+		WHERE repo = ? AND type = ? AND name = ? AND live_state = 'ACTIVE'`, repo, string(objType), name)
 	rec, err := scanObjectRow(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ObjectRecord{}, false, nil
@@ -186,11 +190,11 @@ func (s *Store) LookupActiveObject(ctx context.Context, objType format.ObjectTyp
 }
 
 // LookupObjectAnyState fetches an object regardless of live_state (for recovery/cleanup).
-func (s *Store) LookupObjectAnyState(ctx context.Context, objType format.ObjectType, name string) (ObjectRecord, bool, error) {
+func (s *Store) LookupObjectAnyState(ctx context.Context, repo string, objType format.ObjectType, name string) (ObjectRecord, bool, error) {
 	row := s.reader.QueryRowContext(ctx, `
-		SELECT type, name, size, sha256, live_state, sync_state, gen, staging_name, seg_id, payload_offset, pinned_local, created_at, tombstoned_at
+		SELECT repo, type, name, size, sha256, live_state, sync_state, gen, staging_name, seg_id, payload_offset, pinned_local, created_at, tombstoned_at
 		FROM objects
-		WHERE type = ? AND name = ?`, string(objType), name)
+		WHERE repo = ? AND type = ? AND name = ?`, repo, string(objType), name)
 	rec, err := scanObjectRow(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ObjectRecord{}, false, nil
@@ -213,7 +217,7 @@ func scanObjectRow(r rowScanner) (ObjectRecord, error) {
 		rec           ObjectRecord
 	)
 	err := r.Scan(
-		&typeStr, &rec.Name, &rec.Size, &shaSlice,
+		&rec.Repo, &typeStr, &rec.Name, &rec.Size, &shaSlice,
 		&rec.LiveState, &rec.SyncState, &rec.Gen,
 		&stagingName, &segID, &payloadOffset,
 		&pinnedInt, &rec.CreatedAt, &tombstonedAt,
@@ -222,7 +226,7 @@ func scanObjectRow(r rowScanner) (ObjectRecord, error) {
 		return ObjectRecord{}, err
 	}
 	if len(shaSlice) != 32 {
-		return ObjectRecord{}, fmt.Errorf("corrupt sha256 length %d for %s/%s", len(shaSlice), typeStr, rec.Name)
+		return ObjectRecord{}, fmt.Errorf("corrupt sha256 length %d for %s/%s/%s", len(shaSlice), rec.Repo, typeStr, rec.Name)
 	}
 	rec.Type = format.ObjectType(typeStr)
 	copy(rec.SHA256[:], shaSlice)
@@ -235,12 +239,12 @@ func scanObjectRow(r rowScanner) (ObjectRecord, error) {
 	return rec, nil
 }
 
-// ListActiveObjects streams active (name, size) entries for objType to fn.
-func (s *Store) ListActiveObjects(ctx context.Context, objType format.ObjectType, fn func(ListItem) error) error {
+// ListActiveObjects streams active (name, size) entries for repo and objType to fn.
+func (s *Store) ListActiveObjects(ctx context.Context, repo string, objType format.ObjectType, fn func(ListItem) error) error {
 	rows, err := s.reader.QueryContext(ctx, `
 		SELECT name, size FROM objects
-		WHERE type = ? AND live_state = 'ACTIVE'
-		ORDER BY name ASC`, string(objType))
+		WHERE repo = ? AND type = ? AND live_state = 'ACTIVE'
+		ORDER BY name ASC`, repo, string(objType))
 	if err != nil {
 		return err
 	}
@@ -259,7 +263,7 @@ func (s *Store) ListActiveObjects(ctx context.Context, objType format.ObjectType
 }
 
 // DeleteObject removes a staged data object or marks an uploaded/metadata object TOMBSTONED.
-func (s *Store) DeleteObject(ctx context.Context, objType format.ObjectType, name string, nowUnix int64) (DeleteResult, error) {
+func (s *Store) DeleteObject(ctx context.Context, repo string, objType format.ObjectType, name string, nowUnix int64) (DeleteResult, error) {
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
 		return DeleteResult{}, err
@@ -274,7 +278,7 @@ func (s *Store) DeleteObject(ctx context.Context, objType format.ObjectType, nam
 	)
 	err = tx.QueryRowContext(ctx, `
 		SELECT size, live_state, sync_state, staging_name
-		FROM objects WHERE type = ? AND name = ?`, string(objType), name).
+		FROM objects WHERE repo = ? AND type = ? AND name = ?`, repo, string(objType), name).
 		Scan(&size, &liveState, &syncState, &stagingName)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && liveState == "TOMBSTONED") {
 		return DeleteResult{Outcome: DeleteNoop}, nil
@@ -284,7 +288,7 @@ func (s *Store) DeleteObject(ctx context.Context, objType format.ObjectType, nam
 	}
 
 	if objType == format.TypeData && syncState == "STAGED" {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM objects WHERE type = ? AND name = ? AND sync_state = 'STAGED'`, string(objType), name); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM objects WHERE repo = ? AND type = ? AND name = ? AND sync_state = 'STAGED'`, repo, string(objType), name); err != nil {
 			return DeleteResult{}, err
 		}
 		if err := tx.Commit(); err != nil {
@@ -300,7 +304,7 @@ func (s *Store) DeleteObject(ctx context.Context, objType format.ObjectType, nam
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE objects
 		SET live_state = 'TOMBSTONED', tombstoned_at = ?
-		WHERE type = ? AND name = ?`, nowUnix, string(objType), name); err != nil {
+		WHERE repo = ? AND type = ? AND name = ?`, nowUnix, repo, string(objType), name); err != nil {
 		return DeleteResult{}, err
 	}
 	if _, err := tx.ExecContext(ctx, bumpMetaDirtySQL); err != nil {
@@ -321,13 +325,13 @@ func (s *Store) StagedAndFlushingDataBytes(ctx context.Context) (int64, error) {
 	return total.Int64, err
 }
 
-// StagedStats returns total bytes (including 48B headers), oldest created_at, and whether metadata is staged.
+// StagedStats returns total segment wire bytes (including headers), oldest created_at, and whether metadata is staged.
 func (s *Store) StagedStats(ctx context.Context) (totalSegBytes int64, oldestCreatedAt int64, hasAny bool, hasMeta bool, err error) {
 	var oldest sql.NullInt64
 	var count, metaCount int64
 	err = s.reader.QueryRowContext(ctx, `
 		SELECT
-			COALESCE(SUM(size + 48), 0),
+			COALESCE(SUM(size + 48 + CASE WHEN repo != '' THEN 2 + LENGTH(repo) ELSE 0 END), 0),
 			MIN(created_at),
 			COUNT(*),
 			COALESCE(SUM(CASE WHEN type != 'data' THEN 1 ELSE 0 END), 0)
@@ -360,7 +364,7 @@ func (s *Store) ActiveStagingNames(ctx context.Context) (map[string]struct{}, er
 // ActivePinnedObjects returns all ACTIVE pinned metadata objects (config, keys, snapshots, index).
 func (s *Store) ActivePinnedObjects(ctx context.Context) ([]ObjectRecord, error) {
 	rows, err := s.reader.QueryContext(ctx, `
-		SELECT type, name, size, sha256, live_state, sync_state, gen, staging_name, seg_id, payload_offset, pinned_local, created_at, tombstoned_at
+		SELECT repo, type, name, size, sha256, live_state, sync_state, gen, staging_name, seg_id, payload_offset, pinned_local, created_at, tombstoned_at
 		FROM objects
 		WHERE pinned_local = 1 AND live_state = 'ACTIVE'
 		ORDER BY seg_id ASC, payload_offset ASC`)
@@ -380,12 +384,23 @@ func (s *Store) ActivePinnedObjects(ctx context.Context) ([]ObjectRecord, error)
 	return out, rows.Err()
 }
 
-// ActiveRemoteObjects returns all ACTIVE objects with sync_state = 'REMOTE'.
-func (s *Store) ActiveRemoteObjects(ctx context.Context) ([]ObjectRecord, error) {
-	rows, err := s.reader.QueryContext(ctx, `
-		SELECT type, name, size, sha256, live_state, sync_state, gen, staging_name, seg_id, payload_offset, pinned_local, created_at, tombstoned_at
-		FROM objects
-		WHERE live_state = 'ACTIVE' AND sync_state = 'REMOTE'`)
+// ActiveRemoteObjects returns ACTIVE REMOTE objects, filtered to repo when non-nil.
+func (s *Store) ActiveRemoteObjects(ctx context.Context, repo *string) ([]ObjectRecord, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if repo == nil {
+		rows, err = s.reader.QueryContext(ctx, `
+			SELECT repo, type, name, size, sha256, live_state, sync_state, gen, staging_name, seg_id, payload_offset, pinned_local, created_at, tombstoned_at
+			FROM objects
+			WHERE live_state = 'ACTIVE' AND sync_state = 'REMOTE'`)
+	} else {
+		rows, err = s.reader.QueryContext(ctx, `
+			SELECT repo, type, name, size, sha256, live_state, sync_state, gen, staging_name, seg_id, payload_offset, pinned_local, created_at, tombstoned_at
+			FROM objects
+			WHERE repo = ? AND live_state = 'ACTIVE' AND sync_state = 'REMOTE'`, *repo)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -402,12 +417,23 @@ func (s *Store) ActiveRemoteObjects(ctx context.Context) ([]ObjectRecord, error)
 	return out, rows.Err()
 }
 
-// ActiveAllObjects returns all ACTIVE objects regardless of sync_state.
-func (s *Store) ActiveAllObjects(ctx context.Context) ([]ObjectRecord, error) {
-	rows, err := s.reader.QueryContext(ctx, `
-		SELECT type, name, size, sha256, live_state, sync_state, gen, staging_name, seg_id, payload_offset, pinned_local, created_at, tombstoned_at
-		FROM objects
-		WHERE live_state = 'ACTIVE'`)
+// ActiveAllObjects returns ACTIVE objects regardless of sync_state, filtered to repo when non-nil.
+func (s *Store) ActiveAllObjects(ctx context.Context, repo *string) ([]ObjectRecord, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if repo == nil {
+		rows, err = s.reader.QueryContext(ctx, `
+			SELECT repo, type, name, size, sha256, live_state, sync_state, gen, staging_name, seg_id, payload_offset, pinned_local, created_at, tombstoned_at
+			FROM objects
+			WHERE live_state = 'ACTIVE'`)
+	} else {
+		rows, err = s.reader.QueryContext(ctx, `
+			SELECT repo, type, name, size, sha256, live_state, sync_state, gen, staging_name, seg_id, payload_offset, pinned_local, created_at, tombstoned_at
+			FROM objects
+			WHERE repo = ? AND live_state = 'ACTIVE'`, *repo)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -425,29 +451,35 @@ func (s *Store) ActiveAllObjects(ctx context.Context) ([]ObjectRecord, error) {
 }
 
 // Undelete revives TOMBSTONED objects tombstoned at or after sinceUnix whose backing segment (if any) is ACTIVE.
-// If types is empty, all object types are eligible.
-func (s *Store) Undelete(ctx context.Context, sinceUnix int64, types []format.ObjectType) (int64, error) {
+// If repo is non-nil, only objects in *repo are eligible. If types is empty, all object types are eligible.
+func (s *Store) Undelete(ctx context.Context, repo *string, sinceUnix int64, types []format.ObjectType) (int64, error) {
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	const baseCondition = `
+	baseCondition := `
 		live_state = 'TOMBSTONED'
 		AND tombstoned_at >= ?
 		AND (seg_id IS NULL OR EXISTS (SELECT 1 FROM segments s WHERE s.seg_id = objects.seg_id AND s.state = 'ACTIVE'))`
+	baseArgs := []any{sinceUnix}
+	if repo != nil {
+		baseCondition += ` AND repo = ?`
+		baseArgs = append(baseArgs, *repo)
+	}
 
 	var count int64
 	if len(types) == 0 {
-		res, err := tx.ExecContext(ctx, `UPDATE objects SET live_state = 'ACTIVE', tombstoned_at = NULL WHERE `+baseCondition, sinceUnix)
+		res, err := tx.ExecContext(ctx, `UPDATE objects SET live_state = 'ACTIVE', tombstoned_at = NULL WHERE `+baseCondition, baseArgs...)
 		if err != nil {
 			return 0, err
 		}
 		count, _ = res.RowsAffected()
 	} else {
 		for _, t := range types {
-			res, err := tx.ExecContext(ctx, `UPDATE objects SET live_state = 'ACTIVE', tombstoned_at = NULL WHERE `+baseCondition+` AND type = ?`, sinceUnix, string(t))
+			args := append(append([]any(nil), baseArgs...), string(t))
+			res, err := tx.ExecContext(ctx, `UPDATE objects SET live_state = 'ACTIVE', tombstoned_at = NULL WHERE `+baseCondition+` AND type = ?`, args...)
 			if err != nil {
 				return 0, err
 			}

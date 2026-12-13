@@ -191,7 +191,7 @@ func (c *Compactor) CompactOnce(ctx context.Context) error {
 
 	for _, ref := range purged {
 		if ref.PinnedLocal {
-			_ = os.Remove(c.store.MetaPath(ref.Type, ref.Name))
+			_ = os.Remove(c.store.MetaPath(ref.Repo, ref.Type, ref.Name))
 		}
 		if ref.StagingName != "" {
 			_ = os.Remove(c.store.StagingPath(ref.StagingName))
@@ -339,7 +339,7 @@ func (c *Compactor) repackCandidates(ctx context.Context, candidates []store.Com
 					return fmt.Errorf("read RSEG header in %s: %w", cand.SegID, err)
 				}
 				name := format.ObjectNameFromDigest(hdr.Type, hdr.SHA256)
-				key := string(hdr.Type) + "/" + name
+				key := store.ObjectKey(hdr.Repo, hdr.Type, name)
 				_, keep := retained[key]
 
 				if !keep {
@@ -349,7 +349,11 @@ func (c *Compactor) repackCandidates(ctx context.Context, candidates []store.Com
 					continue
 				}
 
-				recTotal := int64(format.RSEGHeaderSize) + int64(hdr.PayloadLen)
+				hdrBytes, err := hdr.EncodeBytes()
+				if err != nil {
+					return err
+				}
+				recTotal := int64(len(hdrBytes)) + int64(hdr.PayloadLen)
 				if currOut != nil && currOut.size > 0 && currOut.size+recTotal > c.segmentMaxSize {
 					if err := flushCurrOut(); err != nil {
 						return err
@@ -361,20 +365,17 @@ func (c *Compactor) repackCandidates(ctx context.Context, candidates []store.Com
 					}
 				}
 
-				hdrBytes, err := hdr.Encode()
-				if err != nil {
+				if _, err := currOut.file.Write(hdrBytes); err != nil {
 					return err
 				}
-				if _, err := currOut.file.Write(hdrBytes[:]); err != nil {
-					return err
-				}
-				payloadOffset := currOut.size + int64(format.RSEGHeaderSize)
+				payloadOffset := currOut.size + int64(len(hdrBytes))
 				if err := copyAndVerifyPayload(currOut.file, rc, hdr.PayloadLen, hdr.SHA256); err != nil {
 					return fmt.Errorf("copy/verify retained payload %s in %s: %w", key, cand.SegID, err)
 				}
 				currOut.size += recTotal
 
 				moves = append(moves, store.CompactMove{
+					Repo:             hdr.Repo,
 					Type:             hdr.Type,
 					Name:             name,
 					OldSegID:         cand.SegID,

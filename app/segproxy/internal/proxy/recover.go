@@ -40,7 +40,7 @@ func StartupRecover(
 	purgeTempFiles(st.TmpDir(), false)
 	purgeTempFiles(st.StagingDir(), true)
 	purgeTempFiles(st.CacheDir(), true)
-	purgeTempFiles(st.LocksDir(), true)
+	purgeMetaTempFiles(st.LocksDir(""))
 	purgeMetaTempFiles(filepath.Join(st.DataDir(), "meta"))
 
 	reverted, err := st.RevertAllFlushing(ctx)
@@ -136,9 +136,9 @@ func reconcileOrphanStagingFiles(ctx context.Context, st *store.Store, cacheMgr 
 		// File in staging/ is not referenced by any STAGED/FLUSHING row.
 		// Check if it was just committed to REMOTE right before crash.
 		stagingPath := st.StagingPath(name)
-		objType, objName, parsed := parseStagingFilename(name)
+		repo, objType, objName, parsed := parseStagingFilename(name)
 		if parsed {
-			rec, found, lerr := st.LookupObjectAnyState(ctx, objType, objName)
+			rec, found, lerr := st.LookupObjectAnyState(ctx, repo, objType, objName)
 			if lerr != nil {
 				return fmt.Errorf("lookup unreferenced staging file %s: %w", name, lerr)
 			}
@@ -153,7 +153,7 @@ func reconcileOrphanStagingFiles(ctx context.Context, st *store.Store, cacheMgr 
 						}
 					}
 				} else if format.IsPinnedMetadata(objType) && rec.LiveState == "ACTIVE" {
-					metaPath := st.MetaPath(objType, objName)
+					metaPath := st.MetaPath(repo, objType, objName)
 					if _, serr := os.Stat(metaPath); errors.Is(serr, os.ErrNotExist) {
 						_ = linkMetaFile(stagingPath, metaPath)
 					}
@@ -166,21 +166,38 @@ func reconcileOrphanStagingFiles(ctx context.Context, st *store.Store, cacheMgr 
 	return nil
 }
 
-func parseStagingFilename(stagingName string) (format.ObjectType, string, bool) {
-	dash := strings.IndexByte(stagingName, '-')
+func formatStagingFilename(repo string, objType format.ObjectType, name string) string {
+	base := fmt.Sprintf("%s-%s.%s", objType, name, format.NewULID())
+	if repo == "" {
+		return base
+	}
+	return strings.ReplaceAll(repo, "/", "@") + "~" + base
+}
+
+func parseStagingFilename(stagingName string) (string, format.ObjectType, string, bool) {
+	var repo string
+	restName := stagingName
+	if tilde := strings.IndexByte(stagingName, '~'); tilde > 0 {
+		repo = strings.ReplaceAll(stagingName[:tilde], "@", "/")
+		if err := format.ValidateRepoName(repo); err != nil {
+			return "", "", "", false
+		}
+		restName = stagingName[tilde+1:]
+	}
+	dash := strings.IndexByte(restName, '-')
 	if dash <= 0 {
-		return "", "", false
+		return "", "", "", false
 	}
-	objType, err := format.ParseObjectType(stagingName[:dash])
+	objType, err := format.ParseObjectType(restName[:dash])
 	if err != nil {
-		return "", "", false
+		return "", "", "", false
 	}
-	rest := stagingName[dash+1:]
+	rest := restName[dash+1:]
 	dot := strings.IndexByte(rest, '.')
 	if dot <= 0 {
-		return "", "", false
+		return "", "", "", false
 	}
-	return objType, rest[:dot], true
+	return repo, objType, rest[:dot], true
 }
 
 type fenceCheckResult struct {
@@ -334,7 +351,7 @@ func hydrateMissingPinnedMeta(ctx context.Context, st *store.Store, dataRemote r
 		return err
 	}
 	for _, rec := range pinned {
-		metaPath := st.MetaPath(rec.Type, rec.Name)
+		metaPath := st.MetaPath(rec.Repo, rec.Type, rec.Name)
 		if _, err := os.Stat(metaPath); err == nil {
 			continue
 		}
@@ -667,10 +684,6 @@ func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) error {
 		}
 	}
 
-	if err := st.SetRepoInitialized(ctx); err != nil {
-		return err
-	}
-
 	// Ensure meta_seq stays ahead of any surviving remote meta-* entries.
 	var maxRemoteSeq uint64
 	if parsed := ParseMetaEntries(metaEntries); len(parsed) > 0 {
@@ -738,13 +751,14 @@ func scanAndApplySegment(ctx context.Context, st *store.Store, dataRemote remote
 		}
 
 		name := format.ObjectNameFromDigest(hdr.Type, hdr.SHA256)
-		payloadOffset := offset + int64(format.RSEGHeaderSize)
+		hdrSize := int64(hdr.HeaderSize())
+		payloadOffset := offset + hdrSize
 
 		var dst io.Writer = io.Discard
 		var tmpMeta string
 		var metaFile *os.File
 		if writePinnedMeta && format.IsPinnedMetadata(hdr.Type) {
-			metaPath := st.MetaPath(hdr.Type, name)
+			metaPath := st.MetaPath(hdr.Repo, hdr.Type, name)
 			if merr := os.MkdirAll(filepath.Dir(metaPath), 0o750); merr != nil {
 				return nil, merr
 			}
@@ -764,7 +778,7 @@ func scanAndApplySegment(ctx context.Context, st *store.Store, dataRemote remote
 			}
 			_ = metaFile.Close()
 			if verifyErr == nil {
-				if rerr := os.Rename(tmpMeta, st.MetaPath(hdr.Type, name)); rerr != nil {
+				if rerr := os.Rename(tmpMeta, st.MetaPath(hdr.Repo, hdr.Type, name)); rerr != nil {
 					_ = os.Remove(tmpMeta)
 					return nil, rerr
 				}
@@ -782,13 +796,14 @@ func scanAndApplySegment(ctx context.Context, st *store.Store, dataRemote remote
 		}
 
 		items = append(items, store.RecoveredSegmentObject{
+			Repo:          hdr.Repo,
 			Type:          hdr.Type,
 			Name:          name,
 			Size:          int64(hdr.PayloadLen),
 			SHA256:        hdr.SHA256,
 			PayloadOffset: payloadOffset,
 		})
-		offset += int64(format.RSEGHeaderSize) + int64(hdr.PayloadLen)
+		offset += hdrSize + int64(hdr.PayloadLen)
 	}
 
 	if len(items) > 0 {
@@ -886,7 +901,7 @@ func Verify(ctx context.Context, cfg VerifyConfig) (VerifyReport, error) {
 
 	// Sample ACTIVE REMOTE objects directly from dataRemote bypassing local cache.
 	if cfg.SampleCount > 0 || cfg.SamplePercent > 0 {
-		objs, err := cfg.Store.ActiveRemoteObjects(ctx)
+		objs, err := cfg.Store.ActiveRemoteObjects(ctx, nil)
 		if err != nil {
 			return report, err
 		}

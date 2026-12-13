@@ -274,9 +274,9 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request, objType for
 
 	var err error
 	if objType == format.TypeLocks {
-		err = h.listLocks(writeItem)
+		err = h.listLocks("", writeItem)
 	} else {
-		err = h.store.ListActiveObjects(r.Context(), objType, writeItem)
+		err = h.store.ListActiveObjects(r.Context(), "", objType, writeItem)
 	}
 	if err != nil {
 		// Headers were not flushed unless bw overflowed; log error if mid-stream.
@@ -292,8 +292,11 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request, objType for
 	_ = bw.Flush()
 }
 
-func (h *Handler) listLocks(fn func(store.ListItem) error) error {
-	entries, err := os.ReadDir(h.store.LocksDir())
+func (h *Handler) listLocks(repo string, fn func(store.ListItem) error) error {
+	entries, err := os.ReadDir(h.store.LocksDir(repo))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -313,7 +316,7 @@ func (h *Handler) listLocks(fn func(store.ListItem) error) error {
 }
 
 func (h *Handler) handleHeadLock(w http.ResponseWriter, _ *http.Request, name string) {
-	info, err := os.Stat(filepath.Join(h.store.LocksDir(), name))
+	info, err := os.Stat(filepath.Join(h.store.LocksDir(""), name))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			httpError(w, http.StatusNotFound)
@@ -328,7 +331,7 @@ func (h *Handler) handleHeadLock(w http.ResponseWriter, _ *http.Request, name st
 }
 
 func (h *Handler) handleGetLock(w http.ResponseWriter, r *http.Request, name string) {
-	f, err := os.Open(filepath.Join(h.store.LocksDir(), name))
+	f, err := os.Open(filepath.Join(h.store.LocksDir(""), name))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			httpError(w, http.StatusNotFound)
@@ -342,13 +345,14 @@ func (h *Handler) handleGetLock(w http.ResponseWriter, r *http.Request, name str
 }
 
 func (h *Handler) handlePostLock(w http.ResponseWriter, r *http.Request, name string) {
-	lockPath := filepath.Join(h.store.LocksDir(), name)
+	locksDir := h.store.LocksDir("")
+	lockPath := filepath.Join(locksDir, name)
 	if _, err := os.Stat(lockPath); err == nil {
 		httpError(w, http.StatusForbidden)
 		return
 	}
 
-	tmpPath := filepath.Join(h.store.LocksDir(), ".tmp-"+format.NewULID())
+	tmpPath := filepath.Join(locksDir, ".tmp-"+format.NewULID())
 	defer func() { _ = os.Remove(tmpPath) }()
 	if _, _, err := writeVerifiedTempFile(tmpPath, r.Body, name, true); err != nil {
 		h.writeUploadError(w, err)
@@ -368,7 +372,7 @@ func (h *Handler) handlePostLock(w http.ResponseWriter, r *http.Request, name st
 }
 
 func (h *Handler) handleDeleteLock(w http.ResponseWriter, _ *http.Request, name string) {
-	err := os.Remove(filepath.Join(h.store.LocksDir(), name))
+	err := os.Remove(filepath.Join(h.store.LocksDir(""), name))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		h.internalErr(w, "remove lock", err)
 		return
@@ -377,7 +381,7 @@ func (h *Handler) handleDeleteLock(w http.ResponseWriter, _ *http.Request, name 
 }
 
 func (h *Handler) handleHead(w http.ResponseWriter, r *http.Request, objType format.ObjectType, name string) {
-	rec, ok, err := h.store.LookupActiveObject(r.Context(), objType, name)
+	rec, ok, err := h.store.LookupActiveObject(r.Context(), "", objType, name)
 	if err != nil {
 		h.internalErr(w, "lookup object", err)
 		return
@@ -437,7 +441,7 @@ func (h *Handler) handlePost(w http.ResponseWriter, r *http.Request, objType for
 		return
 	}
 
-	stagingName := fmt.Sprintf("%s-%s.%s", objType, name, format.NewULID())
+	stagingName := formatStagingFilename("", objType, name)
 	stagingPath := h.store.StagingPath(stagingName)
 	if err := os.Rename(tmpPath, stagingPath); err != nil {
 		_ = os.Remove(tmpPath)
@@ -447,7 +451,7 @@ func (h *Handler) handlePost(w http.ResponseWriter, r *http.Request, objType for
 	}
 
 	nowUnix := time.Now().Unix()
-	upRes, err := h.store.UpsertStagedObject(r.Context(), objType, name, size, digest, stagingName, nowUnix)
+	upRes, err := h.store.UpsertStagedObject(r.Context(), "", objType, name, size, digest, stagingName, nowUnix)
 	if err != nil {
 		_ = os.Remove(stagingPath)
 		releaseReserved()
@@ -477,7 +481,7 @@ func (h *Handler) handlePost(w http.ResponseWriter, r *http.Request, objType for
 			}
 		}
 		if format.IsPinnedMetadata(objType) {
-			if err := linkMetaFile(stagingPath, h.store.MetaPath(objType, name)); err != nil {
+			if err := linkMetaFile(stagingPath, h.store.MetaPath("", objType, name)); err != nil {
 				h.logger.Warn("failed to hardlink pinned meta file", "type", objType, "name", name, "err", err)
 			}
 		}
@@ -499,7 +503,7 @@ func (h *Handler) handleGet(w http.ResponseWriter, r *http.Request, objType form
 	ctx := r.Context()
 
 	for attempt := 0; attempt < maxSegmentLookupTrials; attempt++ {
-		rec, ok, err := h.store.LookupActiveObject(ctx, objType, name)
+		rec, ok, err := h.store.LookupActiveObject(ctx, "", objType, name)
 		if err != nil {
 			h.internalErr(w, "lookup object", err)
 			return
@@ -511,7 +515,7 @@ func (h *Handler) handleGet(w http.ResponseWriter, r *http.Request, objType form
 
 		// 1. Check local storage paths first.
 		if rec.PinnedLocal {
-			metaPath := h.store.MetaPath(objType, name)
+			metaPath := h.store.MetaPath("", objType, name)
 			if f, err := os.Open(metaPath); err == nil {
 				defer func() { _ = f.Close() }()
 				http.ServeContent(w, r, "", time.Unix(0, 0), f)
@@ -578,11 +582,12 @@ func (h *Handler) serveRemoteObject(w http.ResponseWriter, r *http.Request, rec 
 	defer h.pins.Release(rec.SegID)
 
 	if rec.PinnedLocal {
-		if err := h.fetchRemoteToFile(rec, h.store.MetaPath(rec.Type, rec.Name), false); err != nil {
+		metaPath := h.store.MetaPath(rec.Repo, rec.Type, rec.Name)
+		if err := h.fetchRemoteToFile(rec, metaPath, false); err != nil {
 			h.internalErr(w, "hydrate meta object", err)
 			return
 		}
-		f, err := os.Open(h.store.MetaPath(rec.Type, rec.Name))
+		f, err := os.Open(metaPath)
 		if err != nil {
 			h.internalErr(w, "open hydrated meta object", err)
 			return
@@ -618,6 +623,9 @@ const remoteFetchTimeout = 10 * time.Minute
 
 func (h *Handler) fetchRemoteToFile(rec store.ObjectRecord, destPath string, addToCache bool) error {
 	sfKey := string(rec.Type) + "/" + rec.Name
+	if !addToCache {
+		sfKey = store.ObjectKey(rec.Repo, rec.Type, rec.Name)
+	}
 	_, err, _ := h.sf.Do(sfKey, func() (any, error) {
 		if _, statErr := os.Stat(destPath); statErr == nil {
 			if addToCache {
@@ -800,7 +808,7 @@ func parseSingleRange(header string, size int64) (start, end int64, ok bool) {
 }
 
 func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request, objType format.ObjectType, name string) {
-	res, err := h.store.DeleteObject(r.Context(), objType, name, time.Now().Unix())
+	res, err := h.store.DeleteObject(r.Context(), "", objType, name, time.Now().Unix())
 	if err != nil {
 		h.internalErr(w, "delete object", err)
 		return

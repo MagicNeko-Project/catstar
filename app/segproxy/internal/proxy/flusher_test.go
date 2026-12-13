@@ -58,10 +58,14 @@ func (m *fullMemRemote) List(_ context.Context, dir string) ([]remote.RemoteEntr
 }
 
 func stageTestObject(t *testing.T, st *store.Store, sb *StagingBudget, objType format.ObjectType, data []byte) string {
+	return stageTestObjectForRepo(t, st, sb, "", objType, data)
+}
+
+func stageTestObjectForRepo(t *testing.T, st *store.Store, sb *StagingBudget, repo string, objType format.ObjectType, data []byte) string {
 	t.Helper()
 	sum := sha256.Sum256(data)
 	name := format.ObjectNameFromDigest(objType, sum)
-	stagingName := string(objType) + "-" + name + "." + format.NewULID()
+	stagingName := formatStagingFilename(repo, objType, name)
 	if err := os.WriteFile(st.StagingPath(stagingName), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -70,12 +74,12 @@ func stageTestObject(t *testing.T, st *store.Store, sb *StagingBudget, objType f
 			t.Fatal(err)
 		}
 	}
-	res, err := st.UpsertStagedObject(context.Background(), objType, name, int64(len(data)), sum, stagingName, time.Now().Unix())
+	res, err := st.UpsertStagedObject(context.Background(), repo, objType, name, int64(len(data)), sum, stagingName, time.Now().Unix())
 	if err != nil || res.Status != store.UpsertStaged {
 		t.Fatalf("stageTestObject upsert = %+v err=%v", res, err)
 	}
 	if format.IsPinnedMetadata(objType) {
-		if err := linkMetaFile(st.StagingPath(stagingName), st.MetaPath(objType, name)); err != nil {
+		if err := linkMetaFile(st.StagingPath(stagingName), st.MetaPath(repo, objType, name)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -145,7 +149,7 @@ func TestFlusherRSEGOrderingCachePromotionAndRetry(t *testing.T) {
 	if _, err := os.Stat(st.CachePath(dataName)); err != nil {
 		t.Fatalf("expected data pack in cache/: %v", err)
 	}
-	if _, err := os.Stat(st.MetaPath(format.TypeSnapshots, snapName)); err != nil {
+	if _, err := os.Stat(st.MetaPath("", format.TypeSnapshots, snapName)); err != nil {
 		t.Fatalf("expected snapshot in meta/: %v", err)
 	}
 
@@ -291,7 +295,7 @@ func TestFlusherUnlinksMidflightTombstonedData(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Tombstone while FLUSHING.
-	if _, err := st.DeleteObject(ctx, format.TypeData, dataName, time.Now().Unix()); err != nil {
+	if _, err := st.DeleteObject(ctx, "", format.TypeData, dataName, time.Now().Unix()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := fl.uploadAndCommitBatch(ctx, batch); err != nil {
@@ -328,7 +332,7 @@ func TestFlusherSupersedeWhileFlushingNoBudgetLeak(t *testing.T) {
 	oldStagingPath := st.StagingPath(batch1[0].StagingName)
 
 	// Tombstone while FLUSHING, then re-POST (gen=2).
-	if _, err := st.DeleteObject(ctx, format.TypeData, name, 100); err != nil {
+	if _, err := st.DeleteObject(ctx, "", format.TypeData, name, 100); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(oldStagingPath); err != nil {
@@ -341,7 +345,7 @@ func TestFlusherSupersedeWhileFlushingNoBudgetLeak(t *testing.T) {
 	if err := sb.Reserve(ctx, int64(len(payload)), nil); err != nil {
 		t.Fatal(err)
 	}
-	res2, err := st.UpsertStagedObject(ctx, format.TypeData, name, int64(len(payload)), sum, staging2, 101)
+	res2, err := st.UpsertStagedObject(ctx, "", format.TypeData, name, int64(len(payload)), sum, staging2, 101)
 	if err != nil || res2.Gen != 2 {
 		t.Fatalf("re-POST = %+v err=%v", res2, err)
 	}
@@ -368,7 +372,7 @@ func TestFlusherSupersedeWhileFlushingNoBudgetLeak(t *testing.T) {
 		t.Fatal(err)
 	}
 	oldStaging2 := st.StagingPath(batch2[0].StagingName)
-	if _, err := st.DeleteObject(ctx, format.TypeData, name, 102); err != nil {
+	if _, err := st.DeleteObject(ctx, "", format.TypeData, name, 102); err != nil {
 		t.Fatal(err)
 	}
 	staging3 := "data-" + name + "." + format.NewULID()
@@ -378,7 +382,7 @@ func TestFlusherSupersedeWhileFlushingNoBudgetLeak(t *testing.T) {
 	if err := sb.Reserve(ctx, int64(len(payload)), nil); err != nil {
 		t.Fatal(err)
 	}
-	if res3, err := st.UpsertStagedObject(ctx, format.TypeData, name, int64(len(payload)), sum, staging3, 103); err != nil || res3.Gen != 3 {
+	if res3, err := st.UpsertStagedObject(ctx, "", format.TypeData, name, int64(len(payload)), sum, staging3, 103); err != nil || res3.Gen != 3 {
 		t.Fatalf("gen=3 upsert failed: %+v err=%v", res3, err)
 	}
 	if _, err := fl.uploadAndCommitBatch(ctx, batch2); err != nil {
@@ -500,8 +504,8 @@ func TestSegmentStreamReaderEdgeCases(t *testing.T) {
 	_ = os.WriteFile(f1, nil, 0o600)
 	_ = os.WriteFile(f2, []byte("hello"), 0o600)
 
-	h1, _ := (format.RSEGHeader{Type: format.TypeData, PayloadLen: 0}).Encode()
-	h2, _ := (format.RSEGHeader{Type: format.TypeData, PayloadLen: 5}).Encode()
+	h1, _ := (format.RSEGHeader{Type: format.TypeData, PayloadLen: 0}).EncodeBytes()
+	h2, _ := (format.RSEGHeader{Type: format.TypeData, PayloadLen: 5}).EncodeBytes()
 
 	rd := newSegmentStreamReader([]segmentStreamEntry{
 		{header: h1, stagingPath: f1, size: 0},
@@ -739,7 +743,7 @@ func TestFlusherAutoFlushRespectsMinSegmentSizeAndOversizedIsolation(t *testing.
 	if err != nil || len(segs) != 1 {
 		t.Fatalf("remote segments = %+v (err=%v), want 1 solo oversized segment", segs, err)
 	}
-	overRec, ok, _ := st.LookupActiveObject(ctx, format.TypeData, overName)
+	overRec, ok, _ := st.LookupActiveObject(ctx, "", format.TypeData, overName)
 	if !ok || overRec.SyncState != "REMOTE" {
 		t.Fatalf("oversized object = %+v ok=%v, want REMOTE", overRec, ok)
 	}
@@ -751,7 +755,7 @@ func TestFlusherAutoFlushRespectsMinSegmentSizeAndOversizedIsolation(t *testing.
 		{format.TypeIndex, idxName},
 		{format.TypeSnapshots, snapName},
 	} {
-		rec, ok, _ := st.LookupActiveObject(ctx, tc.typ, tc.name)
+		rec, ok, _ := st.LookupActiveObject(ctx, "", tc.typ, tc.name)
 		if !ok || rec.SyncState != "STAGED" {
 			t.Fatalf("small item %s/%s = %+v ok=%v, want STAGED", tc.typ, tc.name, rec, ok)
 		}
@@ -766,7 +770,7 @@ func TestFlusherAutoFlushRespectsMinSegmentSizeAndOversizedIsolation(t *testing.
 	if len(segs) != 2 {
 		t.Fatalf("expected 2 segments after accumulating >= SegmentSize, got %d", len(segs))
 	}
-	if rec, ok, _ := st.LookupActiveObject(ctx, format.TypeSnapshots, snapName); !ok || rec.SyncState != "REMOTE" {
+	if rec, ok, _ := st.LookupActiveObject(ctx, "", format.TypeSnapshots, snapName); !ok || rec.SyncState != "REMOTE" {
 		t.Fatalf("snapshot state = %+v ok=%v, want REMOTE", rec, ok)
 	}
 }
@@ -805,10 +809,10 @@ func TestFlusherExpiredAgeForcesRemainingSmallObjectsWhenOversizedPresent(t *tes
 	if err := fl.flushIfTriggered(ctx, true); err != nil {
 		t.Fatalf("idle flushIfTriggered failed: %v", err)
 	}
-	if rec, ok, _ := st.LookupActiveObject(ctx, format.TypeData, smallName); !ok || rec.SyncState != "REMOTE" {
+	if rec, ok, _ := st.LookupActiveObject(ctx, "", format.TypeData, smallName); !ok || rec.SyncState != "REMOTE" {
 		t.Fatalf("smallName = %+v ok=%v, want REMOTE", rec, ok)
 	}
-	if rec, ok, _ := st.LookupActiveObject(ctx, format.TypeData, overName); !ok || rec.SyncState != "REMOTE" {
+	if rec, ok, _ := st.LookupActiveObject(ctx, "", format.TypeData, overName); !ok || rec.SyncState != "REMOTE" {
 		t.Fatalf("overName = %+v ok=%v, want REMOTE", rec, ok)
 	}
 	segs, _ := rem.List(ctx, "/segments")
@@ -943,7 +947,7 @@ func TestFlusherParallelSegmentUploadsAndMidFlightTrigger(t *testing.T) {
 		t.Fatalf("staging budget after parallel flush = %d, want 0", sb.Used())
 	}
 	for _, n := range []string{name1, name2} {
-		rec, ok, _ := st.LookupActiveObject(ctx, format.TypeData, n)
+		rec, ok, _ := st.LookupActiveObject(ctx, "", format.TypeData, n)
 		if !ok || rec.SyncState != "REMOTE" {
 			t.Fatalf("object %s state = %+v ok=%v, want REMOTE", n, rec, ok)
 		}
@@ -1006,7 +1010,7 @@ func TestFlusherParallelPartialFailureRevertsAndSingleStepBackoff(t *testing.T) 
 	// Exactly one object committed REMOTE and one reverted cleanly to STAGED.
 	var remoteCount, stagedCount int
 	for _, n := range []string{n1, n2} {
-		rec, ok, _ := st.LookupActiveObject(ctx, format.TypeData, n)
+		rec, ok, _ := st.LookupActiveObject(ctx, "", format.TypeData, n)
 		if !ok {
 			t.Fatalf("missing object %s", n)
 		}

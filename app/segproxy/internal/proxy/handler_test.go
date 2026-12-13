@@ -272,7 +272,7 @@ func TestHandlerResticRESTSurfaceAndCache(t *testing.T) {
 	remoteSum := sha256.Sum256(remotePack)
 	remoteName := hex.EncodeToString(remoteSum[:])
 	ctx := context.Background()
-	if _, err := st.UpsertStagedObject(ctx, format.TypeData, remoteName, int64(len(remotePack)), remoteSum, "data-"+remoteName+".1", 100); err != nil {
+	if _, err := st.UpsertStagedObject(ctx, "", format.TypeData, remoteName, int64(len(remotePack)), remoteSum, "data-"+remoteName+".1", 100); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.ClaimStagedBatch(ctx, 0, 1<<20, false); err != nil {
@@ -383,7 +383,7 @@ func TestHandlerSingleflightLeaderCancelAndCachePinning(t *testing.T) {
 	sum := sha256.Sum256(pack)
 	name := hex.EncodeToString(sum[:])
 	ctx := context.Background()
-	if _, err := st.UpsertStagedObject(ctx, format.TypeData, name, int64(len(pack)), sum, "data-"+name+".1", 100); err != nil {
+	if _, err := st.UpsertStagedObject(ctx, "", format.TypeData, name, int64(len(pack)), sum, "data-"+name+".1", 100); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.ClaimStagedBatch(ctx, 0, 1<<20, false); err != nil {
@@ -470,7 +470,7 @@ func TestHandlerStagingBudgetNoLeakOnRePostRevertedTombstone(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Delete while FLUSHING, then revert FLUSHING -> STAGED (simulating failed flush).
-	if _, err := st.DeleteObject(ctx, format.TypeData, name, 200); err != nil {
+	if _, err := st.DeleteObject(ctx, "", format.TypeData, name, 200); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.RevertFlushingToStaged(ctx, batch); err != nil {
@@ -501,7 +501,7 @@ func TestHandlerLargePackPassThroughAndRange416(t *testing.T) {
 	name := hex.EncodeToString(sum[:])
 
 	ctx := context.Background()
-	if _, err := st.UpsertStagedObject(ctx, format.TypeData, name, size, sum, "data-"+name+".1", 100); err != nil {
+	if _, err := st.UpsertStagedObject(ctx, "", format.TypeData, name, size, sum, "data-"+name+".1", 100); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.ClaimStagedBatch(ctx, 0, size+1024, false); err != nil {
@@ -874,7 +874,7 @@ func TestHandlerGetReturns503OnRetryExhaustionForActiveObject(t *testing.T) {
 	payload := []byte("transient-pin-contention")
 	sum := sha256.Sum256(payload)
 	name := hex.EncodeToString(sum[:])
-	if _, err := st.UpsertStagedObject(ctx, format.TypeData, name, int64(len(payload)), sum, "data-"+name+".1", 100); err != nil {
+	if _, err := st.UpsertStagedObject(ctx, "", format.TypeData, name, int64(len(payload)), sum, "data-"+name+".1", 100); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.ClaimStagedBatch(ctx, 0, 1<<20, false); err != nil {
@@ -976,7 +976,7 @@ func TestHandlerCacheMaxPackSizeBoundary(t *testing.T) {
 	for _, payload := range [][]byte{small, large} {
 		sum := sha256.Sum256(payload)
 		name := hex.EncodeToString(sum[:])
-		if _, err := st.UpsertStagedObject(ctx, format.TypeData, name, int64(len(payload)), sum, "data-"+name+".1", 100); err != nil {
+		if _, err := st.UpsertStagedObject(ctx, "", format.TypeData, name, int64(len(payload)), sum, "data-"+name+".1", 100); err != nil {
 			t.Fatal(err)
 		}
 		batch, _ := st.ClaimStagedBatch(ctx, 0, 1<<20, false)

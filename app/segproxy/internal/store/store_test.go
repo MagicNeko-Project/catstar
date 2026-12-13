@@ -60,24 +60,24 @@ func TestStoreObjectLifecycleAndDeleteWhileFlushing(t *testing.T) {
 	h1 := sha256.Sum256([]byte("pack-1"))
 	n1 := hex.EncodeToString(h1[:])
 
-	res, err := st.UpsertStagedObject(ctx, format.TypeData, n1, 6, h1, "data-"+n1+".1", 100)
+	res, err := st.UpsertStagedObject(ctx, "", format.TypeData, n1, 6, h1, "data-"+n1+".1", 100)
 	if err != nil || res.Status != UpsertStaged || res.Gen != 1 {
 		t.Fatalf("UpsertStagedObject = %+v, err=%v", res, err)
 	}
 
 	// Idempotent re-POST of identical hash while ACTIVE.
-	res2, err := st.UpsertStagedObject(ctx, format.TypeData, n1, 6, h1, "data-"+n1+".tmp", 101)
+	res2, err := st.UpsertStagedObject(ctx, "", format.TypeData, n1, 6, h1, "data-"+n1+".tmp", 101)
 	if err != nil || res2.Status != UpsertIdempotent {
 		t.Fatalf("idempotent re-POST = %+v, err=%v", res2, err)
 	}
 
 	// Conflict when config already exists and is ACTIVE.
 	cfgSum := sha256.Sum256([]byte("cfg1"))
-	if _, err := st.UpsertStagedObject(ctx, format.TypeConfig, "config", 4, cfgSum, "config.1", 100); err != nil {
+	if _, err := st.UpsertStagedObject(ctx, "", format.TypeConfig, "config", 4, cfgSum, "config.1", 100); err != nil {
 		t.Fatal(err)
 	}
 	cfgSum2 := sha256.Sum256([]byte("cfg2"))
-	if resCfg, err := st.UpsertStagedObject(ctx, format.TypeConfig, "config", 4, cfgSum2, "config.2", 102); err != nil || resCfg.Status != UpsertConflict {
+	if resCfg, err := st.UpsertStagedObject(ctx, "", format.TypeConfig, "config", 4, cfgSum2, "config.2", 102); err != nil || resCfg.Status != UpsertConflict {
 		t.Fatalf("duplicate config = %+v, err=%v", resCfg, err)
 	}
 
@@ -91,14 +91,14 @@ func TestStoreObjectLifecycleAndDeleteWhileFlushing(t *testing.T) {
 	}
 
 	// Delete data pack WHILE FLUSHING -> becomes TOMBSTONED, sync_state stays FLUSHING.
-	delRes, err := st.DeleteObject(ctx, format.TypeData, n1, 150)
+	delRes, err := st.DeleteObject(ctx, "", format.TypeData, n1, 150)
 	if err != nil || delRes.Outcome != DeleteTombstoned {
 		t.Fatalf("DeleteObject while flushing = %+v, err=%v", delRes, err)
 	}
 
 	// Re-POST while FLUSHING & TOMBSTONED bumps gen and supersedes in-flight flush.
 	h1b := sha256.Sum256([]byte("pack-1"))
-	resSupersede, err := st.UpsertStagedObject(ctx, format.TypeData, n1, 6, h1b, "data-"+n1+".2", 155)
+	resSupersede, err := st.UpsertStagedObject(ctx, "", format.TypeData, n1, 6, h1b, "data-"+n1+".2", 155)
 	if err != nil || resSupersede.Status != UpsertStaged || resSupersede.Gen != 2 {
 		t.Fatalf("supersede while flushing = %+v, err=%v", resSupersede, err)
 	}
@@ -112,22 +112,22 @@ func TestStoreObjectLifecycleAndDeleteWhileFlushing(t *testing.T) {
 	if len(outcomes) != 2 || outcomes[0].Name != "config" || outcomes[0].Superseded || !outcomes[1].Superseded {
 		t.Fatalf("CommitFlushedSegment outcomes = %+v, err=%v", outcomes, err)
 	}
-	rec1, ok, err := st.LookupActiveObject(ctx, format.TypeData, n1)
+	rec1, ok, err := st.LookupActiveObject(ctx, "", format.TypeData, n1)
 	if err != nil || !ok || rec1.SyncState != "STAGED" || rec1.Gen != 2 {
 		t.Fatalf("expected superseded n1 to stay STAGED gen=2, got %+v ok=%v err=%v", rec1, ok, err)
 	}
 
 	// Delete STAGED data removes row cleanly; Delete STAGED metadata marks TOMBSTONED.
-	delStaged, err := st.DeleteObject(ctx, format.TypeData, n1, 165)
+	delStaged, err := st.DeleteObject(ctx, "", format.TypeData, n1, 165)
 	if err != nil || delStaged.Outcome != DeleteRemovedStagedData || delStaged.StagingName != "data-"+n1+".2" {
 		t.Fatalf("Delete STAGED data = %+v, err=%v", delStaged, err)
 	}
 	snapSum := sha256.Sum256([]byte("snap-1"))
 	snapName := hex.EncodeToString(snapSum[:])
-	if _, err := st.UpsertStagedObject(ctx, format.TypeSnapshots, snapName, 6, snapSum, "snapshots-"+snapName+".1", 166); err != nil {
+	if _, err := st.UpsertStagedObject(ctx, "", format.TypeSnapshots, snapName, 6, snapSum, "snapshots-"+snapName+".1", 166); err != nil {
 		t.Fatal(err)
 	}
-	delMeta, err := st.DeleteObject(ctx, format.TypeSnapshots, snapName, 167)
+	delMeta, err := st.DeleteObject(ctx, "", format.TypeSnapshots, snapName, 167)
 	if err != nil || delMeta.Outcome != DeleteTombstoned {
 		t.Fatalf("Delete STAGED snapshot = %+v, err=%v", delMeta, err)
 	}
@@ -144,7 +144,7 @@ func TestStoreObjectLifecycleAndDeleteWhileFlushing(t *testing.T) {
 	if err != nil || len(snapOutcomes) != 1 || snapOutcomes[0].LiveState != "TOMBSTONED" {
 		t.Fatalf("flush tombstoned snap = %+v, err=%v", snapOutcomes, err)
 	}
-	revived, err := st.Undelete(ctx, 160, []format.ObjectType{format.TypeSnapshots})
+	revived, err := st.Undelete(ctx, nil, 160, []format.ObjectType{format.TypeSnapshots})
 	if err != nil || revived != 1 {
 		t.Fatalf("Undelete = %d, err=%v", revived, err)
 	}
@@ -174,7 +174,7 @@ func TestStoreCompactionResurrectionGuardAndRecovery(t *testing.T) {
 		{nDrop, hDrop},
 		{nResurrect, hResurrect},
 	} {
-		if _, err := st.UpsertStagedObject(ctx, format.TypeData, item.name, 100, item.sum, "data-"+item.name+".1", 10); err != nil {
+		if _, err := st.UpsertStagedObject(ctx, "", format.TypeData, item.name, 100, item.sum, "data-"+item.name+".1", 10); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -197,10 +197,10 @@ func TestStoreCompactionResurrectionGuardAndRecovery(t *testing.T) {
 	}
 
 	// Tombstone two of the three objects past graceCutoff=50.
-	if _, err := st.DeleteObject(ctx, format.TypeData, nDrop, 20); err != nil {
+	if _, err := st.DeleteObject(ctx, "", format.TypeData, nDrop, 20); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.DeleteObject(ctx, format.TypeData, nResurrect, 20); err != nil {
+	if _, err := st.DeleteObject(ctx, "", format.TypeData, nResurrect, 20); err != nil {
 		t.Fatal(err)
 	}
 
@@ -214,11 +214,11 @@ func TestStoreCompactionResurrectionGuardAndRecovery(t *testing.T) {
 	}
 
 	// Simulate race: nResurrect is undeleted AFTER SegmentRetainedObjects but BEFORE CommitCompaction!
-	if n, err := st.Undelete(ctx, 15, nil); err != nil || n != 2 {
+	if n, err := st.Undelete(ctx, nil, 15, nil); err != nil || n != 2 {
 		t.Fatalf("Undelete = %d, err=%v", n, err)
 	}
 	// Re-tombstone nDrop so only nResurrect remains on oldSegID.
-	if _, err := st.DeleteObject(ctx, format.TypeData, nDrop, 20); err != nil {
+	if _, err := st.DeleteObject(ctx, "", format.TypeData, nDrop, 20); err != nil {
 		t.Fatal(err)
 	}
 
@@ -255,7 +255,7 @@ func TestStoreCompactionResurrectionGuardAndRecovery(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("ApplyRecoveredSegment older ts failed: %v", err)
 	}
-	keepRec, ok, err := st.LookupActiveObject(ctx, format.TypeData, nKeep)
+	keepRec, ok, err := st.LookupActiveObject(ctx, "", format.TypeData, nKeep)
 	if err != nil || !ok || keepRec.PayloadOffset != 48 || keepRec.SegID != newSegID {
 		t.Fatalf("older recovered segment overwrote newer object: %+v", keepRec)
 	}
@@ -274,7 +274,7 @@ func TestStoreSnapshotExportImportEncryptedAndPlain(t *testing.T) {
 		raw := []byte{byte(i), byte(i >> 8), 'o', 'b', 'j'}
 		sum := sha256.Sum256(raw)
 		name := hex.EncodeToString(sum[:])
-		if _, err := st.UpsertStagedObject(ctx, format.TypeData, name, int64(len(raw)), sum, "data-"+name+".1", int64(1000+i)); err != nil {
+		if _, err := st.UpsertStagedObject(ctx, "", format.TypeData, name, int64(len(raw)), sum, "data-"+name+".1", int64(1000+i)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -375,7 +375,7 @@ func TestDurableMetaDirtyAcrossMutationsAndConcurrentPublish(t *testing.T) {
 	// 1. CommitFlushedSegment persists meta_dirty across reopen.
 	d := sha256.Sum256([]byte("dirty-flush-pack"))
 	name := hex.EncodeToString(d[:])
-	if _, err := st.UpsertStagedObject(ctx, format.TypeData, name, 16, d, "data-"+name+".1", 100); err != nil {
+	if _, err := st.UpsertStagedObject(ctx, "", format.TypeData, name, 16, d, "data-"+name+".1", 100); err != nil {
 		t.Fatal(err)
 	}
 	batch, err := st.ClaimStagedBatch(ctx, 0, 1<<20, false)
@@ -405,7 +405,7 @@ func TestDurableMetaDirtyAcrossMutationsAndConcurrentPublish(t *testing.T) {
 	if err != nil || snapDirtyGen == 0 {
 		t.Fatalf("MetaDirtyGen = %d, err=%v", snapDirtyGen, err)
 	}
-	if _, err := st.DeleteObject(ctx, format.TypeData, name, 200); err != nil {
+	if _, err := st.DeleteObject(ctx, "", format.TypeData, name, 200); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.CommitMetaPublish(ctx, 1, snapDirtyGen, 201); err != nil {
@@ -425,7 +425,7 @@ func TestDurableMetaDirtyAcrossMutationsAndConcurrentPublish(t *testing.T) {
 	}
 
 	// 3. Undelete persists meta_dirty atomically.
-	if revived, err := st.Undelete(ctx, 150, nil); err != nil || revived != 1 {
+	if revived, err := st.Undelete(ctx, nil, 150, nil); err != nil || revived != 1 {
 		t.Fatalf("Undelete = (%d, %v), want (1, nil)", revived, err)
 	}
 	if dirty, err := st.IsMetaDirty(ctx); err != nil || !dirty {
@@ -455,7 +455,7 @@ func TestStoreNewSegmentIDSeededAcrossReopen(t *testing.T) {
 	futureSegID := futureGen.Next(time.Now().UTC().Add(2 * time.Hour))
 	d := sha256.Sum256([]byte("future-seg-pack"))
 	name := hex.EncodeToString(d[:])
-	if _, err := st.UpsertStagedObject(ctx, format.TypeData, name, 15, d, "data-"+name+".1", 100); err != nil {
+	if _, err := st.UpsertStagedObject(ctx, "", format.TypeData, name, 15, d, "data-"+name+".1", 100); err != nil {
 		t.Fatal(err)
 	}
 	batch, _ := st.ClaimStagedBatch(ctx, 0, 1<<20, false)
@@ -581,14 +581,14 @@ func TestStoreClaimStagedBatchMinThresholdPersistence(t *testing.T) {
 	small := []byte("small")
 	smallSum := sha256.Sum256(small)
 	smallName := hex.EncodeToString(smallSum[:])
-	if _, err := st.UpsertStagedObject(ctx, format.TypeData, smallName, int64(len(small)), smallSum, "data-"+smallName+".1", 10); err != nil {
+	if _, err := st.UpsertStagedObject(ctx, "", format.TypeData, smallName, int64(len(small)), smallSum, "data-"+smallName+".1", 10); err != nil {
 		t.Fatal(err)
 	}
 
 	oversized := bytes.Repeat([]byte("O"), 512)
 	overSum := sha256.Sum256(oversized)
 	overName := hex.EncodeToString(overSum[:])
-	if _, err := st.UpsertStagedObject(ctx, format.TypeData, overName, int64(len(oversized)), overSum, "data-"+overName+".1", 20); err != nil {
+	if _, err := st.UpsertStagedObject(ctx, "", format.TypeData, overName, int64(len(oversized)), overSum, "data-"+overName+".1", 20); err != nil {
 		t.Fatal(err)
 	}
 
@@ -606,8 +606,64 @@ func TestStoreClaimStagedBatchMinThresholdPersistence(t *testing.T) {
 	if err != nil || next != nil {
 		t.Fatalf("expected nil on under-min auto-flush, got %+v err=%v", next, err)
 	}
-	smallRec, ok, err := st.LookupActiveObject(ctx, format.TypeData, smallName)
+	smallRec, ok, err := st.LookupActiveObject(ctx, "", format.TypeData, smallName)
 	if err != nil || !ok || smallRec.SyncState != "STAGED" {
 		t.Fatalf("small object state = %+v ok=%v err=%v, want STAGED", smallRec, ok, err)
+	}
+}
+
+func TestStoreMultiRepoIsolationAndWireByteAccounting(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	if err := st.EnsureRepo(ctx, "../bad", 10); err == nil {
+		t.Fatal("expected EnsureRepo to reject invalid repo name")
+	}
+	if err := st.EnsureRepo(ctx, "alice", 10); err != nil {
+		t.Fatal(err)
+	}
+	gen1, _ := st.MetaDirtyGen(ctx)
+	if err := st.EnsureRepo(ctx, "alice", 11); err != nil {
+		t.Fatal(err)
+	}
+	gen2, _ := st.MetaDirtyGen(ctx)
+	if gen2 != gen1 {
+		t.Fatalf("idempotent EnsureRepo bumped meta_dirty from %d to %d", gen1, gen2)
+	}
+	if err := st.EnsureRepo(ctx, "alice/laptop", 12); err != nil {
+		t.Fatal(err)
+	}
+
+	// LocksDir for parent "alice" and child "alice/<hex64>" must not collide.
+	hex64 := hex.EncodeToString(make([]byte, 32))
+	if st.LocksDir("alice") == filepath.Dir(st.LocksDir("alice/"+hex64)) {
+		t.Fatalf("LocksDir collision: %s vs %s", st.LocksDir("alice"), st.LocksDir("alice/"+hex64))
+	}
+
+	// Same (type, name) across two repos coexist cleanly and StagedStats includes 2+len(repo) wire overhead.
+	cfgA := sha256.Sum256([]byte("cfg-a"))
+	cfgB := sha256.Sum256([]byte("cfg-b"))
+	if _, err := st.UpsertStagedObject(ctx, "alice", format.TypeConfig, "config", 5, cfgA, "a.1", 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertStagedObject(ctx, "alice/laptop", format.TypeConfig, "config", 5, cfgB, "b.1", 100); err != nil {
+		t.Fatal(err)
+	}
+	wantBytes := int64(format.RSEGHeaderSizeForRepo("alice")+5) + int64(format.RSEGHeaderSizeForRepo("alice/laptop")+5)
+	gotBytes, _, hasAny, hasMeta, err := st.StagedStats(ctx)
+	if err != nil || !hasAny || !hasMeta || gotBytes != wantBytes {
+		t.Fatalf("StagedStats = (%d, any=%v, meta=%v, err=%v), want %d", gotBytes, hasAny, hasMeta, err, wantBytes)
+	}
+
+	repos, err := st.ListRepos(ctx)
+	if err != nil || len(repos) != 2 || repos[0] != "alice" || repos[1] != "alice/laptop" {
+		t.Fatalf("ListRepos = %+v, err=%v", repos, err)
+	}
+	if exists, _ := st.RepoExists(ctx, ""); exists {
+		t.Fatal("unexpected root repo reported before creation")
 	}
 }

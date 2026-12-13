@@ -60,7 +60,7 @@ func TestExportModesAndIntegrity(t *testing.T) {
 	}
 
 	// Tombstone one object and publish meta so default export excludes it.
-	if _, err := st.DeleteObject(ctx, format.TypeData, delName, 1000); err != nil {
+	if _, err := st.DeleteObject(ctx, "", format.TypeData, delName, 1000); err != nil {
 		t.Fatal(err)
 	}
 	fl.MarkMetaDirty()

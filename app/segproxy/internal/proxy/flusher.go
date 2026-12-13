@@ -572,28 +572,30 @@ func (f *Flusher) uploadAndCommitBatchCore(ctx context.Context, batch []store.Ob
 	for _, rec := range batch {
 		hdr := format.RSEGHeader{
 			Type:       rec.Type,
+			Repo:       rec.Repo,
 			SHA256:     rec.SHA256,
 			PayloadLen: uint64(rec.Size),
 		}
-		hdrBytes, err := hdr.Encode()
+		hdrBytes, err := hdr.EncodeBytes()
 		if err != nil {
 			return segID, false, true, err
 		}
-		payloadOffset := totalBytes + int64(format.RSEGHeaderSize)
+		payloadOffset := totalBytes + int64(len(hdrBytes))
 		entries = append(entries, segmentStreamEntry{
 			header:      hdrBytes,
 			stagingPath: f.store.StagingPath(rec.StagingName),
 			size:        rec.Size,
 		})
 		placements = append(placements, store.FlushedItemPlacement{
+			Repo:          rec.Repo,
 			Type:          rec.Type,
 			Name:          rec.Name,
 			Gen:           rec.Gen,
 			StagingName:   rec.StagingName,
 			PayloadOffset: payloadOffset,
 		})
-		sizeByKey[string(rec.Type)+"/"+rec.Name] = rec.Size
-		totalBytes += int64(format.RSEGHeaderSize) + rec.Size
+		sizeByKey[store.ObjectKey(rec.Repo, rec.Type, rec.Name)] = rec.Size
+		totalBytes += int64(len(hdrBytes)) + rec.Size
 
 		if rec.Type == format.TypeSnapshots || rec.Type == format.TypeConfig || rec.Type == format.TypeKeys {
 			hadHighPri = true
@@ -623,7 +625,7 @@ func (f *Flusher) uploadAndCommitBatchCore(ctx context.Context, batch []store.Ob
 	committedCount := 0
 	for _, out := range outcomes {
 		stagingPath := f.store.StagingPath(out.StagingName)
-		sz := sizeByKey[string(out.Type)+"/"+out.Name]
+		sz := sizeByKey[store.ObjectKey(out.Repo, out.Type, out.Name)]
 
 		if out.Superseded {
 			_ = os.Remove(stagingPath)
@@ -654,7 +656,7 @@ func (f *Flusher) uploadAndCommitBatchCore(ctx context.Context, batch []store.Ob
 		}
 
 		// Ensure pinned meta hardlink exists before removing staging copy.
-		metaPath := f.store.MetaPath(out.Type, out.Name)
+		metaPath := f.store.MetaPath(out.Repo, out.Type, out.Name)
 		if _, statErr := os.Stat(metaPath); errors.Is(statErr, os.ErrNotExist) {
 			_ = linkMetaFile(stagingPath, metaPath)
 		}
@@ -837,12 +839,12 @@ func ParseMetaSeqFilename(name string) (uint64, bool) {
 }
 
 type segmentStreamEntry struct {
-	header      [format.RSEGHeaderSize]byte
+	header      []byte
 	stagingPath string
 	size        int64
 }
 
-// segmentStreamReader streams alternating 48-byte RSEG headers and lazily-opened payload files.
+// segmentStreamReader streams alternating RSEG headers and lazily-opened payload files.
 type segmentStreamReader struct {
 	entries   []segmentStreamEntry
 	idx       int
@@ -868,7 +870,7 @@ func (s *segmentStreamReader) Read(p []byte) (int, error) {
 		ent := &s.entries[s.idx]
 		if !s.inBody {
 			if s.hdrRd == nil {
-				s.hdrRd = bytes.NewReader(ent.header[:])
+				s.hdrRd = bytes.NewReader(ent.header)
 			}
 			n, err := s.hdrRd.Read(p)
 			if n > 0 {
