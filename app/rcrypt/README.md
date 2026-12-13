@@ -7,6 +7,7 @@ Standalone, rclone-crypt compatible CLI for streaming file encryption and decryp
 - **Wire-compatible with `rclone crypt`:**
   - Key derivation via `scrypt` (`N=16384, r=8, p=1`, optional `password2` salt)
   - Constant-memory 64 KiB chunked `XSalsa20-Poly1305` (`NaCl secretbox`) with 24-byte little-endian counter nonce
+  - Note: matching `rclone crypt`, blocks are authenticated individually with no end-of-stream marker or total length field — truncation at a 64 KiB block boundary (including a header-only stream) cannot be detected by `rcrypt` alone and requires an outer size or hash check when used for backups
   - Random-access partial decryption via `--range START-END` or `--range START-`
   - Filename encryption in `standard` (`AES-256-EME` + `PKCS#7` with `base32`, `base64`, or `base32768`), `obfuscate`, and `off` (suffix) modes
   - Reads plaintext and `RCLONE_ENCRYPT_V0:` encrypted `rclone.conf` files directly via `--remote`

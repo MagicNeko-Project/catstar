@@ -3,6 +3,7 @@ package rcloneconf
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -50,14 +51,19 @@ suffix = .enc
 }
 
 func TestParsePlaintextRcloneConfDefaultsAndEmptyPassword(t *testing.T) {
+	obsEmpty, err := obscure.Obscure("")
+	if err != nil {
+		t.Fatalf("Obscure empty: %v", err)
+	}
 	ini := `
 [minimal]
 type = crypt
 remote = local:/tmp
+password = ` + obsEmpty + `
 `
 	cfg, err := ParseRemote([]byte(ini), "minimal", nil)
 	if err != nil {
-		t.Fatalf("ParseRemote minimal: %v", err)
+		t.Fatalf("ParseRemote minimal with obscured empty password: %v", err)
 	}
 	if cfg.Password != "" || cfg.Salt != "" {
 		t.Fatalf("expected empty password/salt, got %+v", cfg)
@@ -72,6 +78,18 @@ func TestParseRcloneConfErrors(t *testing.T) {
 	ini := `
 [s3remote]
 type = s3
+
+[nopass]
+type = crypt
+remote = local:/tmp
+
+[blankpass]
+type = crypt
+password =
+
+[upperpass]
+type = crypt
+Password = ` + obsPass + `
 
 [nodata]
 type = crypt
@@ -89,6 +107,11 @@ pass_bad_blocks = true
 	if _, err := ParseRemote([]byte(ini), "s3remote", nil); !errors.Is(err, ErrNotCryptRemote) {
 		t.Fatalf("non-crypt remote err = %v, want ErrNotCryptRemote", err)
 	}
+	for _, remote := range []string{"nopass", "blankpass", "upperpass"} {
+		if _, err := ParseRemote([]byte(ini), remote, nil); !errors.Is(err, ErrMissingPassword) {
+			t.Fatalf("remote %q err = %v, want ErrMissingPassword", remote, err)
+		}
+	}
 	if _, err := ParseRemote([]byte(ini), "nodata", nil); !errors.Is(err, ErrUnsupportedOption) {
 		t.Fatalf("no_data_encryption err = %v, want ErrUnsupportedOption", err)
 	}
@@ -105,6 +128,7 @@ func TestEncryptedRcloneConfRoundTripAndNFKC(t *testing.T) {
 	plainINI := "[vault]\ntype = crypt\npassword = " + obsPass + "\n"
 
 	// Encrypt with NFKC-equivalent password ("ﬁ" U+FB01 == "fi") + surrounding whitespace.
+	// Matching rclone, leading/trailing whitespace is preserved in key derivation (not trimmed).
 	enc, err := EncryptConfig([]byte(plainINI), "  \ufb01le-pass  ")
 	if err != nil {
 		t.Fatalf("EncryptConfig: %v", err)
@@ -115,18 +139,22 @@ func TestEncryptedRcloneConfRoundTripAndNFKC(t *testing.T) {
 		t.Fatalf("nil password callback err = %v, want ErrConfigPasswordNeeded", err)
 	}
 
-	// Wrong password fails with ErrConfigDecryptFailed.
-	if _, err := ParseRemote(enc, "vault", func() (string, error) { return "wrong", nil }); !errors.Is(err, ErrConfigDecryptFailed) {
-		t.Fatalf("wrong password err = %v, want ErrConfigDecryptFailed", err)
+	// Wrong password and trimmed password both fail with ErrConfigDecryptFailed.
+	for _, bad := range []string{"wrong", "file-pass", " \ufb01le-pass "} {
+		if _, err := ParseRemote(enc, "vault", func() (string, error) { return bad, nil }); !errors.Is(err, ErrConfigDecryptFailed) {
+			t.Fatalf("password %q err = %v, want ErrConfigDecryptFailed", bad, err)
+		}
 	}
 
-	// Empty/whitespace password fails with ErrEmptyConfigPassword.
-	if _, err := ParseRemote(enc, "vault", func() (string, error) { return "   ", nil }); !errors.Is(err, ErrEmptyConfigPassword) {
-		t.Fatalf("blank password err = %v, want ErrEmptyConfigPassword", err)
+	// Empty/whitespace-only password fails with ErrEmptyConfigPassword.
+	for _, blank := range []string{"", "   ", "\t\n"} {
+		if _, err := ParseRemote(enc, "vault", func() (string, error) { return blank, nil }); !errors.Is(err, ErrEmptyConfigPassword) {
+			t.Fatalf("blank password %q err = %v, want ErrEmptyConfigPassword", blank, err)
+		}
 	}
 
-	// NFKC-normalized ASCII equivalent ("fi" instead of "\ufb01") decrypts cleanly.
-	cfg, err := ParseRemote(enc, "vault", func() (string, error) { return "file-pass", nil })
+	// NFKC-normalized ASCII equivalent with matching surrounding whitespace decrypts cleanly.
+	cfg, err := ParseRemote(enc, "vault", func() (string, error) { return "  file-pass  ", nil })
 	if err != nil {
 		t.Fatalf("ParseRemote encrypted: %v", err)
 	}
@@ -139,7 +167,7 @@ func TestEncryptedRcloneConfRoundTripAndNFKC(t *testing.T) {
 	if err := os.WriteFile(tmpFile, enc, 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
-	cfg2, err := LoadRemote(tmpFile, "vault:", func() (string, error) { return "file-pass", nil })
+	cfg2, err := LoadRemote(tmpFile, "vault:", func() (string, error) { return "  file-pass  ", nil })
 	if err != nil || cfg2.Password != "secret-data-key" {
 		t.Fatalf("LoadRemote = (%+v, %v)", cfg2, err)
 	}
@@ -372,5 +400,76 @@ func TestParseINIEmptySectionDoesNotMutatePrevious(t *testing.T) {
 	}
 	if cfg.Password != "good-pass" {
 		t.Fatalf("empty [] section leaked into previous section: got %q", cfg.Password)
+	}
+}
+
+func TestRcloneV0PaddedPasswordInterop(t *testing.T) {
+	rcloneBin, err := exec.LookPath("rclone")
+	if err != nil {
+		t.Skip("rclone not installed; skipping live V0 interop test")
+	}
+
+	const (
+		paddedPassNFKC = "  \ufb01-padded  "
+		paddedPass     = "  fi-padded  "
+	)
+	runRclone := func(confPath, configPass string, extraArgs ...string) ([]byte, error) {
+		args := append([]string{"--config", confPath, "--ask-password=false"}, extraArgs...)
+		cmd := exec.Command(rcloneBin, args...)
+		env := make([]string, 0, len(os.Environ())+1)
+		for _, kv := range os.Environ() {
+			if !strings.HasPrefix(kv, "RCLONE_") {
+				env = append(env, kv)
+			}
+		}
+		env = append(env, "RCLONE_CONFIG_PASS="+configPass)
+		cmd.Env = env
+		return cmd.CombinedOutput()
+	}
+
+	obsPass, err := obscure.Obscure("data-secret-1")
+	if err != nil {
+		t.Fatalf("Obscure: %v", err)
+	}
+
+	// 1. rcrypt -> rclone: EncryptConfig with NFKC + padded password must decrypt in real rclone.
+	confPath := filepath.Join(t.TempDir(), "rclone.conf")
+	plainINI := "[vault1]\ntype = crypt\nremote = /tmp\npassword = " + obsPass + "\n"
+	enc, err := EncryptConfig([]byte(plainINI), paddedPassNFKC)
+	if err != nil {
+		t.Fatalf("EncryptConfig: %v", err)
+	}
+	if err := os.WriteFile(confPath, enc, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	out, err := runRclone(confPath, paddedPass, "config", "show", "vault1")
+	if err != nil {
+		t.Fatalf("rclone config show with padded password failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "[vault1]") {
+		t.Fatalf("unexpected rclone config show output:\n%s", out)
+	}
+
+	// Trimmed password must fail in real rclone.
+	if badOut, err := runRclone(confPath, strings.TrimSpace(paddedPass), "config", "show", "vault1"); err == nil {
+		t.Fatalf("rclone unexpectedly accepted trimmed password:\n%s", badOut)
+	}
+
+	// 2. rclone -> rcrypt: have rclone rewrite and re-encrypt the config file with a second remote,
+	// then verify rcrypt decrypts the rclone-written V0 file under the exact padded password.
+	if createOut, err := runRclone(confPath, paddedPass, "config", "create", "vault2", "crypt", "remote=/tmp", "password=data-secret-2"); err != nil {
+		t.Fatalf("rclone config create failed: %v\n%s", err, createOut)
+	}
+
+	cfg, err := LoadRemote(confPath, "vault2", func() (string, error) { return paddedPassNFKC, nil })
+	if err != nil {
+		t.Fatalf("LoadRemote on rclone-encrypted config failed: %v", err)
+	}
+	if cfg.Password != "data-secret-2" {
+		t.Fatalf("LoadRemote vault2 password = %q, want %q", cfg.Password, "data-secret-2")
+	}
+	if _, err := LoadRemote(confPath, "vault2", func() (string, error) { return strings.TrimSpace(paddedPass), nil }); !errors.Is(err, ErrConfigDecryptFailed) {
+		t.Fatalf("LoadRemote trimmed password err = %v, want ErrConfigDecryptFailed", err)
 	}
 }

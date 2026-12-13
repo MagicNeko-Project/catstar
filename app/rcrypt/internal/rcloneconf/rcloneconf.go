@@ -29,6 +29,7 @@ const (
 var (
 	ErrRemoteNotFound       = errors.New("remote not found in rclone config")
 	ErrNotCryptRemote       = errors.New("remote is not of type crypt")
+	ErrMissingPassword      = errors.New("password not set in rclone config")
 	ErrUnsupportedOption    = errors.New("unsupported rclone crypt remote option")
 	ErrUnsupportedEncrypt   = errors.New("unsupported rclone config encryption version")
 	ErrConfigDecryptFailed  = errors.New("failed to decrypt rclone config (wrong password or corrupted file)")
@@ -129,13 +130,16 @@ func ParseRemote(data []byte, remoteName string, getConfigPass func() (string, e
 		Suffix:            sec["suffix"],
 	}
 
-	if rawPass := sec["password"]; rawPass != "" {
-		revealed, err := obscure.Reveal(rawPass)
-		if err != nil {
-			return nil, fmt.Errorf("remote %q: failed to decode password: %w", remoteName, err)
-		}
-		cfg.Password = revealed
+	rawPass := sec["password"]
+	if rawPass == "" {
+		return nil, fmt.Errorf("%w: remote %q", ErrMissingPassword, remoteName)
 	}
+	revealedPass, err := obscure.Reveal(rawPass)
+	if err != nil {
+		return nil, fmt.Errorf("remote %q: failed to decode password: %w", remoteName, err)
+	}
+	cfg.Password = revealedPass
+
 	if rawSalt := sec["password2"]; rawSalt != "" {
 		revealed, err := obscure.Reveal(rawSalt)
 		if err != nil {
@@ -185,11 +189,10 @@ func rejectUnsupportedBool(sec map[string]string, key string) error {
 }
 
 func deriveConfigKey(password string) ([32]byte, error) {
-	trimmed := strings.TrimSpace(password)
-	if trimmed == "" {
+	if strings.TrimSpace(password) == "" {
 		return [32]byte{}, ErrEmptyConfigPassword
 	}
-	normalized := norm.NFKC.String(trimmed)
+	normalized := norm.NFKC.String(password)
 	return sha256.Sum256([]byte("[" + normalized + "][rclone-config]")), nil
 }
 
