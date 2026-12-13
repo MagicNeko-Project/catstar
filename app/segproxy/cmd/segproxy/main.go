@@ -405,7 +405,7 @@ func runServe(args []string) int {
 			return 1
 		}
 		adminSrv = &http.Server{
-			Handler:           buildAdminMux(st, dataRemote, metaRemote, metaKey, cacheMgr, stagingBudget, flusher, compactor),
+			Handler:           buildAdminMux(st, dataRemote, metaRemote, metaKey, cacheMgr, stagingBudget, pins, flusher, compactor),
 			BaseContext:       func(net.Listener) context.Context { return runCtx },
 			ReadHeaderTimeout: 10 * time.Second,
 		}
@@ -475,6 +475,7 @@ func buildAdminMux(
 	metaKey []byte,
 	cacheMgr *proxy.CacheManager,
 	staging *proxy.StagingBudget,
+	pins *proxy.ReaderPins,
 	flusher *proxy.Flusher,
 	compactor *proxy.Compactor,
 ) http.Handler {
@@ -535,6 +536,7 @@ func buildAdminMux(
 			DataRemote:    dataRemote,
 			MetaRemote:    metaRemote,
 			MetaKey:       metaKey,
+			Pins:          pins,
 			SampleCount:   sampleCount,
 			SamplePercent: samplePct,
 		})

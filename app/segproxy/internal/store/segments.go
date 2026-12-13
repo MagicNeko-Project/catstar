@@ -611,7 +611,11 @@ func (s *Store) ApplyRecoveredSegment(ctx context.Context, segID string, totalBy
 			ON CONFLICT(repo, type, name) DO UPDATE SET
 				size = excluded.size,
 				sha256 = excluded.sha256,
-				live_state = 'ACTIVE',
+				live_state = CASE
+					WHEN objects.live_state = 'TOMBSTONED' AND objects.sync_state = 'REMOTE' AND objects.sha256 = excluded.sha256
+					THEN 'TOMBSTONED'
+					ELSE 'ACTIVE'
+				END,
 				sync_state = 'REMOTE',
 				gen = objects.gen + 1,
 				staging_name = NULL,
@@ -619,7 +623,11 @@ func (s *Store) ApplyRecoveredSegment(ctx context.Context, segID string, totalBy
 				payload_offset = excluded.payload_offset,
 				pinned_local = excluded.pinned_local,
 				created_at = excluded.created_at,
-				tombstoned_at = NULL
+				tombstoned_at = CASE
+					WHEN objects.live_state = 'TOMBSTONED' AND objects.sync_state = 'REMOTE' AND objects.sha256 = excluded.sha256
+					THEN objects.tombstoned_at
+					ELSE NULL
+				END
 			WHERE excluded.created_at >= COALESCE(
 				(SELECT s.created_at FROM segments s WHERE s.seg_id = objects.seg_id),
 				objects.created_at

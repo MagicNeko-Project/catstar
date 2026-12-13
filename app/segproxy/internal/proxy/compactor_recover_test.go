@@ -1224,3 +1224,209 @@ func TestMutableConfigPinIntegrity(t *testing.T) {
 		t.Fatalf("meta/config after orphan StartupRecover = %q err=%v, want %q", got, err, c2)
 	}
 }
+
+func TestBootstrapTailReplayPreservesCompactedTombstone(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := newFullMemRemote()
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+	pins := NewReaderPins()
+	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+	comp, err := NewCompactor(CompactorConfig{
+		Store:            st,
+		DataRemote:       rem,
+		Flusher:          fl,
+		Pins:             pins,
+		Staging:          sb,
+		SegmentMaxSize:   1 << 20,
+		TombstoneGrace:   100 * time.Second,
+		CompactThreshold: 0.50,
+		MinSegmentAge:    time.Millisecond,
+		DrainDelay:       time.Hour,
+		OrphanMinAge:     24 * time.Hour,
+		MinFreeDisk:      1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Stage keep (100B), graceTomb (50B), and expired (2000B) so S1 qualifies for compaction (< 50% retained).
+	keepName := stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("K"), 100))
+	tombName := stageTestObject(t, st, sb, format.TypeSnapshots, bytes.Repeat([]byte("T"), 50))
+	expName := stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("E"), 2000))
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	if _, err := st.DeleteObject(ctx, "", format.TypeSnapshots, tombName, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DeleteObject(ctx, "", format.TypeData, expName, now-500); err != nil {
+		t.Fatal(err)
+	}
+	fl.MarkMetaDirty()
+	if err := fl.PublishMetaIfDirty(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Compact S1 -> S2 (retaining keep + tomb), then delete meta-3 so Bootstrap restores meta-2 and replays S2.
+	time.Sleep(1100 * time.Millisecond)
+	if err := comp.CompactOnce(ctx); err != nil {
+		t.Fatalf("CompactOnce failed: %v", err)
+	}
+	_ = rem.Delete(ctx, "/meta/"+MetaSnapshotFilename(3, false))
+
+	bootDir := t.TempDir()
+	if err := Bootstrap(ctx, BootstrapConfig{
+		DataDir:    bootDir,
+		DataRemote: rem,
+		DiskCap:    64 << 20,
+		StagingCap: 16 << 20,
+	}); err != nil {
+		t.Fatalf("Bootstrap failed: %v", err)
+	}
+	stBoot, err := store.Open(bootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stBoot.Close() }()
+
+	if _, ok, _ := stBoot.LookupActiveObject(ctx, "", format.TypeData, keepName); !ok {
+		t.Fatal("keep object missing after bootstrap")
+	}
+	if _, ok, _ := stBoot.LookupActiveObject(ctx, "", format.TypeSnapshots, tombName); ok {
+		t.Fatal("tombstoned snapshot was resurrected by tail-segment replay")
+	}
+	tombRec, found, err := stBoot.LookupObjectAnyState(ctx, "", format.TypeSnapshots, tombName)
+	if err != nil || !found || tombRec.LiveState != "TOMBSTONED" {
+		t.Fatalf("tombstoned snapshot state = %+v found=%v err=%v, want TOMBSTONED", tombRec, found, err)
+	}
+	revived, err := stBoot.Undelete(ctx, nil, 0, nil)
+	if err != nil || revived < 1 {
+		t.Fatalf("Undelete after bootstrap = (%d, %v), want >= 1", revived, err)
+	}
+}
+
+func TestExportFromSegmentsRejectsAmbiguousMultiRepo(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := newFullMemRemote()
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+
+	stageTestObjectForRepo(t, st, sb, "laptop", format.TypeConfig, []byte(`{"id":"laptop"}`))
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	destAmbiguous := filepath.Join(t.TempDir(), "ambiguous")
+	if _, err := Export(ctx, ExportConfig{
+		DestDir:      destAmbiguous,
+		DataRemote:   rem,
+		FromSegments: true,
+	}); err == nil || !strings.Contains(err.Error(), "laptop") {
+		t.Fatalf("Export(FromSegments, unspecified repo) err = %v, want error listing laptop", err)
+	}
+	if _, err := os.Stat(filepath.Join(destAmbiguous, "data")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected destination dir untouched on ambiguous export error, stat err=%v", err)
+	}
+
+	destExplicit := filepath.Join(t.TempDir(), "laptop")
+	rep, err := Export(ctx, ExportConfig{
+		DestDir:       destExplicit,
+		Repo:          "laptop",
+		RepoSpecified: true,
+		DataRemote:    rem,
+		FromSegments:  true,
+	})
+	if err != nil || rep.ObjectsExported != 1 {
+		t.Fatalf("Export(FromSegments, laptop) = (%+v, %v), want 1 object", rep, err)
+	}
+}
+
+type blockingVerifyRangeRemote struct {
+	*fullMemRemote
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingVerifyRangeRemote) GetRange(ctx context.Context, p string, start, end int64) (io.ReadCloser, error) {
+	if strings.HasPrefix(p, "/segments/") {
+		select {
+		case b.entered <- struct{}{}:
+		default:
+		}
+		<-b.release
+	}
+	return b.fullMemRemote.GetRange(ctx, p, start, end)
+}
+
+func TestVerifyAcquiresReaderPinsDuringSampling(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := &blockingVerifyRangeRemote{
+		fullMemRemote: newFullMemRemote(),
+		entered:       make(chan struct{}, 1),
+		release:       make(chan struct{}),
+	}
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+	pins := NewReaderPins()
+	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+
+	stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("V"), 256))
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	segs, err := st.ActiveSegments(ctx)
+	if err != nil || len(segs) != 1 {
+		t.Fatalf("ActiveSegments = (%d, %v), want 1", len(segs), err)
+	}
+	segID := segs[0].SegID
+
+	type verifyRes struct {
+		rep VerifyReport
+		err error
+	}
+	done := make(chan verifyRes, 1)
+	go func() {
+		rep, verr := Verify(ctx, VerifyConfig{
+			Store:       st,
+			DataRemote:  rem,
+			Pins:        pins,
+			SampleCount: 1,
+		})
+		done <- verifyRes{rep, verr}
+	}()
+
+	<-rem.entered
+	if pins.TryMarkDeleting(segID) {
+		t.Fatal("TryMarkDeleting succeeded while Verify held reader pin")
+	}
+	close(rem.release)
+
+	res := <-done
+	if res.err != nil || res.rep.SamplesAttempted != 1 || len(res.rep.SamplesFailed) != 0 {
+		t.Fatalf("Verify = (%+v, %v), want 1 attempted, 0 failed", res.rep, res.err)
+	}
+	if !pins.TryMarkDeleting(segID) {
+		t.Fatal("TryMarkDeleting failed after Verify released reader pin")
+	}
+}

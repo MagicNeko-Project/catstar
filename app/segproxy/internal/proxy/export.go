@@ -97,7 +97,7 @@ func Export(ctx context.Context, cfg ExportConfig) (ExportReport, error) {
 	}
 
 	if cfg.FromSegments {
-		return exportFromRawSegments(ctx, cfg.DestDir, cfg.Repo, cfg.DataRemote, logger)
+		return exportFromRawSegments(ctx, cfg.DestDir, cfg.Repo, repoSpecified, cfg.DataRemote, logger)
 	}
 	if cfg.DataDir != "" {
 		return exportFromLocalDataDir(ctx, cfg.DestDir, cfg.Repo, repoSpecified, cfg.DataDir, cfg.DataRemote, logger)
@@ -453,6 +453,7 @@ func exportFromRawSegments(
 	ctx context.Context,
 	destDir string,
 	targetRepo string,
+	repoSpecified bool,
 	dataRemote remote.RemoteStore,
 	logger *slog.Logger,
 ) (ExportReport, error) {
@@ -475,12 +476,13 @@ func exportFromRawSegments(
 	}
 	sort.Strings(segIDs)
 
-	if err := initResticRepoLayout(destDir); err != nil {
-		return ExportReport{}, err
-	}
-
-	var report ExportReport
-	exported := make(map[string]int64)
+	var (
+		report            ExportReport
+		exported          = make(map[string]int64)
+		seenRepos         = make(map[string]struct{})
+		hasNonRootRepo    bool
+		layoutInitialized bool
+	)
 
 	for _, segID := range segIDs {
 		if ctx.Err() != nil {
@@ -517,9 +519,14 @@ func exportFromRawSegments(
 				break
 			}
 
+			seenRepos[hdr.Repo] = struct{}{}
+			if hdr.Repo != "" {
+				hasNonRootRepo = true
+			}
+
 			name := format.ObjectNameFromDigest(hdr.Type, hdr.SHA256)
 			hdrSize := int64(hdr.HeaderSize())
-			if hdr.Repo != targetRepo {
+			if hdr.Repo != targetRepo || (!repoSpecified && hasNonRootRepo) {
 				if _, err := io.CopyN(io.Discard, rc, int64(hdr.PayloadLen)); err != nil {
 					if ctx.Err() != nil {
 						_ = rc.Close()
@@ -531,6 +538,13 @@ func exportFromRawSegments(
 				}
 				offset += hdrSize + int64(hdr.PayloadLen)
 				continue
+			}
+			if !layoutInitialized {
+				if err := initResticRepoLayout(destDir); err != nil {
+					_ = rc.Close()
+					return report, err
+				}
+				layoutInitialized = true
 			}
 			key := string(hdr.Type) + "/" + name
 			dstPath, err := exportObjectPath(destDir, hdr.Type, name)
@@ -577,6 +591,28 @@ func exportFromRawSegments(
 			offset += hdrSize + int64(hdr.PayloadLen)
 		}
 		_ = rc.Close()
+	}
+
+	if !repoSpecified && hasNonRootRepo {
+		repos := make([]string, 0, len(seenRepos))
+		for r := range seenRepos {
+			repos = append(repos, r)
+		}
+		sort.Strings(repos)
+		formatted := make([]string, len(repos))
+		for i, r := range repos {
+			if r == "" {
+				formatted[i] = `"" (root)`
+			} else {
+				formatted[i] = r
+			}
+		}
+		return ExportReport{}, fmt.Errorf("multiple or named repositories exist; specify --repo (available: %s)", strings.Join(formatted, ", "))
+	}
+	if !layoutInitialized {
+		if err := initResticRepoLayout(destDir); err != nil {
+			return ExportReport{}, err
+		}
 	}
 
 	return report, nil

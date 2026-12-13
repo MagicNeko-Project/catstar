@@ -947,6 +947,7 @@ type VerifyConfig struct {
 	DataRemote    remote.RemoteStore
 	MetaRemote    remote.RemoteStore
 	MetaKey       []byte
+	Pins          *ReaderPins
 	SamplePercent float64
 	SampleCount   int
 }
@@ -1046,9 +1047,25 @@ func Verify(ctx context.Context, cfg VerifyConfig) (VerifyReport, error) {
 			perm := rand.Perm(len(objs))
 			for i := 0; i < k; i++ {
 				obj := objs[perm[i]]
+				if cfg.Pins != nil && obj.Size > 0 {
+					if !cfg.Pins.Acquire(obj.SegID) {
+						refreshed, ok, lerr := cfg.Store.LookupActiveObject(ctx, obj.Repo, obj.Type, obj.Name)
+						if lerr != nil || !ok || refreshed.SyncState != "REMOTE" || refreshed.SegID == "" {
+							continue
+						}
+						obj = refreshed
+						if !cfg.Pins.Acquire(obj.SegID) {
+							continue
+						}
+					}
+				}
 				report.SamplesAttempted++
-				if err := verifyRemoteObjectRange(ctx, cfg.DataRemote, obj); err != nil {
-					report.SamplesFailed = append(report.SamplesFailed, fmt.Sprintf("%s/%s: %v", obj.Type, obj.Name, err))
+				verr := verifyRemoteObjectRange(ctx, cfg.DataRemote, obj)
+				if cfg.Pins != nil && obj.Size > 0 {
+					cfg.Pins.Release(obj.SegID)
+				}
+				if verr != nil {
+					report.SamplesFailed = append(report.SamplesFailed, fmt.Sprintf("%s/%s: %v", obj.Type, obj.Name, verr))
 				}
 			}
 		}
