@@ -360,8 +360,7 @@ func (cf *cipherFlags) buildCipher(ctx context.Context, fs *pflag.FlagSet, a *Ap
 		}
 		opts.NameMode = rc.NameMode
 		opts.NameEncoding = rc.NameEncoding
-		dirEnc := rc.DirNameEncryption
-		opts.DirNameEncryption = &dirEnc
+		opts.DirNameEncryption = new(rc.DirNameEncryption)
 		opts.Suffix = rc.Suffix
 
 	case cf.keyfile != "":
@@ -383,8 +382,7 @@ func (cf *cipherFlags) buildCipher(ctx context.Context, fs *pflag.FlagSet, a *Ap
 			opts.NameEncoding = crypt.NameEncoding(kf.NameEncoding)
 		}
 		if kf.DirNameEncryption != nil {
-			v := *kf.DirNameEncryption
-			opts.DirNameEncryption = &v
+			opts.DirNameEncryption = new(*kf.DirNameEncryption)
 		}
 		if kf.Suffix != "" {
 			opts.Suffix = kf.Suffix
@@ -464,8 +462,7 @@ func (cf *cipherFlags) buildCipher(ctx context.Context, fs *pflag.FlagSet, a *Ap
 		opts.NameEncoding = enc
 	}
 	if fs.Changed("dir-name-enc") {
-		v := cf.dirNameEnc
-		opts.DirNameEncryption = &v
+		opts.DirNameEncryption = new(cf.dirNameEnc)
 	}
 	if fs.Changed("suffix") {
 		if err := crypt.ValidateSuffix(cf.suffix); err != nil {

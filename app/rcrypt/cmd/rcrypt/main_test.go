@@ -86,8 +86,8 @@ func TestSignalContextRestoresDefaultBeforeCancel(t *testing.T) {
 
 	select {
 	case err := <-waitCh:
-		var ee *exec.ExitError
-		if !errors.As(err, &ee) {
+		ee, ok := errors.AsType[*exec.ExitError](err)
+		if !ok {
 			t.Fatalf("Wait err = %v, want *exec.ExitError", err)
 		}
 		ws, ok := ee.Sys().(syscall.WaitStatus)

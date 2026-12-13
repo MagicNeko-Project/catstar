@@ -117,7 +117,7 @@ func TestMagicDefensiveCopy(t *testing.T) {
 }
 
 func TestNonceIncrement(t *testing.T) {
-	for carryLen := 0; carryLen <= NonceSize; carryLen++ {
+	for carryLen := range NonceSize + 1 {
 		var in, want Nonce
 		for i := range carryLen {
 			in[i] = 0xFF

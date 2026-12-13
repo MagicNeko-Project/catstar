@@ -201,16 +201,14 @@ func TestDefaultConfigPathPrecedence(t *testing.T) {
 func TestKeyfileSaveLoadAndPermissions(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "backup.key")
-	dirEnc := false
 
-	magicHex := "deadbeef"
 	in := &Keyfile{
 		Password:          "top-secret",
 		Salt:              "extra-salt",
-		MagicHex:          &magicHex,
+		MagicHex:          new("deadbeef"),
 		NameMode:          "standard",
 		NameEncoding:      "base64",
-		DirNameEncryption: &dirEnc,
+		DirNameEncryption: new(false),
 		Suffix:            "none",
 	}
 
@@ -252,10 +250,21 @@ func TestKeyfileSaveLoadAndPermissions(t *testing.T) {
 	}
 
 	// 0-byte magic ("magic_hex": "") round-trips explicitly and is NOT omitted on save.
-	zeroHex := ""
 	zeroPath := filepath.Join(dir, "zero-magic.key")
-	if err := SaveKeyfile(zeroPath, &Keyfile{Password: "pw", MagicHex: &zeroHex}, false); err != nil {
+	if err := SaveKeyfile(zeroPath, &Keyfile{Password: "pw", MagicHex: new("")}, false); err != nil {
 		t.Fatalf("SaveKeyfile zero magic: %v", err)
+	}
+
+	// Nil Keyfile guards do not panic.
+	var nilKF *Keyfile
+	if err := nilKF.Validate(); err == nil {
+		t.Fatal("expected error from (*Keyfile)(nil).Validate()")
+	}
+	if m, err := nilKF.Magic(); err != nil || m.IsCustom() {
+		t.Fatalf("(*Keyfile)(nil).Magic() = (%+v, %v), want zero default Magic", m, err)
+	}
+	if err := SaveKeyfile(filepath.Join(dir, "nil.key"), nil, false); err == nil {
+		t.Fatal("expected SaveKeyfile(nil) to fail")
 	}
 	rawZero, err := os.ReadFile(zeroPath)
 	if err != nil {

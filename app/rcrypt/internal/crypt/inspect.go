@@ -39,8 +39,7 @@ func Inspect(r io.Reader, totalSize int64, expectedMagic Magic) (*InspectResult,
 		SizeKnown:        totalSize >= 0,
 	}
 	if totalSize >= 0 {
-		encSize := totalSize
-		res.EncryptedSize = &encSize
+		res.EncryptedSize = new(totalSize)
 	}
 
 	header := make([]byte, headerSize)

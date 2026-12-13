@@ -182,7 +182,7 @@ func sanitizeRcloneSectionName(raw string) (string, error) {
 	if sec == "" {
 		return "", errUsage("--name must not be empty")
 	}
-	for i := 0; i < len(sec); i++ {
+	for i := range len(sec) {
 		b := sec[i]
 		if b < 0x20 || b == 0x7f || b == '[' || b == ']' || b == ':' || b == '=' {
 			return "", errUsagef("invalid --name %q: contains disallowed character", raw)

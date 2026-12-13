@@ -127,8 +127,8 @@ func waitForGracefulCancel(t *testing.T, name string, cmd *exec.Cmd, stderr *loc
 
 	select {
 	case err := <-waitCh:
-		var ee *exec.ExitError
-		if !errors.As(err, &ee) {
+		ee, ok := errors.AsType[*exec.ExitError](err)
+		if !ok {
 			t.Fatalf("%s: Wait err = %v, want *exec.ExitError", name, err)
 		}
 		if ee.ExitCode() != 1 {
