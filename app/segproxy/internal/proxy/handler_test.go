@@ -39,10 +39,10 @@ func (s *stubFlusher) Trigger() {
 		s.onTrigger()
 	}
 }
-func (s *stubFlusher) TriggerPressure()                      { s.Trigger() }
+func (s *stubFlusher) TriggerPressure()                                { s.Trigger() }
 func (s *stubFlusher) FlushAndPublish(context.Context) error           { return nil }
 func (s *stubFlusher) FlushAndPublishBestEffort(context.Context) error { return nil }
-func (s *stubFlusher) MarkMetaDirty()                        { s.dirty.Add(1) }
+func (s *stubFlusher) MarkMetaDirty()                                  { s.dirty.Add(1) }
 
 type memRemote struct {
 	mu      sync.Mutex
