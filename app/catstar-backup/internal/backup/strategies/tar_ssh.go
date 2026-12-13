@@ -2,10 +2,10 @@ package strategies
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 
@@ -24,13 +24,13 @@ const (
 )
 
 func isTarFilesChangedWarning(err error) bool {
-	var exitStatus interface{ ExitCode() int }
-	return errors.As(err, &exitStatus) && exitStatus.ExitCode() == tarExitCodeFilesChanged
+	code, ok := exitCodeOf(err)
+	return ok && code == tarExitCodeFilesChanged
 }
 
 func hasPositiveExitCode(err error) bool {
-	var exitStatus interface{ ExitCode() int }
-	return errors.As(err, &exitStatus) && exitStatus.ExitCode() > 0
+	code, ok := exitCodeOf(err)
+	return ok && code > 0
 }
 
 // shellQuote wraps s in POSIX single quotes, escaping embedded single quotes.
@@ -213,9 +213,7 @@ func (engine *TarSSHEngine) executeAgePipeline(ctx context.Context, targetFileNa
 	stageErrs := make([]error, 4)
 	var wg sync.WaitGroup
 
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		err := tarCommand.Wait()
 		tarStderr.Flush()
 		if err != nil {
@@ -244,17 +242,16 @@ func (engine *TarSSHEngine) executeAgePipeline(ctx context.Context, targetFileNa
 			cancelPipeline()
 			stageErrs[2] = fmt.Errorf("age stage failed: %w", ageCloseErr)
 		}
-	}()
+	})
 
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		err := sshCommand.Wait()
 		sshStderr.Flush()
 		if err != nil {
 			cancelPipeline()
 			stageErrs[3] = fmt.Errorf("ssh stage failed: %w", err)
 		}
-	}()
+	})
 	wg.Wait()
 
 	if rootErr := selectPipelineError(stageErrs); rootErr != nil {
@@ -384,9 +381,7 @@ func (engine *TarSSHEngine) executeOpenSSLPipeline(ctx context.Context, targetFi
 	stageErrs := make([]error, 4)
 	var wg sync.WaitGroup
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		err := tarCommand.Wait()
 		tarStderr.Flush()
 		if err != nil {
@@ -408,10 +403,9 @@ func (engine *TarSSHEngine) executeOpenSSLPipeline(ctx context.Context, targetFi
 			cancelPipeline()
 			stageErrs[1] = fmt.Errorf("zstd stage failed: %w", closeErr)
 		}
-	}()
+	})
 
 	waitSubprocess := func(idx int, name string, proc Process, stderr *slogWriter) {
-		defer wg.Done()
 		err := proc.Wait()
 		stderr.Flush()
 		if err != nil {
@@ -420,9 +414,8 @@ func (engine *TarSSHEngine) executeOpenSSLPipeline(ctx context.Context, targetFi
 		}
 	}
 
-	wg.Add(2)
-	go waitSubprocess(2, "openssl", sslCommand, sslStderr)
-	go waitSubprocess(3, "ssh", sshCommand, sshStderr)
+	wg.Go(func() { waitSubprocess(2, "openssl", sslCommand, sslStderr) })
+	wg.Go(func() { waitSubprocess(3, "ssh", sshCommand, sshStderr) })
 	wg.Wait()
 
 	if rootErr := selectPipelineError(stageErrs); rootErr != nil {
@@ -439,14 +432,14 @@ func (engine *TarSSHEngine) executeOpenSSLPipeline(ctx context.Context, targetFi
 // outranks signal-terminated upstream stages (SIGPIPE/SIGKILL) or in-process
 // zstd write errors, falling back to any stage error.
 func selectPipelineError(stageErrs []error) error {
-	for i := len(stageErrs) - 1; i >= 0; i-- {
-		if stageErrs[i] != nil && hasPositiveExitCode(stageErrs[i]) {
-			return stageErrs[i]
+	for _, err := range slices.Backward(stageErrs) {
+		if err != nil && hasPositiveExitCode(err) {
+			return err
 		}
 	}
-	for i := len(stageErrs) - 1; i >= 0; i-- {
-		if stageErrs[i] != nil {
-			return stageErrs[i]
+	for _, err := range slices.Backward(stageErrs) {
+		if err != nil {
+			return err
 		}
 	}
 	return nil

@@ -105,7 +105,7 @@ type ResticConfig struct {
 
 // UseOneFileSystem reports whether restic should pass --one-file-system (defaults to true).
 func (c *ResticConfig) UseOneFileSystem() bool {
-	return c.OneFileSystem == nil || *c.OneFileSystem
+	return c == nil || c.OneFileSystem == nil || *c.OneFileSystem
 }
 
 type BtrfsResticConfig struct {
@@ -433,9 +433,8 @@ func ValidateResticGroupBy(raw string) error {
 	if raw == "" {
 		return nil
 	}
-	parts := strings.Split(raw, ",")
-	seen := make(map[string]struct{}, len(parts))
-	for _, part := range parts {
+	seen := make(map[string]struct{}, 3)
+	for part := range strings.SplitSeq(raw, ",") {
 		var canonical string
 		switch part {
 		case "host", "hosts":

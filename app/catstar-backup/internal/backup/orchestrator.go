@@ -53,6 +53,16 @@ func NewOrchestrator(
 	}
 }
 
+type partialSuccessError interface {
+	error
+	IsPartialSuccess() bool
+}
+
+type exitCodeError interface {
+	error
+	ExitCode() int
+}
+
 // Run executes all configured engines sequentially and aggregates outcomes.
 // When multiple engines fail, the exit code follows last-fatal-wins (defaulting to 1
 // if no fatal engine reported a positive code); if only partial-success errors occur,
@@ -61,7 +71,7 @@ func (orchestrator *Orchestrator) Run(ctx context.Context) RunResult {
 	orchestrator.logger.Info("Starting backup orchestration")
 
 	if orchestrator.config.Notifications.SendVerbose {
-		startTimestamp := orchestrator.clockProvider.Now().Format("2006-01-02 15:04:05")
+		startTimestamp := orchestrator.clockProvider.Now().Format(time.DateTime)
 		startMessage := fmt.Sprintf("%s 开始备份时间: %s", orchestrator.config.App.MachineName, startTimestamp)
 		orchestrator.notifier.Send(ctx, startMessage)
 	}
@@ -81,16 +91,14 @@ func (orchestrator *Orchestrator) Run(ctx context.Context) RunResult {
 		}
 
 		if err := engine.Execute(ctx); err != nil {
-			var partial interface{ IsPartialSuccess() bool }
-			var exitStatus interface{ ExitCode() int }
 			code := 0
-			if errors.As(err, &exitStatus) {
+			if exitStatus, ok := errors.AsType[exitCodeError](err); ok {
 				if c := exitStatus.ExitCode(); c > 0 && c <= 255 {
 					code = c
 				}
 			}
 
-			if errors.As(err, &partial) && partial.IsPartialSuccess() {
+			if partial, ok := errors.AsType[partialSuccessError](err); ok && partial.IsPartialSuccess() {
 				hasPartial = true
 				if code != 0 {
 					partialExitCode = code
@@ -118,7 +126,7 @@ func (orchestrator *Orchestrator) Run(ctx context.Context) RunResult {
 		endCtx, cancelEnd := context.WithTimeout(context.WithoutCancel(ctx), defaultEndNotificationTimeout)
 		defer cancelEnd()
 
-		endTimestamp := orchestrator.clockProvider.Now().Format("2006-01-02 15:04:05")
+		endTimestamp := orchestrator.clockProvider.Now().Format(time.DateTime)
 		endMessage := fmt.Sprintf("%s 结束备份时间: %s", orchestrator.config.App.MachineName, endTimestamp)
 		orchestrator.notifier.Send(endCtx, endMessage)
 	}

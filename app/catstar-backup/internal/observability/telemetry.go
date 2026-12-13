@@ -31,8 +31,7 @@ const (
 // SanitizeRequestError strips the request URL from *url.Error so secret-bearing
 // URLs (Healthchecks.io UUIDs, tokens, webhooks) never leak into error strings.
 func SanitizeRequestError(err error) error {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
 		return fmt.Errorf("%s request failed: %w", urlErr.Op, urlErr.Err)
 	}
 	return err
@@ -93,8 +92,8 @@ func addPercentEncodedVariants(dst *[]string, secret string) {
 	}
 
 	addWithHexCases(secret)
-	if userInfo := url.UserPassword("u", secret).String(); strings.HasPrefix(userInfo, "u:") {
-		addWithHexCases(userInfo[2:])
+	if encoded, ok := strings.CutPrefix(url.UserPassword("u", secret).String(), "u:"); ok {
+		addWithHexCases(encoded)
 	}
 	queryEscaped := url.QueryEscape(secret)
 	addWithHexCases(queryEscaped)
@@ -152,19 +151,16 @@ func extractRepoSecrets(repo string) []string {
 			addPercentEncodedVariants(&out, pw)
 		}
 	}
-	if schemeIdx := strings.Index(candidate, "://"); schemeIdx >= 0 {
-		authority := candidate[schemeIdx+3:]
+	if _, authority, ok := strings.Cut(candidate, "://"); ok {
 		if slashIdx := strings.IndexAny(authority, "/?#"); slashIdx >= 0 {
 			authority = authority[:slashIdx]
 		}
 		if atIdx := strings.LastIndexByte(authority, '@'); atIdx >= 0 {
 			userinfo := authority[:atIdx]
-			if colonIdx := strings.IndexByte(userinfo, ':'); colonIdx >= 0 {
-				if rawPw := userinfo[colonIdx+1:]; rawPw != "" {
-					addPercentEncodedVariants(&out, rawPw)
-					if decoded, err := url.PathUnescape(rawPw); err == nil && decoded != "" && decoded != rawPw {
-						addPercentEncodedVariants(&out, decoded)
-					}
+			if _, rawPw, ok := strings.Cut(userinfo, ":"); ok && rawPw != "" {
+				addPercentEncodedVariants(&out, rawPw)
+				if decoded, err := url.PathUnescape(rawPw); err == nil && decoded != "" && decoded != rawPw {
+					addPercentEncodedVariants(&out, decoded)
 				}
 			}
 		}
@@ -395,11 +391,14 @@ type TelemetryClient struct {
 	redactor   *SecretRedactor
 }
 
-func NewTelemetryClient(configuration *config.Config, httpClient HTTPDoer) *TelemetryClient {
+func NewTelemetryClient(configuration *config.Config, httpClient HTTPDoer, redactor *SecretRedactor) *TelemetryClient {
+	if redactor == nil {
+		redactor = NewSecretRedactorFromConfig(configuration)
+	}
 	return &TelemetryClient{
 		config:     configuration,
 		httpClient: httpClient,
-		redactor:   NewSecretRedactorFromConfig(configuration),
+		redactor:   redactor,
 	}
 }
 

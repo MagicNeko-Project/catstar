@@ -58,7 +58,7 @@ func NewApp(configuration *config.Config, outputStream io.Writer, clockProvider 
 	telemetryHTTPClient := observability.NewHardenedHTTPClient(defaultTelemetryTimeout)
 	notificationHTTPClient := observability.NewHardenedHTTPClient(defaultNotificationTimeout)
 
-	telemetryClient := observability.NewTelemetryClient(configuration, telemetryHTTPClient)
+	telemetryClient := observability.NewTelemetryClient(configuration, telemetryHTTPClient, secretRedactor)
 	compositeNotifier := notify.NewCompositeNotifier(configuration, logger, notificationHTTPClient)
 	commandFactory := strategies.NewDefaultCommandFactory(logger)
 
@@ -160,8 +160,8 @@ func (app *App) Run(ctx context.Context) int {
 			partialMessage := fmt.Sprintf("%s 备份部分完成⚠️（部分文件不可读，快照已保存）\n状态码：%d\n开始：%s\n结束：%s\n%s",
 				app.config.App.MachineName,
 				result.ExitCode,
-				backupStartTime.Format("2006-01-02 15:04:05"),
-				backupEndTime.Format("2006-01-02 15:04:05"),
+				backupStartTime.Format(time.DateTime),
+				backupEndTime.Format(time.DateTime),
 				journalLink,
 			)
 			app.notifier.Send(reportCtx, partialMessage)
@@ -172,8 +172,8 @@ func (app *App) Run(ctx context.Context) int {
 		failureMessage := fmt.Sprintf("%s 备份失败❌！\n错误码：%d\n开始：%s\n结束：%s\n%s",
 			app.config.App.MachineName,
 			result.ExitCode,
-			backupStartTime.Format("2006-01-02 15:04:05"),
-			backupEndTime.Format("2006-01-02 15:04:05"),
+			backupStartTime.Format(time.DateTime),
+			backupEndTime.Format(time.DateTime),
 			journalLink,
 		)
 		app.notifier.Send(reportCtx, failureMessage)
@@ -188,8 +188,8 @@ func (app *App) Run(ctx context.Context) int {
 			journalLink := uploadOrInline()
 			successMessage := fmt.Sprintf("%s 备份完成✅\n开始：%s\n结束：%s\n%s",
 				app.config.App.MachineName,
-				backupStartTime.Format("2006-01-02 15:04:05"),
-				backupEndTime.Format("2006-01-02 15:04:05"),
+				backupStartTime.Format(time.DateTime),
+				backupEndTime.Format(time.DateTime),
 				journalLink,
 			)
 			app.notifier.SendSummary(reportCtx, successMessage)

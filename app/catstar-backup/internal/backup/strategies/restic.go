@@ -2,7 +2,6 @@ package strategies
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -15,8 +14,8 @@ import (
 const resticExitCodeIncomplete = 3
 
 func isResticIncompleteSnapshot(err error) bool {
-	var exitStatus interface{ ExitCode() int }
-	return errors.As(err, &exitStatus) && exitStatus.ExitCode() == resticExitCodeIncomplete
+	code, ok := exitCodeOf(err)
+	return ok && code == resticExitCodeIncomplete
 }
 
 func buildResticEnvironment(repository, password string, packSize int, cacheDirectory string) []string {

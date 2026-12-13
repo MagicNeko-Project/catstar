@@ -2,16 +2,11 @@ package strategies
 
 import (
 	"context"
-	"errors"
-	"reflect"
 	"slices"
 	"testing"
 
 	"github.com/MagicNeko-Project/catstar-backup/internal/config"
 )
-
-func intPtr(v int) *int       { return &v }
-func strPtr(v string) *string { return &v }
 
 func TestResticForgetEngine_ArgsAndEnvironment(t *testing.T) {
 	mockFactory := NewMockCommandFactory()
@@ -20,17 +15,17 @@ func TestResticForgetEngine_ArgsAndEnvironment(t *testing.T) {
 		Password:    "super-secret",
 		PackSize:    64,
 		CacheDir:    "/var/cache/restic",
-		KeepLast:    intPtr(3),
-		KeepHourly:  intPtr(12),
-		KeepDaily:   intPtr(7),
-		KeepWeekly:  intPtr(4),
-		KeepMonthly: intPtr(6),
-		KeepYearly:  intPtr(2),
+		KeepLast:    new(3),
+		KeepHourly:  new(12),
+		KeepDaily:   new(7),
+		KeepWeekly:  new(4),
+		KeepMonthly: new(6),
+		KeepYearly:  new(2),
 		KeepWithin:  "14d",
 		Hosts:       []string{"node-1", "-tricky-host"},
 		Tags:        []string{"daily"},
 		Paths:       []string{"/srv/data"},
-		GroupBy:     strPtr("host,paths"),
+		GroupBy:     new("host,paths"),
 		Prune:       true,
 		DryRun:      true,
 	}
@@ -48,7 +43,7 @@ func TestResticForgetEngine_ArgsAndEnvironment(t *testing.T) {
 	}
 
 	versionCmd := mockFactory.Processes[0]
-	if versionCmd.Name != "restic" || !reflect.DeepEqual(versionCmd.Args, []string{"version"}) {
+	if versionCmd.Name != "restic" || !slices.Equal(versionCmd.Args, []string{"version"}) {
 		t.Fatalf("unexpected version command: %s %v", versionCmd.Name, versionCmd.Args)
 	}
 
@@ -70,7 +65,7 @@ func TestResticForgetEngine_ArgsAndEnvironment(t *testing.T) {
 		"--prune",
 		"--dry-run",
 	}
-	if forgetCmd.Name != "restic" || !reflect.DeepEqual(forgetCmd.Args, wantArgs) {
+	if forgetCmd.Name != "restic" || !slices.Equal(forgetCmd.Args, wantArgs) {
 		t.Fatalf("forget args = %v, want %v", forgetCmd.Args, wantArgs)
 	}
 
@@ -92,7 +87,7 @@ func TestResticForgetEngine_GroupByEmptyAndMinimalDefaults(t *testing.T) {
 		cfg := &config.ResticForgetConfig{
 			Repository: "/tmp/repo",
 			Password:   "pw",
-			KeepDaily:  intPtr(7),
+			KeepDaily:  new(7),
 		}
 
 		engine := NewResticForgetEngine("forget-default", cfg, discardLogger(), mockFactory)
@@ -102,7 +97,7 @@ func TestResticForgetEngine_GroupByEmptyAndMinimalDefaults(t *testing.T) {
 
 		forgetCmd := mockFactory.Processes[1]
 		wantArgs := []string{"forget", "--keep-daily=7"}
-		if !reflect.DeepEqual(forgetCmd.Args, wantArgs) {
+		if !slices.Equal(forgetCmd.Args, wantArgs) {
 			t.Fatalf("forget args = %v, want %v", forgetCmd.Args, wantArgs)
 		}
 	})
@@ -112,8 +107,8 @@ func TestResticForgetEngine_GroupByEmptyAndMinimalDefaults(t *testing.T) {
 		cfg := &config.ResticForgetConfig{
 			Repository: "/tmp/repo",
 			Password:   "pw",
-			KeepDaily:  intPtr(7),
-			GroupBy:    strPtr(""),
+			KeepDaily:  new(7),
+			GroupBy:    new(""),
 		}
 
 		engine := NewResticForgetEngine("forget-nogroup", cfg, discardLogger(), mockFactory)
@@ -123,7 +118,7 @@ func TestResticForgetEngine_GroupByEmptyAndMinimalDefaults(t *testing.T) {
 
 		forgetCmd := mockFactory.Processes[1]
 		wantArgs := []string{"forget", "--keep-daily=7", "--group-by="}
-		if !reflect.DeepEqual(forgetCmd.Args, wantArgs) {
+		if !slices.Equal(forgetCmd.Args, wantArgs) {
 			t.Fatalf("forget args = %v, want %v", forgetCmd.Args, wantArgs)
 		}
 	})
@@ -136,12 +131,12 @@ func TestResticForgetEngine_ValidationAndFailurePropagation(t *testing.T) {
 	}{
 		{"nil config", nil},
 		{"empty policy", &config.ResticForgetConfig{Repository: "/tmp/repo", Password: "pw"}},
-		{"non-positive keep_daily", &config.ResticForgetConfig{Repository: "/tmp/repo", Password: "pw", KeepDaily: intPtr(0)}},
+		{"non-positive keep_daily", &config.ResticForgetConfig{Repository: "/tmp/repo", Password: "pw", KeepDaily: new(0)}},
 		{"invalid keep_within", &config.ResticForgetConfig{Repository: "/tmp/repo", Password: "pw", KeepWithin: "7w"}},
-		{"invalid group_by", &config.ResticForgetConfig{Repository: "/tmp/repo", Password: "pw", KeepLast: intPtr(1), GroupBy: strPtr("hostname")}},
-		{"rejected none group_by", &config.ResticForgetConfig{Repository: "/tmp/repo", Password: "pw", KeepLast: intPtr(1), GroupBy: strPtr("none")}},
-		{"blank tag", &config.ResticForgetConfig{Repository: "/tmp/repo", Password: "pw", KeepLast: intPtr(1), Tags: []string{""}}},
-		{"control char host", &config.ResticForgetConfig{Repository: "/tmp/repo", Password: "pw", KeepLast: intPtr(1), Hosts: []string{"bad\x1bhost"}}},
+		{"invalid group_by", &config.ResticForgetConfig{Repository: "/tmp/repo", Password: "pw", KeepLast: new(1), GroupBy: new("hostname")}},
+		{"rejected none group_by", &config.ResticForgetConfig{Repository: "/tmp/repo", Password: "pw", KeepLast: new(1), GroupBy: new("none")}},
+		{"blank tag", &config.ResticForgetConfig{Repository: "/tmp/repo", Password: "pw", KeepLast: new(1), Tags: []string{""}}},
+		{"control char host", &config.ResticForgetConfig{Repository: "/tmp/repo", Password: "pw", KeepLast: new(1), Hosts: []string{"bad\x1bhost"}}},
 	}
 	for _, tc := range invalidConfigs {
 		t.Run("rejects "+tc.name, func(t *testing.T) {
@@ -167,11 +162,10 @@ func TestResticForgetEngine_ValidationAndFailurePropagation(t *testing.T) {
 		engine := NewResticForgetEngine("forget-ver-fail", &config.ResticForgetConfig{
 			Repository: "/tmp/repo",
 			Password:   "pw",
-			KeepLast:   intPtr(1),
+			KeepLast:   new(1),
 		}, discardLogger(), mockFactory)
 		err := engine.Execute(context.Background())
-		var exitErr interface{ ExitCode() int }
-		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 127 {
+		if code, ok := exitCodeOf(err); !ok || code != 127 {
 			t.Fatalf("expected ExitCode 127, got err=%v", err)
 		}
 		if len(mockFactory.Processes) != 1 {
@@ -190,11 +184,10 @@ func TestResticForgetEngine_ValidationAndFailurePropagation(t *testing.T) {
 		engine := NewResticForgetEngine("forget-fail", &config.ResticForgetConfig{
 			Repository: "/tmp/missing",
 			Password:   "pw",
-			KeepLast:   intPtr(1),
+			KeepLast:   new(1),
 		}, discardLogger(), mockFactory)
 		err := engine.Execute(context.Background())
-		var exitErr interface{ ExitCode() int }
-		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 10 {
+		if code, ok := exitCodeOf(err); !ok || code != 10 {
 			t.Fatalf("expected ExitCode 10, got err=%v", err)
 		}
 	})
@@ -237,7 +230,7 @@ func TestResticPruneEngine(t *testing.T) {
 				wantArgs = append(wantArgs, "--dry-run")
 			}
 			pruneCmd := mockFactory.Processes[1]
-			if pruneCmd.Name != "restic" || !reflect.DeepEqual(pruneCmd.Args, wantArgs) {
+			if pruneCmd.Name != "restic" || !slices.Equal(pruneCmd.Args, wantArgs) {
 				t.Fatalf("prune args = %v, want %v", pruneCmd.Args, wantArgs)
 			}
 			for _, wantEnv := range []string{
@@ -266,8 +259,7 @@ func TestResticPruneEngine(t *testing.T) {
 			Password:   "pw",
 		}, discardLogger(), mockFactory)
 		err := engine.Execute(context.Background())
-		var exitErr interface{ ExitCode() int }
-		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 127 {
+		if code, ok := exitCodeOf(err); !ok || code != 127 {
 			t.Fatalf("expected ExitCode 127, got err=%v", err)
 		}
 		if len(mockFactory.Processes) != 1 {
@@ -288,8 +280,7 @@ func TestResticPruneEngine(t *testing.T) {
 			Password:   "pw",
 		}, discardLogger(), mockFactory)
 		err := engine.Execute(context.Background())
-		var exitErr interface{ ExitCode() int }
-		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 11 {
+		if code, ok := exitCodeOf(err); !ok || code != 11 {
 			t.Fatalf("expected ExitCode 11, got err=%v", err)
 		}
 	})

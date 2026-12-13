@@ -60,10 +60,9 @@ func TestResticEngine_Success(t *testing.T) {
 
 func TestResticEngine_OneFileSystemFalse(t *testing.T) {
 	mockFactory := NewMockCommandFactory()
-	disableOFS := false
 	resticConfig := &config.ResticConfig{
 		Root:          "/data",
-		OneFileSystem: &disableOFS,
+		OneFileSystem: new(false),
 	}
 	engine := NewResticEngine("restic_subvols", resticConfig, discardLogger(), mockFactory)
 

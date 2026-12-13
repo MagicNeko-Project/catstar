@@ -4,15 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/MagicNeko-Project/catstar-backup/internal/config"
 )
@@ -62,19 +63,29 @@ func acquireDirectoryLock(dirPath string) (func(), error) {
 		_ = dirFile.Close()
 		return nil, fmt.Errorf("snapshots root %q is not a directory", dirPath)
 	}
-	for {
-		err = syscall.Flock(int(dirFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if !errors.Is(err, syscall.EINTR) {
-			break
-		}
-	}
-	runtime.KeepAlive(dirFile)
+	rawConn, err := dirFile.SyscallConn()
 	if err != nil {
 		_ = dirFile.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-			return nil, fmt.Errorf("snapshots root %q is locked by another running backup: %w", dirPath, err)
+		return nil, fmt.Errorf("failed to access snapshots root %q descriptor for locking: %w", dirPath, err)
+	}
+	var flockErr error
+	if ctrlErr := rawConn.Control(func(fd uintptr) {
+		for {
+			flockErr = unix.Flock(int(fd), unix.LOCK_EX|unix.LOCK_NB)
+			if !errors.Is(flockErr, unix.EINTR) {
+				break
+			}
 		}
-		return nil, fmt.Errorf("failed to lock snapshots root %q: %w", dirPath, err)
+	}); ctrlErr != nil {
+		_ = dirFile.Close()
+		return nil, fmt.Errorf("failed to lock snapshots root %q: %w", dirPath, ctrlErr)
+	}
+	if flockErr != nil {
+		_ = dirFile.Close()
+		if errors.Is(flockErr, unix.EWOULDBLOCK) || errors.Is(flockErr, unix.EAGAIN) {
+			return nil, fmt.Errorf("snapshots root %q is locked by another running backup: %w", dirPath, flockErr)
+		}
+		return nil, fmt.Errorf("failed to lock snapshots root %q: %w", dirPath, flockErr)
 	}
 	return func() {
 		_ = dirFile.Close()
@@ -142,7 +153,7 @@ func (engine *BtrfsResticEngine) Execute(ctx context.Context) error {
 		dest := snapshotDestinations[key]
 		if _, err := os.Lstat(dest); err == nil {
 			return fmt.Errorf("snapshot destination %q still exists after cleanup; refusing to create nested snapshot", dest)
-		} else if !os.IsNotExist(err) {
+		} else if !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("failed to stat snapshot destination %q: %w", dest, err)
 		}
 	}

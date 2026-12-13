@@ -84,23 +84,23 @@ func (factory *DefaultCommandFactory) Create(ctx context.Context, commandName st
 	}
 	command.WaitDelay = waitDelay
 
-	return &DefaultProcess{
+	return &defaultProcess{
 		command: command,
 		logger:  factory.logger,
 	}
 }
 
-type DefaultProcess struct {
+type defaultProcess struct {
 	command *exec.Cmd
 	logger  *slog.Logger
 }
 
-func (process *DefaultProcess) Start() error {
+func (process *defaultProcess) Start() error {
 	process.logger.Debug("Starting process", "command", process.command.Path, "arguments", process.command.Args)
 	return process.command.Start()
 }
 
-func (process *DefaultProcess) Wait() error {
+func (process *defaultProcess) Wait() error {
 	err := process.command.Wait()
 	if err != nil {
 		process.logger.Error("Process exited with error", "command", process.command.Path, "error", err)
@@ -110,19 +110,19 @@ func (process *DefaultProcess) Wait() error {
 	return err
 }
 
-func (process *DefaultProcess) SetStdin(reader io.Reader) {
+func (process *defaultProcess) SetStdin(reader io.Reader) {
 	process.command.Stdin = reader
 }
 
-func (process *DefaultProcess) SetStdout(writer io.Writer) {
+func (process *defaultProcess) SetStdout(writer io.Writer) {
 	process.command.Stdout = writer
 }
 
-func (process *DefaultProcess) SetStderr(writer io.Writer) {
+func (process *defaultProcess) SetStderr(writer io.Writer) {
 	process.command.Stderr = writer
 }
 
-func (process *DefaultProcess) SetEnv(environmentVariables []string) {
+func (process *defaultProcess) SetEnv(environmentVariables []string) {
 	process.command.Env = environmentVariables
 }
 

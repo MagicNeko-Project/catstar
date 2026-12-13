@@ -2,7 +2,6 @@ package notify
 
 import (
 	"context"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -41,7 +40,7 @@ func TestCompositeNotifier_FanOut(t *testing.T) {
 	mockNotifierA := &MockNotifier{name: "MockA"}
 	mockNotifierB := &MockNotifier{name: "MockB"}
 
-	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	discardLogger := slog.New(slog.DiscardHandler)
 
 	composite := &CompositeNotifier{
 		notifiers: []Notifier{mockNotifierA, mockNotifierB},
@@ -75,28 +74,28 @@ func TestTelegramNotifier_Integration(t *testing.T) {
 	}))
 	defer mockServer.Close()
 
-	telegramNotifier := &TelegramNotifier{
-		Token:   "TEST_TOKEN",
-		ChatID:  "123",
-		BaseURL: mockServer.URL + "/botTEST_TOKEN/sendMessage",
+	telegram := &telegramNotifier{
+		token:   "TEST_TOKEN",
+		chatID:  "123",
+		baseURL: mockServer.URL + "/botTEST_TOKEN/sendMessage",
 		client:  mockServer.Client(),
 	}
 
 	ctx, cancelTimeout := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancelTimeout()
 
-	if err := telegramNotifier.Send(ctx, "test"); err != nil {
+	if err := telegram.Send(ctx, "test"); err != nil {
 		t.Fatalf("expected successful send to mock server, got error: %v", err)
 	}
 
-	badTelegramNotifier := &TelegramNotifier{
-		Token:   "BAD_TOKEN",
-		ChatID:  "123",
-		BaseURL: mockServer.URL + "/bad_path",
+	badTelegram := &telegramNotifier{
+		token:   "BAD_TOKEN",
+		chatID:  "123",
+		baseURL: mockServer.URL + "/bad_path",
 		client:  mockServer.Client(),
 	}
 
-	if err := badTelegramNotifier.Send(ctx, "test"); err == nil {
+	if err := badTelegram.Send(ctx, "test"); err == nil {
 		t.Fatalf("expected error from 404 response, got nil")
 	}
 }
@@ -111,51 +110,51 @@ func TestDiscordNotifier_Integration(t *testing.T) {
 	}))
 	defer mockServer.Close()
 
-	discordNotifier := &DiscordNotifier{
-		WebhookURL: mockServer.URL + "/webhook",
-		Username:   "backup-bot",
+	discord := &discordNotifier{
+		webhookURL: mockServer.URL + "/webhook",
+		username:   "backup-bot",
 		client:     mockServer.Client(),
 	}
 
 	ctx := context.Background()
-	if err := discordNotifier.Send(ctx, "test message"); err != nil {
+	if err := discord.Send(ctx, "test message"); err != nil {
 		t.Fatalf("expected successful discord message dispatch, got error: %v", err)
 	}
 
-	if err := discordNotifier.SendSummary(ctx, "test summary"); err != nil {
+	if err := discord.SendSummary(ctx, "test summary"); err != nil {
 		t.Fatalf("expected successful discord summary dispatch, got error: %v", err)
 	}
 
-	discordNotifierSkip := &DiscordNotifier{
-		WebhookURL:  mockServer.URL + "/webhook",
-		Username:    "backup-bot",
-		SkipSummary: true,
+	discordSkip := &discordNotifier{
+		webhookURL:  mockServer.URL + "/webhook",
+		username:    "backup-bot",
+		skipSummary: true,
 		client:      mockServer.Client(),
 	}
-	if err := discordNotifierSkip.SendSummary(ctx, "test summary"); err != nil {
+	if err := discordSkip.SendSummary(ctx, "test summary"); err != nil {
 		t.Fatalf("expected skipped summary to return nil error, got: %v", err)
 	}
 }
 
 func TestDebugNotifier(t *testing.T) {
-	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	debugNotifier := &DebugNotifier{
+	discardLogger := slog.New(slog.DiscardHandler)
+	debug := &debugNotifier{
 		logger: discardLogger,
 	}
 
 	ctx := context.Background()
-	if err := debugNotifier.Send(ctx, "debug test"); err != nil {
+	if err := debug.Send(ctx, "debug test"); err != nil {
 		t.Fatalf("expected debug notifier send to succeed, got: %v", err)
 	}
-	if err := debugNotifier.SendSummary(ctx, "debug summary"); err != nil {
+	if err := debug.SendSummary(ctx, "debug summary"); err != nil {
 		t.Fatalf("expected debug notifier summary to succeed, got: %v", err)
 	}
 
-	debugNotifierSkip := &DebugNotifier{
-		SkipSummary: true,
+	debugSkip := &debugNotifier{
+		skipSummary: true,
 		logger:      discardLogger,
 	}
-	if err := debugNotifierSkip.SendSummary(ctx, "debug summary"); err != nil {
+	if err := debugSkip.SendSummary(ctx, "debug summary"); err != nil {
 		t.Fatalf("expected skipped debug summary to return nil, got: %v", err)
 	}
 }
@@ -175,7 +174,7 @@ func TestNewCompositeNotifier_Builder(t *testing.T) {
 		},
 	}
 
-	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	discardLogger := slog.New(slog.DiscardHandler)
 	dummyHTTP := &http.Client{}
 	composite := NewCompositeNotifier(testConfig, discardLogger, dummyHTTP)
 
@@ -191,10 +190,10 @@ func TestNotifiers_DoNotLeakSecretsInErrors(t *testing.T) {
 	closedServer.Close()
 
 	secretToken := "999999:SUPER_SECRET_BOT_TOKEN"
-	telegram := &TelegramNotifier{
-		Token:   secretToken,
-		ChatID:  "123",
-		BaseURL: closedURL + "/bot" + secretToken + "/sendMessage",
+	telegram := &telegramNotifier{
+		token:   secretToken,
+		chatID:  "123",
+		baseURL: closedURL + "/bot" + secretToken + "/sendMessage",
 		client:  &http.Client{Timeout: time.Second},
 	}
 	err := telegram.Send(context.Background(), "hello")
@@ -206,9 +205,9 @@ func TestNotifiers_DoNotLeakSecretsInErrors(t *testing.T) {
 	}
 
 	discordSecret := "DISCORD_WEBHOOK_SECRET_XYZ"
-	discord := &DiscordNotifier{
-		WebhookURL: closedURL + "/api/webhooks/12345/" + discordSecret,
-		Username:   "backup-bot",
+	discord := &discordNotifier{
+		webhookURL: closedURL + "/api/webhooks/12345/" + discordSecret,
+		username:   "backup-bot",
 		client:     &http.Client{Timeout: time.Second},
 	}
 	err = discord.Send(context.Background(), "hello")

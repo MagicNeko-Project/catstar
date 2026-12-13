@@ -3,17 +3,16 @@ package notify
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"mime/multipart"
 	"net/http"
-	"net/url"
 	"sync"
 	"time"
 
 	"github.com/MagicNeko-Project/catstar-backup/internal/config"
+	"github.com/MagicNeko-Project/catstar-backup/internal/observability"
 )
 
 const defaultNotificationTimeout = 10 * time.Second
@@ -41,26 +40,26 @@ func NewCompositeNotifier(configuration *config.Config, logger *slog.Logger, htt
 	var notifiers []Notifier
 
 	if configuration.Notifications.Telegram != nil {
-		notifiers = append(notifiers, &TelegramNotifier{
-			Token:       configuration.Notifications.Telegram.BotToken,
-			ChatID:      configuration.Notifications.Telegram.ChatID,
-			SkipSummary: configuration.Notifications.Telegram.SkipSummary,
+		notifiers = append(notifiers, &telegramNotifier{
+			token:       configuration.Notifications.Telegram.BotToken,
+			chatID:      configuration.Notifications.Telegram.ChatID,
+			skipSummary: configuration.Notifications.Telegram.SkipSummary,
 			client:      httpClient,
 		})
 	}
 
 	if configuration.Notifications.Discord != nil {
-		notifiers = append(notifiers, &DiscordNotifier{
-			WebhookURL:  configuration.Notifications.Discord.WebhookURL,
-			Username:    configuration.Notifications.Discord.Username,
-			SkipSummary: configuration.Notifications.Discord.SkipSummary,
+		notifiers = append(notifiers, &discordNotifier{
+			webhookURL:  configuration.Notifications.Discord.WebhookURL,
+			username:    configuration.Notifications.Discord.Username,
+			skipSummary: configuration.Notifications.Discord.SkipSummary,
 			client:      httpClient,
 		})
 	}
 
 	if configuration.Notifications.Debug != nil && configuration.Notifications.Debug.Enabled {
-		notifiers = append(notifiers, &DebugNotifier{
-			SkipSummary: configuration.Notifications.Debug.SkipSummary,
+		notifiers = append(notifiers, &debugNotifier{
+			skipSummary: configuration.Notifications.Debug.SkipSummary,
 			logger:      logger,
 		})
 	}
@@ -77,11 +76,8 @@ func (composite *CompositeNotifier) dispatch(ctx context.Context, label string, 
 	}
 
 	var waitGroup sync.WaitGroup
-	for _, registeredNotifier := range composite.notifiers {
-		waitGroup.Add(1)
-		go func(notifier Notifier) {
-			defer waitGroup.Done()
-
+	for _, notifier := range composite.notifiers {
+		waitGroup.Go(func() {
 			timeoutContext, cancelTimeout := context.WithTimeout(ctx, defaultNotificationTimeout)
 			defer cancelTimeout()
 
@@ -91,7 +87,7 @@ func (composite *CompositeNotifier) dispatch(ctx context.Context, label string, 
 					"error", err,
 				)
 			}
-		}(registeredNotifier)
+		})
 	}
 	waitGroup.Wait()
 }
@@ -110,49 +106,39 @@ func (composite *CompositeNotifier) SendSummary(ctx context.Context, message str
 	})
 }
 
-// sanitizeRequestError strips the request URL from *url.Error so tokens or
-// webhook secrets embedded in endpoint URLs never leak into logs or uploads.
-func sanitizeRequestError(err error) error {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
-		return fmt.Errorf("%s request failed: %w", urlErr.Op, urlErr.Err)
-	}
-	return err
-}
-
 // --- Telegram Notifier ---
 
-type TelegramNotifier struct {
-	Token       string
-	ChatID      string
-	SkipSummary bool
-	BaseURL     string
+type telegramNotifier struct {
+	token       string
+	chatID      string
+	skipSummary bool
+	baseURL     string
 	client      HTTPDoer
 }
 
-func (telegram *TelegramNotifier) Name() string { return "telegram" }
+func (telegram *telegramNotifier) Name() string { return "telegram" }
 
-func (telegram *TelegramNotifier) Send(ctx context.Context, message string) error {
-	endpointURL := telegram.BaseURL
+func (telegram *telegramNotifier) Send(ctx context.Context, message string) error {
+	endpointURL := telegram.baseURL
 	if endpointURL == "" {
-		endpointURL = fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", telegram.Token)
+		endpointURL = fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", telegram.token)
 	}
 
 	var payloadBuffer bytes.Buffer
 	multipartWriter := multipart.NewWriter(&payloadBuffer)
-	_ = multipartWriter.WriteField("chat_id", telegram.ChatID)
+	_ = multipartWriter.WriteField("chat_id", telegram.chatID)
 	_ = multipartWriter.WriteField("text", message)
 	_ = multipartWriter.Close()
 
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, &payloadBuffer)
 	if err != nil {
-		return fmt.Errorf("failed to create telegram request: %w", sanitizeRequestError(err))
+		return fmt.Errorf("failed to create telegram request: %w", observability.SanitizeRequestError(err))
 	}
 	request.Header.Set("Content-Type", multipartWriter.FormDataContentType())
 
 	response, err := telegram.client.Do(request)
 	if err != nil {
-		return fmt.Errorf("failed to dispatch telegram notification: %w", sanitizeRequestError(err))
+		return fmt.Errorf("failed to dispatch telegram notification: %w", observability.SanitizeRequestError(err))
 	}
 	defer response.Body.Close()
 	_, _ = io.Copy(io.Discard, response.Body)
@@ -163,8 +149,8 @@ func (telegram *TelegramNotifier) Send(ctx context.Context, message string) erro
 	return nil
 }
 
-func (telegram *TelegramNotifier) SendSummary(ctx context.Context, message string) error {
-	if telegram.SkipSummary {
+func (telegram *telegramNotifier) SendSummary(ctx context.Context, message string) error {
+	if telegram.skipSummary {
 		return nil
 	}
 	return telegram.Send(ctx, message)
@@ -172,31 +158,31 @@ func (telegram *TelegramNotifier) SendSummary(ctx context.Context, message strin
 
 // --- Discord Notifier ---
 
-type DiscordNotifier struct {
-	WebhookURL  string
-	Username    string
-	SkipSummary bool
+type discordNotifier struct {
+	webhookURL  string
+	username    string
+	skipSummary bool
 	client      HTTPDoer
 }
 
-func (discord *DiscordNotifier) Name() string { return "discord" }
+func (discord *discordNotifier) Name() string { return "discord" }
 
-func (discord *DiscordNotifier) Send(ctx context.Context, message string) error {
+func (discord *discordNotifier) Send(ctx context.Context, message string) error {
 	var payloadBuffer bytes.Buffer
 	multipartWriter := multipart.NewWriter(&payloadBuffer)
-	_ = multipartWriter.WriteField("username", discord.Username)
+	_ = multipartWriter.WriteField("username", discord.username)
 	_ = multipartWriter.WriteField("content", message)
 	_ = multipartWriter.Close()
 
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, discord.WebhookURL, &payloadBuffer)
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, discord.webhookURL, &payloadBuffer)
 	if err != nil {
-		return fmt.Errorf("failed to create discord request: %w", sanitizeRequestError(err))
+		return fmt.Errorf("failed to create discord request: %w", observability.SanitizeRequestError(err))
 	}
 	request.Header.Set("Content-Type", multipartWriter.FormDataContentType())
 
 	response, err := discord.client.Do(request)
 	if err != nil {
-		return fmt.Errorf("failed to dispatch discord notification: %w", sanitizeRequestError(err))
+		return fmt.Errorf("failed to dispatch discord notification: %w", observability.SanitizeRequestError(err))
 	}
 	defer response.Body.Close()
 	_, _ = io.Copy(io.Discard, response.Body)
@@ -207,8 +193,8 @@ func (discord *DiscordNotifier) Send(ctx context.Context, message string) error 
 	return nil
 }
 
-func (discord *DiscordNotifier) SendSummary(ctx context.Context, message string) error {
-	if discord.SkipSummary {
+func (discord *discordNotifier) SendSummary(ctx context.Context, message string) error {
+	if discord.skipSummary {
 		return nil
 	}
 	return discord.Send(ctx, message)
@@ -216,20 +202,20 @@ func (discord *DiscordNotifier) SendSummary(ctx context.Context, message string)
 
 // --- Debug Notifier ---
 
-type DebugNotifier struct {
-	SkipSummary bool
+type debugNotifier struct {
+	skipSummary bool
 	logger      *slog.Logger
 }
 
-func (debug *DebugNotifier) Name() string { return "debug" }
+func (debug *debugNotifier) Name() string { return "debug" }
 
-func (debug *DebugNotifier) Send(ctx context.Context, message string) error {
+func (debug *debugNotifier) Send(ctx context.Context, message string) error {
 	debug.logger.Debug("Debug Notification", "message", message)
 	return nil
 }
 
-func (debug *DebugNotifier) SendSummary(ctx context.Context, message string) error {
-	if debug.SkipSummary {
+func (debug *debugNotifier) SendSummary(ctx context.Context, message string) error {
+	if debug.skipSummary {
 		return nil
 	}
 	return debug.Send(ctx, message)

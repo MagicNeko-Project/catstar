@@ -23,34 +23,36 @@ var (
 	buildDate = ""
 )
 
-func init() {
+func resolveVersionInfo() (resolvedVersion, resolvedCommit, resolvedDate string) {
+	resolvedVersion, resolvedCommit, resolvedDate = version, gitCommit, buildDate
 	if buildInformation, isAvailable := debug.ReadBuildInfo(); isAvailable {
-		if version == "dev" && buildInformation.Main.Version != "" && buildInformation.Main.Version != "(devel)" {
-			version = buildInformation.Main.Version
+		if resolvedVersion == "dev" && buildInformation.Main.Version != "" && buildInformation.Main.Version != "(devel)" {
+			resolvedVersion = buildInformation.Main.Version
 		}
 		for _, setting := range buildInformation.Settings {
 			switch setting.Key {
 			case "vcs.revision":
-				if gitCommit == "" {
-					gitCommit = setting.Value
+				if resolvedCommit == "" {
+					resolvedCommit = setting.Value
 				}
 			case "vcs.time":
-				if buildDate == "" {
-					buildDate = setting.Value
+				if resolvedDate == "" {
+					resolvedDate = setting.Value
 				}
 			}
 		}
 	}
 
-	if version == "" {
-		version = "dev"
+	if resolvedVersion == "" {
+		resolvedVersion = "dev"
 	}
-	if gitCommit == "" {
-		gitCommit = "none"
+	if resolvedCommit == "" {
+		resolvedCommit = "none"
 	}
-	if buildDate == "" {
-		buildDate = "unknown"
+	if resolvedDate == "" {
+		resolvedDate = "unknown"
 	}
+	return resolvedVersion, resolvedCommit, resolvedDate
 }
 
 const defaultExecutionTimeout = 12 * time.Hour
@@ -66,7 +68,8 @@ func run() int {
 
 	if *showVersion {
 		binaryName := filepath.Base(os.Args[0])
-		fmt.Printf("%s %s (commit: %s, built: %s)\n", binaryName, version, gitCommit, buildDate)
+		resolvedVersion, resolvedCommit, resolvedDate := resolveVersionInfo()
+		fmt.Printf("%s %s (commit: %s, built: %s)\n", binaryName, resolvedVersion, resolvedCommit, resolvedDate)
 		return 0
 	}
 

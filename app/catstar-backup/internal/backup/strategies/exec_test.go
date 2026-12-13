@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"errors"
-	"io"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -14,7 +13,7 @@ import (
 )
 
 func TestDefaultCommandFactory_KillsProcessGroupOnCancel(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	logger := discardLogger()
 	factory := NewDefaultCommandFactory(logger)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -83,7 +82,7 @@ func TestDefaultCommandFactory_KillsProcessGroupOnCancel(t *testing.T) {
 }
 
 func TestDefaultCommandFactory_WaitDelayBoundsEscapedGrandchild(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	logger := discardLogger()
 	factory := &DefaultCommandFactory{
 		logger:    logger,
 		waitDelay: 200 * time.Millisecond,
@@ -152,7 +151,7 @@ func TestSlogWriter_BoundsLongLinesAndCRLFBoundary(t *testing.T) {
 	out.Reset()
 	chunk := []byte(strings.Repeat("X", 64*1024))
 	// Simulate 50 MiB of newline-less output followed by a normal line.
-	for i := 0; i < 800; i++ {
+	for range 800 {
 		n, err := w.Write(chunk)
 		if err != nil || n != len(chunk) {
 			t.Fatalf("Write failed: n=%d err=%v", n, err)

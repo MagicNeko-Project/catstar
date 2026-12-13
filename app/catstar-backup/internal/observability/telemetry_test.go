@@ -28,12 +28,10 @@ func TestLogBuffer(t *testing.T) {
 	}
 
 	var waitGroup sync.WaitGroup
-	for iterationIndex := 0; iterationIndex < 100; iterationIndex++ {
-		waitGroup.Add(1)
-		go func(value int) {
-			defer waitGroup.Done()
-			_, _ = logBuffer.Write([]byte(fmt.Sprintf("%d", value)))
-		}(iterationIndex)
+	for iterationIndex := range 100 {
+		waitGroup.Go(func() {
+			_, _ = logBuffer.Write([]byte(fmt.Sprintf("%d", iterationIndex)))
+		})
 	}
 	waitGroup.Wait()
 
@@ -71,7 +69,7 @@ func TestTelemetryClient_Ping(t *testing.T) {
 		},
 	}
 
-	telemetryClient := NewTelemetryClient(testConfig, mockServer.Client())
+	telemetryClient := NewTelemetryClient(testConfig, mockServer.Client(), nil)
 	ctx := context.Background()
 
 	t.Run("PingStart Success", func(subtest *testing.T) {
@@ -178,7 +176,7 @@ func TestSecretRedactor_AndUploadLogsBounds(t *testing.T) {
 		}
 	}
 
-	client := NewTelemetryClient(cfg, mockServer.Client())
+	client := NewTelemetryClient(cfg, mockServer.Client(), nil)
 	res, err := client.UploadLogs(context.Background(), rawLog)
 	if err != nil || res != "日志：https://paste.example.com/ok" {
 		t.Fatalf("unexpected upload result: %q, err=%v", res, err)
@@ -214,7 +212,7 @@ func TestUploadLogs_ValidatesSingleLineHTTPURL(t *testing.T) {
 			JournalUploadURL: mockServer.URL + "/upload",
 		},
 	}
-	client := NewTelemetryClient(cfg, mockServer.Client())
+	client := NewTelemetryClient(cfg, mockServer.Client(), nil)
 	rawLog := "backup failed token=111:TG_SECRET"
 
 	// Valid URL with trailing CRLF succeeds and strips trailing whitespace.
@@ -281,7 +279,7 @@ func TestTelemetry_SanitizesPingErrorsAndRedactsEscapedSlog(t *testing.T) {
 		},
 	}
 
-	client := NewTelemetryClient(cfg, &http.Client{Timeout: time.Second})
+	client := NewTelemetryClient(cfg, &http.Client{Timeout: time.Second}, nil)
 	if err := client.PingStart(context.Background(), "start"); err == nil || strings.Contains(err.Error(), pingUUID) {
 		t.Errorf("PingStart error should be non-nil and not leak UUID, got: %v", err)
 	}
@@ -311,7 +309,7 @@ func TestBoundedLogBuffer_RetainsHeadTailAndMarker(t *testing.T) {
 	tailPart := strings.Repeat("T", 75)
 
 	_, _ = buf.Write([]byte(headPart))
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		_, _ = buf.Write([]byte(middlePart[:50]))
 	}
 	_, _ = buf.Write([]byte(tailPart))
@@ -399,7 +397,7 @@ func TestTelemetryClient_PingEndJoinsPathBeforeQuery(t *testing.T) {
 		},
 	}
 
-	client := NewTelemetryClient(cfg, mockServer.Client())
+	client := NewTelemetryClient(cfg, mockServer.Client(), nil)
 	if err := client.PingEnd(context.Background(), 7, "done"); err != nil {
 		t.Fatalf("PingEnd failed: %v", err)
 	}

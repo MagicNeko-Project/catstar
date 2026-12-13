@@ -1,6 +1,21 @@
 package strategies
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
+
+type exitCoder interface {
+	error
+	ExitCode() int
+}
+
+func exitCodeOf(err error) (int, bool) {
+	if status, ok := errors.AsType[exitCoder](err); ok {
+		return status.ExitCode(), true
+	}
+	return 0, false
+}
 
 // ExitCodeError represents a failure carrying an explicit process exit code.
 type ExitCodeError struct {

@@ -20,9 +20,9 @@ func NewRealClock(location *time.Location) *RealClock {
 	return &RealClock{location: location}
 }
 
-func (c RealClock) Now() time.Time {
-	if c.location == nil {
-		return time.Now()
+func (c *RealClock) Now() time.Time {
+	if c == nil || c.location == nil {
+		return time.Now().UTC()
 	}
 	return time.Now().In(c.location)
 }
