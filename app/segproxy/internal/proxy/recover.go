@@ -1050,14 +1050,14 @@ type VerifyConfig struct {
 
 // VerifyReport summarizes remote consistency and sample verification results.
 type VerifyReport struct {
-	ActiveSegments   int
-	MissingSegments  []string
-	SizeMismatches   []string
-	LatestMetaFile   string
-	MetaVerified     bool
-	MetaError        string
-	SamplesAttempted int
-	SamplesFailed    []string
+	ActiveSegments   int      `json:"active_segments"`
+	MissingSegments  []string `json:"missing_segments,omitempty"`
+	SizeMismatches   []string `json:"size_mismatches,omitempty"`
+	LatestMetaFile   string   `json:"latest_meta_file,omitempty"`
+	MetaVerified     bool     `json:"meta_verified"`
+	MetaError        string   `json:"meta_error,omitempty"`
+	SamplesAttempted int      `json:"samples_attempted"`
+	SamplesFailed    []string `json:"samples_failed,omitempty"`
 }
 
 // Verify performs read-only remote inventory verification and optional SHA-256 range sampling.
