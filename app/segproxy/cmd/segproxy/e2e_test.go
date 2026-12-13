@@ -384,7 +384,7 @@ func verifyRestoredTree(t *testing.T, restoredRoot string, srcRoot string, files
 	}
 }
 
-func TestE2EResticPreProductionGates(t *testing.T) {
+func TestE2EResticLifecycleAndRecovery(t *testing.T) {
 	if _, err := exec.LookPath("restic"); err != nil {
 		t.Skip("restic binary not installed; skipping real-restic E2E gate")
 	}
@@ -405,7 +405,7 @@ func TestE2EResticPreProductionGates(t *testing.T) {
 	}
 	resticCache := filepath.Join(t.TempDir(), "restic-cache")
 
-	// Gate 1: Mid-flush SIGKILL recovery & orphan segment sweep.
+	// Scenario 1: Mid-flush SIGKILL recovery and orphan segment sweep.
 	dataDir := filepath.Join(t.TempDir(), "segdata")
 	proc := startSegproxy(t, binPath, dataDir, dav.URL(), keyFile,
 		"--segment-size", "64MiB", "--segment-max-size", "128MiB",
@@ -423,7 +423,7 @@ func TestE2EResticPreProductionGates(t *testing.T) {
 	}
 	writeSampleTree(t, src1, files1)
 
-	// Upload backup while objects remain STAGED, then block WebDAV PUT and SIGKILL mid-flush!
+	// Upload backup into STAGED, then block WebDAV PUT and SIGKILL mid-flush.
 	runRestic(t, repoURL, passFile, resticCache, "backup", src1)
 	dav.blockSegPut.Store(true)
 	flushDone := make(chan error, 1)
@@ -436,7 +436,7 @@ func TestE2EResticPreProductionGates(t *testing.T) {
 		t.Fatal("timed out waiting for blocked segment PUT")
 	}
 
-	_ = proc.kill() // SIGKILL mid-PUT!
+	_ = proc.kill() // SIGKILL mid-PUT.
 	<-flushDone
 	dav.blockSegPut.Store(false)
 	close(dav.segPutRelease)
@@ -473,7 +473,7 @@ func TestE2EResticPreProductionGates(t *testing.T) {
 		t.Fatalf("verify failed: %v\n%s", err, out)
 	}
 
-	// Gate 4 (Part A): Reversible forget --prune + undelete + restic repair index!
+	// Scenario 2: Reversible forget --prune, undelete, and restic repair index.
 	src2 := filepath.Join(t.TempDir(), "src2")
 	payload2 := make([]byte, 300*1024)
 	_, _ = rand.Read(payload2)
@@ -497,7 +497,7 @@ func TestE2EResticPreProductionGates(t *testing.T) {
 		t.Fatalf("expected %s snapshot forgotten, got:\n%s", targetSnapID, snapsAfterForget)
 	}
 
-	// Undelete within grace window + restic repair index -> targetSnapID returns and restores byte-for-byte!
+	// Undelete within grace window and repair index so targetSnapID restores byte-for-byte.
 	if out, err := exec.Command(binPath, "undelete", "--admin-sock", proc.adminSock, "--since", "1h").CombinedOutput(); err != nil {
 		t.Fatalf("undelete failed: %v\n%s", err, out)
 	}
@@ -516,7 +516,7 @@ func TestE2EResticPreProductionGates(t *testing.T) {
 	}
 	proc.stopGraceful(t)
 
-	// Gate 2: Cold bootstrap rebuild from wiped data-dir.
+	// Scenario 3: Cold bootstrap rebuild from wiped data-dir.
 	bootDir := filepath.Join(t.TempDir(), "boot-data")
 	if out, err := exec.Command(binPath, "bootstrap", "--data-dir", bootDir, "--data-remote", dav.URL(), "--meta-key-file", keyFile).CombinedOutput(); err != nil {
 		t.Fatalf("bootstrap failed: %v\n%s", err, out)
@@ -528,7 +528,7 @@ func TestE2EResticPreProductionGates(t *testing.T) {
 	runRestic(t, bootRepo, passFile, filepath.Join(t.TempDir(), "rc-boot2"), "restore", "latest", "--path", src2, "--target", restoreBoot)
 	verifyRestoredTree(t, restoreBoot, src2, files2)
 
-	// Gate 5: Pre-publish split-brain fence (advance remote meta-{seq} out-of-band while running).
+	// Scenario 4: Pre-publish split-brain fence when remote meta-{seq} advances out-of-band.
 	dav.mu.Lock()
 	var highestMeta string
 	for k := range dav.files {
@@ -558,7 +558,7 @@ func TestE2EResticPreProductionGates(t *testing.T) {
 		t.Fatal("expected fenced segproxy to exit non-zero")
 	}
 
-	// Gate 3: Catastrophic rebuild-from-segments with ALL remote meta/* deleted!
+	// Scenario 5: Catastrophic rebuild-from-segments with all remote meta/* deleted.
 	dav.mu.Lock()
 	for k := range dav.files {
 		if strings.HasPrefix(k, "/meta/") {
@@ -579,7 +579,7 @@ func TestE2EResticPreProductionGates(t *testing.T) {
 	verifyRestoredTree(t, restoreReb, src1, files1)
 	procReb.stopGraceful(t)
 
-	// Gate 6: Backpressure + concurrent backup / restore / compact under artificial latency & small staging cap.
+	// Scenario 6: Backpressure and concurrent backup, restore, and compact under latency.
 	davLatent := newFaultWebDAVServer()
 	davLatent.latencyNs.Store(int64(40 * time.Millisecond))
 	defer davLatent.Close()

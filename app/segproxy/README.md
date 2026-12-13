@@ -1,16 +1,16 @@
 # segproxy
 
-Single-writer, local-authoritative segment-coalescing HTTP proxy implementing the restic REST Backend API v1/v2 over a WebDAV backend (`rclone serve webdav`).
+Single-writer, local-authoritative segment-coalescing HTTP proxy implementing the restic REST Backend API v1/v2 over WebDAV (`rclone serve webdav`).
 
-## Architecture & Target Topology
+## Architecture
 
-`segproxy` decouples small client pack sizes (8–16 MiB) on resource-constrained hosts from large immutable remote objects (256–512 MiB `.seg` files) on high-latency or small-file-hostile storage backends:
+`segproxy` lets low-resource restic clients write small packs (8–16 MiB) while storing large immutable `.seg` objects (256–512 MiB) on high-latency or small-file-hostile remote backends:
 
 ```text
-Low-end restic clients (RESTIC_PACK_SIZE=8..16)
+restic clients (RESTIC_PACK_SIZE=8..16)
         │  HTTP / Basic Auth (restic REST API v1/v2)
         ▼
-Central segproxy daemon (SQLite WAL + local meta/ staging/ cache/ + local locks/)
+segproxy (SQLite WAL + local meta/ staging/ cache/ + local locks/)
         │  Sequential streaming PUT / byte-range GET over loopback
         ▼
 rclone serve webdav --vfs-cache-mode off
@@ -19,10 +19,10 @@ rclone serve webdav --vfs-cache-mode off
 Remote storage (/segments/<ulid>.seg + /meta/meta-<seq>.db.zst[.enc])
 ```
 
-- **Local-authoritative control plane:** `locks/`, `LIST`, `HEAD`, and metadata `GET` (`config`, `keys`, `snapshots`, `index`) are served directly from local disk and SQLite without touching the remote. Data packs up to `--cache-max-pack-size` (default `32MiB`; raise to `64MiB`–`128MiB` for migrated large-pack repos) are coalesced into local `cache/`.
-- **Optional split metadata remote (`--meta-remote`):** Routes `meta-{seq}` snapshots to a separate low-latency WebDAV endpoint so the primary `--data-remote` receives only immutable `.seg` files.
-- **RPO & shutdown trade-off:** Unflushed backups live durably in local `staging/` until `--segment-size` (default `256MiB`) or `--flush-max-age` (default `2h`) is reached. On `SIGTERM`, `segproxy` drains active HTTP requests, stops workers cleanly, closes SQLite, and exits without blocking on remote uploads—the next start automatically resumes flushing `staging/`. Run `segproxy flush` explicitly before decommissioning or wiping `--data-dir`, or set `--flush-on-snapshot` for synchronous flush-and-publish on every snapshot upload.
-- **Compaction headroom:** Repacking writes a temporary `.seg` in `tmp/` up to `--segment-max-size` (default `512MiB`) before uploading; ensure at least `--segment-max-size + 512MiB` of free disk headroom beyond `--disk-cap`, or compaction skips repacking with a warning rather than starving incoming uploads.
+- **Local control plane:** `locks/`, `LIST`, `HEAD`, and metadata `GET` (`config`, `keys`, `snapshots`, `index`) are served locally without contacting the remote. Data packs up to `--cache-max-pack-size` (default `32MiB`; raise to `64MiB`–`128MiB` for migrated large-pack repositories) are coalesced into `cache/`.
+- **Split metadata remote (`--meta-remote`):** Optionally sends `meta-{seq}` snapshots to a separate low-latency WebDAV endpoint so `--data-remote` handles only `.seg` files.
+- **Durability & shutdown:** Unflushed uploads stay fsynced in `staging/` until `--segment-size` (`256MiB`) or `--flush-max-age` (`2h`) triggers a flush (set `--flush-on-snapshot` for synchronous flush-and-publish per snapshot). `SIGTERM` drains active HTTP requests, cancels background workers/admin RPCs, closes SQLite, and exits without blocking on remote uploads; the next start resumes flushing `staging/`. Run `segproxy flush` before decommissioning or wiping `--data-dir`.
+- **Compaction headroom:** Repacking stages a temporary `.seg` up to `--segment-max-size` (`512MiB`) in `tmp/`. Keep at least `--segment-max-size + 512MiB` free beyond `--disk-cap`, or compaction skips repacking with a warning rather than starving incoming writes.
 
 ## Build
 
@@ -32,63 +32,61 @@ CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/segproxy ./cmd/segproxy
 
 ## Subcommands
 
-- `serve`: Run the restic REST HTTP proxy, background segment flusher, metadata snapshot publisher, and compactor.
-- `bootstrap`: Rebuild local `--data-dir` from the newest valid remote `meta-{seq}` snapshot, replay any newer tail `.seg` files, and hydrate local `meta/`.
-- `rebuild-from-segments`: Catastrophic recovery by scanning raw 48-byte `RSEG` headers across all remote `.seg` files when both local disk and remote `/meta/` are lost.
-- `export`: Extract a complete, standard local restic repository into `--dest <dir>` (from remote `meta-{seq}`, raw `--from-segments`, or local-accelerated `--data-dir`) so `restic -r <dir>` works directly without `segproxy`.
+- `serve`: Run the restic REST proxy, background flusher, metadata publisher, and compactor.
+- `bootstrap`: Rebuild `--data-dir` from the latest valid remote `meta-{seq}`, replay newer tail `.seg` files, and hydrate `meta/`.
+- `rebuild-from-segments`: Rebuild local state by scanning raw 48-byte `RSEG` headers across all remote `.seg` files.
+- `export`: Extract a standard local restic repository into `--dest <dir>` (from remote `meta-{seq}`, `--from-segments`, or local `--data-dir`).
 - `undelete`: Revive tombstoned objects within `--tombstone-grace`.
-- `verify`: Read-only verification of remote segment inventory, latest metadata snapshot integrity, and optional SHA-256 byte-range sampling.
-- `flush`: Trigger an immediate segment flush and `meta-{seq}` publish on a running daemon via `--admin-sock`.
-- `compact`: Trigger an immediate compaction, draining-segment cleanup, and crash-orphan `.seg` sweep via `--admin-sock`.
-- `version`: Print binary version and build metadata.
+- `verify`: Verify remote segment inventory, latest metadata snapshot integrity, and optional SHA-256 range sampling.
+- `flush`: Trigger immediate flush and `meta-{seq}` publish on a running daemon via `--admin-sock`.
+- `compact`: Trigger immediate compaction, draining-segment cleanup, and orphan `.seg` sweep via `--admin-sock`.
+- `version`: Print version and build metadata.
 
-## Recommended Client Configuration
-
-Configure low-end clients with small packs and low-churn prune flags so routine retention sweeps are absorbed locally as tombstones without triggering remote pack downloads:
+## Client Configuration
 
 ```bash
 export RESTIC_REPOSITORY="rest:http://segproxy-host:8000/"
 export RESTIC_PASSWORD_FILE="/etc/restic/password"
-export RESTIC_PACK_SIZE=8          # 8 MiB for <=1 GiB RAM hosts; 16 MiB default otherwise
+export RESTIC_PACK_SIZE=8          # 8 MiB for <=1 GiB RAM hosts; 16 MiB default
 
-# Routine backup
+# Backup
 restic backup /data
 
-# Retention and prune (proxy absorbs deletes as tombstones for --tombstone-grace)
-restic forget --keep-daily 14 --keep-weekly 8 --keep-monthly 12 --prune \
-    --max-unused unlimited --repack-cacheable-only
+# Routine retention (daily/weekly): zero remote data downloads; deletes 100%-unused packs
+restic forget --keep-daily 14 --keep-weekly 8 --keep-monthly 12 --prune --repack-cacheable-only
+
+# Periodic defrag (monthly/quarterly, or when `restic prune --dry-run` shows high unused %):
+# reclaims dead blobs inside partially-used data packs (encrypted packs are opaque to segproxy)
+restic prune --max-unused 15% --max-repack-size 2G
 ```
 
-## Backend Outage Behavior
+## Outage Behavior
 
-- **Runtime outage:** Incoming uploads continue into local `staging/` up to `--staging-cap` (default `3.5GiB`). Once full, data pack `POST` requests return `503 Service Unavailable` with `Retry-After: 5` (retried automatically by `restic`). Failed segment uploads roll `FLUSHING` rows back to `STAGED` cleanly, and the background flusher backs off exponentially from `15s` to `5m` until remote connectivity recovers (or an explicit `segproxy flush` runs). Local reads of `meta/`, `staging/`, and `cache/` remain available throughout.
-- **Startup outage:** `segproxy serve` fails closed at startup if the remote cannot be reached for `/segments` & `/meta` directory checks and the single-writer split-brain fence check.
+- **Runtime:** Uploads continue into `staging/` up to `--staging-cap` (`3.5GiB`), then return `503 Service Unavailable` with `Retry-After: 5`. Failed segment uploads revert `FLUSHING` to `STAGED`, and the flusher backs off exponentially (`15s`–`5m`) until connectivity returns or `segproxy flush` runs. Local reads remain available.
+- **Startup:** `segproxy serve` fails closed if the remote is unreachable for directory setup or the single-writer split-brain fence check.
 
-## Security, Reversible Deletes, and Escape Hatch
+## Security, Recovery, and Export
 
-- **Reversible `forget` and `forget --prune`:** Client `DELETE` requests on flushed objects (and pinned metadata) mark rows `TOMBSTONED` in SQLite without reclaiming remote bytes until `--tombstone-grace` (default `336h` / 14 days) expires and compaction repacks the segment. Unflushed `STAGED` `data/` packs deleted before reaching a segment are freed immediately rather than tombstoned. To undo a `forget --prune` within the grace window:
+- **Reversible deletes:** `DELETE` on flushed objects and pinned metadata marks rows `TOMBSTONED` until `--tombstone-grace` (`336h`) expires and compaction repacks the segment; unflushed `STAGED` `data/` packs are freed immediately on `DELETE`. To recover within the grace window:
   ```bash
   segproxy undelete --since 24h
-  restic repair index   # scans pack headers in data/ (fetches uncached packs <= --cache-max-pack-size into cache/)
+  restic repair index   # reads pack headers in data/ (caches uncached packs <= --cache-max-pack-size)
   ```
-- **Proxy host hardening:** Client machines hold only the restic REST endpoint and htpasswd credentials, never backend storage credentials. Because the proxy host holds delete authority for compaction, harden it like a backup server: enable `--meta-key-file` (32-byte key for `XChaCha20-Poly1305` on `meta-{seq}`), restrict SSH/admin access, set `GOMEMLIMIT=192MiB` in the service unit, and enable provider-side bucket versioning or object lock (WORM retention >= `--tombstone-grace`) where the backend supports it.
-- **Migrating away (`segproxy export`):**
+- **Host hardening:** Clients hold only REST credentials, not backend storage credentials. Harden the proxy host with `--meta-key-file` (32-byte `XChaCha20-Poly1305` key for `meta-{seq}`), `GOMEMLIMIT=192MiB`, restricted SSH/admin access, and provider-side versioning or object lock (`>= --tombstone-grace`) where available.
+- **Exporting to a standard restic repository:**
   ```bash
-  # From remote storage alone (works on any machine):
+  # Remote only:
   segproxy export --dest /mnt/restic-repo --data-remote http://127.0.0.1:8081 --meta-key-file /etc/segproxy/meta.key
 
-  # Accelerated with a stopped local --data-dir (copies local meta/staging/cache first):
+  # Accelerated with a stopped local --data-dir:
   segproxy export --dest /mnt/restic-repo --data-dir /var/lib/segproxy --data-remote http://127.0.0.1:8081
 
-  # Catastrophic export with zero meta-{seq} snapshots:
+  # Without remote meta-{seq} snapshots:
   segproxy export --dest /mnt/restic-repo --data-remote http://127.0.0.1:8081 --from-segments
 
   restic -r /mnt/restic-repo check --read-data
   ```
 
-## Deferred Roadmap: Split-Privilege Remote GC
+## Future Extensions
 
-For deployments requiring hard cryptographic defense against full proxy-host compromise without relying on provider-side object locks, a future extension can split remote credentials into two roles:
-
-1. **Daily proxy role (`--no-delete`):** Runs `segproxy serve` with append-only remote credentials (`PUT`/`GET`/`LIST` only). Normal ingestion, flushing, and local `tombstone_grace` tracking operate normally, while remote `.seg` deletion is disabled.
-2. **Scheduled privileged GC role (`segproxy gc-remote`):** Runs on a separate credential set (or isolated job) with `DELETE` permissions to repack segments past `tombstone_grace` and delete drained or orphaned `.seg` files.
+- **Split-privilege remote GC:** Separate daily append-only proxy operation (`--no-delete`, `PUT`/`GET`/`LIST` credentials only) from a scheduled privileged GC job (`gc-remote`, `DELETE` credentials) for cryptographic defense against full proxy-host compromise without provider-side object locks.
