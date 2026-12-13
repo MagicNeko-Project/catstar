@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/http"
 	"slices"
 	"time"
 
@@ -20,6 +19,7 @@ import (
 const (
 	defaultTelemetryTimeout    = 15 * time.Second
 	defaultNotificationTimeout = 10 * time.Second
+	defaultReportingTimeout    = 30 * time.Second
 )
 
 // App manages the lifecycle, orchestration, and execution of backup operations.
@@ -35,21 +35,28 @@ type App struct {
 
 // NewApp wires together dependencies and initializes the backup execution plan.
 func NewApp(configuration *config.Config, outputStream io.Writer, clockProvider clock.Provider) (*App, error) {
+	secretRedactor := observability.NewSecretRedactorFromConfig(configuration)
 	logBuffer := observability.NewLogBuffer()
 	var logWriter io.Writer = logBuffer
 	if outputStream != nil && outputStream != logBuffer {
 		logWriter = io.MultiWriter(outputStream, logBuffer)
 	}
+	logWriter = observability.NewRedactingWriter(logWriter, secretRedactor)
 
 	var logLevel slog.Level
-	if err := logLevel.UnmarshalText([]byte(configuration.App.LogLevel)); err != nil {
+	if configuration.App.LogLevel == "" {
 		logLevel = slog.LevelInfo
+	} else if err := logLevel.UnmarshalText([]byte(configuration.App.LogLevel)); err != nil {
+		return nil, fmt.Errorf("invalid log_level %q: %w", configuration.App.LogLevel, err)
 	}
 
-	logger := slog.New(slog.NewTextHandler(logWriter, &slog.HandlerOptions{Level: logLevel}))
+	logger := slog.New(slog.NewTextHandler(logWriter, &slog.HandlerOptions{
+		Level:       logLevel,
+		ReplaceAttr: secretRedactor.ReplaceAttr,
+	}))
 
-	telemetryHTTPClient := &http.Client{Timeout: defaultTelemetryTimeout}
-	notificationHTTPClient := &http.Client{Timeout: defaultNotificationTimeout}
+	telemetryHTTPClient := observability.NewHardenedHTTPClient(defaultTelemetryTimeout)
+	notificationHTTPClient := observability.NewHardenedHTTPClient(defaultNotificationTimeout)
 
 	telemetryClient := observability.NewTelemetryClient(configuration, telemetryHTTPClient)
 	compositeNotifier := notify.NewCompositeNotifier(configuration, logger, notificationHTTPClient)
@@ -58,27 +65,28 @@ func NewApp(configuration *config.Config, outputStream io.Writer, clockProvider 
 	var engines []backup.Engine
 
 	for _, job := range configuration.Jobs {
-		machineName := configuration.App.MachineName
-		sendVerbose := configuration.Notifications.SendVerbose
-
-		switch config.StrategyType(job.Type) {
+		switch job.Type {
 		case config.StrategyTypeTest:
-			engines = append(engines, strategies.NewTestEngine(job.Name, machineName, sendVerbose, logger, compositeNotifier))
+			exitCode := 0
+			if job.Test != nil {
+				exitCode = job.Test.ExitCode
+			}
+			engines = append(engines, strategies.NewTestEngine(job.Name, exitCode, logger))
 		case config.StrategyTypeTarSSH:
 			if job.TarSSH == nil {
 				return nil, fmt.Errorf("job %q is missing tar_ssh configuration block", job.Name)
 			}
-			engines = append(engines, strategies.NewTarSSHEngine(job.Name, machineName, sendVerbose, job.TarSSH, logger, compositeNotifier, commandFactory, clockProvider))
+			engines = append(engines, strategies.NewTarSSHEngine(job.Name, job.TarSSH, logger, commandFactory, clockProvider))
 		case config.StrategyTypeRestic:
 			if job.Restic == nil {
 				return nil, fmt.Errorf("job %q is missing restic configuration block", job.Name)
 			}
-			engines = append(engines, strategies.NewResticEngine(job.Name, machineName, sendVerbose, job.Restic, logger, compositeNotifier, commandFactory))
+			engines = append(engines, strategies.NewResticEngine(job.Name, job.Restic, logger, commandFactory))
 		case config.StrategyTypeBtrfsRestic:
 			if job.BtrfsRestic == nil {
 				return nil, fmt.Errorf("job %q is missing btrfs_restic configuration block", job.Name)
 			}
-			engines = append(engines, strategies.NewBtrfsResticEngine(job.Name, machineName, sendVerbose, job.BtrfsRestic, logger, compositeNotifier, commandFactory))
+			engines = append(engines, strategies.NewBtrfsResticEngine(job.Name, job.BtrfsRestic, logger, commandFactory))
 		default:
 			return nil, fmt.Errorf("unknown job type: %q", job.Type)
 		}
@@ -113,49 +121,68 @@ func (app *App) Run(ctx context.Context) int {
 		}
 	}
 
-	executionError := orchestrator.Run(ctx)
+	result := orchestrator.Run(ctx)
 
 	backupEndTime := app.clockProvider.Now()
 
-	statusCode := 0
-	if executionError != nil {
-		statusCode = 1
-	}
+	reportCtx, cancelReport := context.WithTimeout(context.WithoutCancel(ctx), defaultReportingTimeout)
+	defer cancelReport()
 
-	finalLogContent := fmt.Sprintf("Catstar - 喵星备份日志\n%s\n=================================\n", app.logBuffer.String())
+	finalLogContent := fmt.Sprintf("Backup Log\n%s\n=================================\n", app.logBuffer.String())
 
 	if app.config.Telemetry.PingEndURL != "" {
-		if err := app.telemetry.PingEnd(ctx, statusCode, finalLogContent); err != nil {
+		if err := app.telemetry.PingEnd(reportCtx, result.ExitCode, finalLogContent); err != nil {
 			app.logger.Error("Failed to send end ping", "error", err)
 		}
 	}
 
-	if executionError != nil {
-		journalLink := app.telemetry.UploadLogs(ctx, finalLogContent)
+	uploadOrInline := func() string {
+		link, err := app.telemetry.UploadLogs(reportCtx, finalLogContent)
+		if err != nil {
+			app.logger.Warn("Failed to upload logs; falling back to inline log", "error", err)
+		}
+		return link
+	}
+
+	if result.Err != nil {
+		journalLink := uploadOrInline()
+		if result.PartialOnly {
+			partialMessage := fmt.Sprintf("%s 备份部分完成⚠️（部分文件不可读，快照已保存）\n状态码：%d\n开始：%s\n结束：%s\n%s",
+				app.config.App.MachineName,
+				result.ExitCode,
+				backupStartTime.Format("2006-01-02 15:04:05"),
+				backupEndTime.Format("2006-01-02 15:04:05"),
+				journalLink,
+			)
+			app.notifier.Send(reportCtx, partialMessage)
+			app.logger.Warn("Backup completed with partial success", "status_code", result.ExitCode, "duration", backupEndTime.Sub(backupStartTime), "error", result.Err)
+			return result.ExitCode
+		}
+
 		failureMessage := fmt.Sprintf("%s 备份失败❌！\n错误码：%d\n开始：%s\n结束：%s\n%s",
 			app.config.App.MachineName,
-			statusCode,
+			result.ExitCode,
 			backupStartTime.Format("2006-01-02 15:04:05"),
 			backupEndTime.Format("2006-01-02 15:04:05"),
 			journalLink,
 		)
-		app.notifier.Send(ctx, failureMessage)
-		app.logger.Error("Backup completed with errors", "duration", backupEndTime.Sub(backupStartTime), "error", executionError)
-		return statusCode
+		app.notifier.Send(reportCtx, failureMessage)
+		app.logger.Error("Backup completed with errors", "status_code", result.ExitCode, "duration", backupEndTime.Sub(backupStartTime), "error", result.Err)
+		return result.ExitCode
 	}
 
 	if app.config.Notifications.SendSummary {
 		shouldSendSummary := len(app.config.Notifications.SummaryHours) == 0 || slices.Contains(app.config.Notifications.SummaryHours, backupEndTime.Hour())
 
 		if shouldSendSummary {
-			journalLink := app.telemetry.UploadLogs(ctx, finalLogContent)
+			journalLink := uploadOrInline()
 			successMessage := fmt.Sprintf("%s 备份完成✅\n开始：%s\n结束：%s\n%s",
 				app.config.App.MachineName,
 				backupStartTime.Format("2006-01-02 15:04:05"),
 				backupEndTime.Format("2006-01-02 15:04:05"),
 				journalLink,
 			)
-			app.notifier.SendSummary(ctx, successMessage)
+			app.notifier.SendSummary(reportCtx, successMessage)
 		}
 		app.logger.Info("Backup completed successfully", "duration", backupEndTime.Sub(backupStartTime))
 	}
