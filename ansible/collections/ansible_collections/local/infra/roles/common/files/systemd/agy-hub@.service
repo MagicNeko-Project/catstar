@@ -1,0 +1,26 @@
+[Unit]
+Description=Antigravity Hub daemon for %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=%i
+WorkingDirectory=~
+Environment=PATH=/home/%i/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=AGY_ENABLE_HUB=1
+Environment=AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP=1
+Environment=HUB_PORT=4400
+EnvironmentFile=%E/agy-hub/%i.env
+ExecStart=/home/%i/.local/bin/agy --hub --hub-port ${HUB_PORT}
+Restart=on-failure
+RestartSec=5s
+
+# agy --hub handles SIGINT with a graceful shutdown and spawns child MCP
+# servers; signal and reap the entire control group on stop.
+KillSignal=SIGINT
+KillMode=control-group
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=multi-user.target
