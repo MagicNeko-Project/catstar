@@ -745,3 +745,70 @@ func TestCompactorAbortsRepackWhenFreeDiskBelowHeadroom(t *testing.T) {
 		t.Fatalf("expected no scratch files created in tmp/, got %d", len(entries))
 	}
 }
+
+func TestCompactorFencesIdleWriterBeforeOrphanSweep(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := newFullMemRemote()
+	sb := NewStagingBudget(16<<20, 0)
+	cm, _ := NewCacheManager(st, 16<<20, sb)
+
+	var fenceFired atomic.Bool
+	fl, err := NewFlusher(FlusherConfig{
+		Store:      st,
+		DataRemote: rem,
+		Cache:      cm,
+		Staging:    sb,
+		OnFatalFence: func(error) {
+			fenceFired.Store(true)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Publish seq=1 so local state is clean (metaDirty == false).
+	stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("A"), 64))
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate another writer advancing remote meta to seq=2 and owning an older remote .seg unknown locally.
+	otherHdr := format.RMETHeader{Version: 1, MetaSeq: 2, WriterID: format.NewULID()}
+	hb, err := otherHdr.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rem.Put(ctx, "/meta/meta-000000000002.db.zst", int64(len(hb)), func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(hb[:])), nil
+	})
+	var oldGen format.ULIDGenerator
+	otherSegID := oldGen.Next(time.Now().Add(-48 * time.Hour))
+	_ = rem.Put(ctx, "/segments/"+otherSegID+".seg", 16, func() (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader("other-writer-seg")), nil
+	})
+
+	comp, err := NewCompactor(CompactorConfig{
+		Store:      st,
+		DataRemote: rem,
+		Flusher:    fl,
+		Pins:       NewReaderPins(),
+		Staging:    sb,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = comp.CompactOnce(ctx)
+	if !errors.Is(err, ErrSplitBrainFence) || !fenceFired.Load() {
+		t.Fatalf("CompactOnce on fenced idle writer got err=%v fenceFired=%v, want ErrSplitBrainFence + callback", err, fenceFired.Load())
+	}
+	if _, _, gerr := rem.GetStream(ctx, "/segments/"+otherSegID+".seg"); gerr != nil {
+		t.Fatalf("fenced idle writer deleted another writer's segment: %v", gerr)
+	}
+}

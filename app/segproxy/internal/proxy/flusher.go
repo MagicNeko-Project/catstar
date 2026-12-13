@@ -363,6 +363,25 @@ func (f *Flusher) PublishMetaIfDirty(ctx context.Context) error {
 	return err
 }
 
+// CheckFence verifies that no other writer has advanced remote meta-{seq} ahead of local state.
+func (f *Flusher) CheckFence(ctx context.Context) error {
+	f.opMu.Lock()
+	err := f.fenceErr
+	if err == nil {
+		if _, ferr := checkRemoteMetaFence(ctx, f.store, f.metaRemote); ferr != nil {
+			if errors.Is(ferr, ErrSplitBrainFence) {
+				f.fenceErr = ferr
+				f.logger.Error("split-brain fence triggered", "err", ferr)
+			}
+			err = ferr
+		}
+	}
+	f.opMu.Unlock()
+
+	f.notifyFence(err)
+	return err
+}
+
 func (f *Flusher) publishMetaIfDirtyLocked(ctx context.Context) error {
 	if f.fenceErr != nil {
 		return f.fenceErr
