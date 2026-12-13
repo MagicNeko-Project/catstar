@@ -83,6 +83,88 @@ func TestRSEGHeaderRejectsCorruption(t *testing.T) {
 	}
 }
 
+func TestRSEGHeaderWithRepoRoundTripAndValidation(t *testing.T) {
+	sum := sha256.Sum256([]byte("repo-payload"))
+	hdr := RSEGHeader{
+		Type:       TypeConfig,
+		Repo:       "alice/laptop-01",
+		SHA256:     sum,
+		PayloadLen: 12,
+	}
+	raw, err := hdr.EncodeBytes()
+	if err != nil {
+		t.Fatalf("EncodeBytes failed: %v", err)
+	}
+	if len(raw) != RSEGHeaderSize+2+len(hdr.Repo) || hdr.HeaderSize() != len(raw) {
+		t.Fatalf("encoded len=%d HeaderSize=%d want=%d", len(raw), hdr.HeaderSize(), RSEGHeaderSize+2+len(hdr.Repo))
+	}
+
+	got, err := ReadRSEGHeader(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("ReadRSEGHeader failed: %v", err)
+	}
+	if got.Repo != hdr.Repo || got.Flags != RSEGFlagHasRepo || got.Type != hdr.Type || got.SHA256 != hdr.SHA256 || got.PayloadLen != hdr.PayloadLen {
+		t.Fatalf("decoded = %+v, want repo=%q flags=0x%x", got, hdr.Repo, RSEGFlagHasRepo)
+	}
+
+	// Truncated repo length or truncated repo body must return io.ErrUnexpectedEOF.
+	for _, cut := range []int{RSEGHeaderSize, RSEGHeaderSize + 1, RSEGHeaderSize + 2, len(raw) - 2} {
+		if _, err := ReadRSEGHeader(bytes.NewReader(raw[:cut])); err != io.ErrUnexpectedEOF {
+			t.Fatalf("truncated at %d got %v, want io.ErrUnexpectedEOF", cut, err)
+		}
+	}
+
+	// Corrupt wire frames with RSEGFlagHasRepo set.
+	badZeroLen := append(append([]byte(nil), raw[:RSEGHeaderSize]...), 0x00, 0x00)
+	if _, err := ReadRSEGHeader(bytes.NewReader(badZeroLen)); err == nil {
+		t.Fatal("expected error for repoLen=0")
+	}
+	badTooLong := append(append([]byte(nil), raw[:RSEGHeaderSize]...), 0x00, 130)
+	if _, err := ReadRSEGHeader(bytes.NewReader(badTooLong)); err == nil {
+		t.Fatal("expected error for repoLen=130")
+	}
+	badWireRepo := append(append([]byte(nil), raw[:RSEGHeaderSize]...), 0x00, 0x04, 'd', 'a', 't', 'a')
+	if _, err := ReadRSEGHeader(bytes.NewReader(badWireRepo)); err == nil {
+		t.Fatal("expected error for reserved repo name on wire")
+	}
+	badUnknownFlag := append([]byte(nil), raw...)
+	badUnknownFlag[7] = 0x03
+	if _, err := ReadRSEGHeader(bytes.NewReader(badUnknownFlag)); err == nil {
+		t.Fatal("expected error for unknown flag bits on wire")
+	}
+
+	// Encode/EncodeBytes edge cases.
+	if _, err := hdr.Encode(); err == nil {
+		t.Fatal("expected Encode error for non-empty repo")
+	}
+	if b, err := (RSEGHeader{Type: TypeData, SHA256: sum, PayloadLen: 1}).EncodeBytes(); err != nil || len(b) != RSEGHeaderSize {
+		t.Fatalf("EncodeBytes(empty repo) = len %d err=%v, want %d", len(b), err, RSEGHeaderSize)
+	}
+	if _, err := (RSEGHeader{Type: TypeData, Flags: 0x0002}).EncodeBytes(); err == nil {
+		t.Fatal("expected EncodeBytes error for unknown flag")
+	}
+	if _, err := (RSEGHeader{Type: TypeData, Repo: "../bad"}).EncodeBytes(); err == nil {
+		t.Fatal("expected EncodeBytes error for invalid repo")
+	}
+
+	// Valid and invalid repo names.
+	maxSeg := strings.Repeat("a", 64)
+	for _, valid := range []string{"", "laptop", "alice/laptop", "user_1/host.2-bak", maxSeg, maxSeg + "/" + maxSeg} {
+		if err := ValidateRepoName(valid); err != nil {
+			t.Fatalf("ValidateRepoName(%q) failed: %v", valid, err)
+		}
+	}
+	for _, invalid := range []string{
+		"/leading", "trailing/", "a/b/c", "a//b", "../escape", "alice/..", ".hidden", "-dash",
+		"data", "config", "index", "locks", "alice/snapshots", "keys/sub", "bad space",
+		strings.Repeat("a", 65), maxSeg + "/" + strings.Repeat("b", 65),
+	} {
+		if err := ValidateRepoName(invalid); err == nil {
+			t.Fatalf("ValidateRepoName(%q) succeeded, want error", invalid)
+		}
+	}
+}
+
 func TestRMETHeaderRoundTrip(t *testing.T) {
 	writerID := NewULID()
 	hdr := RMETHeader{

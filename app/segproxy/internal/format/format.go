@@ -17,8 +17,11 @@ import (
 const (
 	// RSEGHeaderSize is the fixed 48-byte big-endian record header prefix in .seg files.
 	RSEGHeaderSize = 48
-	rsegMagic      = "RSEG"
-	rsegVersion    = byte(0x01)
+	// RSEGFlagHasRepo indicates a length-prefixed repo name ([uint16 len][repo bytes]) follows the 48-byte header.
+	RSEGFlagHasRepo uint16 = 0x0001
+	maxRepoNameLen         = 129 // two 64-byte segments separated by '/'
+	rsegMagic              = "RSEG"
+	rsegVersion            = byte(0x01)
 
 	// RMETHeaderSize is the fixed header size for encrypted metadata snapshots.
 	RMETHeaderSize = 64
@@ -51,7 +54,43 @@ const (
 	CodeData      SegmentObjectCode = 5
 )
 
-var hex64Regexp = regexp.MustCompile(`^[0-9a-f]{64}$`)
+var (
+	hex64Regexp       = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	repoSegmentRegexp = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+)
+
+// ValidateRepoName validates a repository identifier: "" for the root repo,
+// or 1-2 slash-separated segments (e.g. "laptop", "alice/laptop") excluding reserved restic object directories.
+func ValidateRepoName(repo string) error {
+	if repo == "" {
+		return nil
+	}
+	if len(repo) > maxRepoNameLen {
+		return fmt.Errorf("repo name %q exceeds %d bytes", repo, maxRepoNameLen)
+	}
+	parts := strings.Split(repo, "/")
+	if len(parts) > 2 {
+		return fmt.Errorf("repo name %q exceeds 2 path segments", repo)
+	}
+	for _, seg := range parts {
+		if !repoSegmentRegexp.MatchString(seg) {
+			return fmt.Errorf("invalid repo segment %q in %q", seg, repo)
+		}
+		switch ObjectType(seg) {
+		case TypeConfig, TypeKeys, TypeSnapshots, TypeIndex, TypeData, TypeLocks:
+			return fmt.Errorf("reserved repo segment %q in %q", seg, repo)
+		}
+	}
+	return nil
+}
+
+// RSEGHeaderSizeForRepo returns the encoded RSEG header length in bytes for repo.
+func RSEGHeaderSizeForRepo(repo string) int {
+	if repo == "" {
+		return RSEGHeaderSize
+	}
+	return RSEGHeaderSize + 2 + len(repo)
+}
 
 // ParseObjectType parses a segment-backed restic object type string.
 func ParseObjectType(raw string) (ObjectType, error) {
@@ -122,35 +161,80 @@ func IsPinnedMetadata(t ObjectType) bool {
 	}
 }
 
-// RSEGHeader represents the 48-byte big-endian record header in a segment file.
+// RSEGHeader represents the big-endian record header in a segment file (48 bytes plus optional repo tag).
 type RSEGHeader struct {
 	Type       ObjectType
 	Flags      uint16
+	Repo       string
 	SHA256     [32]byte
 	PayloadLen uint64
 }
 
-// Encode serializes h into a 48-byte big-endian RSEG header.
+// HeaderSize returns the exact encoded byte length of h on the wire.
+func (h RSEGHeader) HeaderSize() int {
+	return RSEGHeaderSizeForRepo(h.Repo)
+}
+
+// Encode serializes a root-repo RSEG header into a fixed 48-byte array.
 func (h RSEGHeader) Encode() ([RSEGHeaderSize]byte, error) {
 	var buf [RSEGHeaderSize]byte
-	if h.Flags != 0 {
-		return buf, fmt.Errorf("unsupported RSEG flags 0x%04x", h.Flags)
+	if h.Repo != "" {
+		return buf, errors.New("Encode only supports empty repo; use EncodeBytes")
 	}
-	code, err := TypeToCode(h.Type)
+	raw, err := h.EncodeBytes()
 	if err != nil {
 		return buf, err
 	}
-	copy(buf[0:4], rsegMagic)
-	buf[4] = rsegVersion
-	buf[5] = byte(code)
-	binary.BigEndian.PutUint16(buf[6:8], h.Flags)
-	copy(buf[8:40], h.SHA256[:])
-	binary.BigEndian.PutUint64(buf[40:48], h.PayloadLen)
+	copy(buf[:], raw)
 	return buf, nil
 }
 
-// DecodeRSEGHeader parses and validates a 48-byte RSEG header.
+// EncodeBytes serializes h into a 48-byte big-endian header plus optional [uint16 len][repo] suffix.
+func (h RSEGHeader) EncodeBytes() ([]byte, error) {
+	if h.Flags&^RSEGFlagHasRepo != 0 {
+		return nil, fmt.Errorf("unsupported RSEG flags 0x%04x", h.Flags)
+	}
+	if h.Repo == "" && h.Flags&RSEGFlagHasRepo != 0 {
+		return nil, errors.New("RSEGFlagHasRepo requires non-empty repo")
+	}
+	if err := ValidateRepoName(h.Repo); err != nil {
+		return nil, err
+	}
+	code, err := TypeToCode(h.Type)
+	if err != nil {
+		return nil, err
+	}
+	flags := h.Flags
+	if h.Repo != "" {
+		flags |= RSEGFlagHasRepo
+	}
+	buf := make([]byte, h.HeaderSize())
+	copy(buf[0:4], rsegMagic)
+	buf[4] = rsegVersion
+	buf[5] = byte(code)
+	binary.BigEndian.PutUint16(buf[6:8], flags)
+	copy(buf[8:40], h.SHA256[:])
+	binary.BigEndian.PutUint64(buf[40:48], h.PayloadLen)
+	if h.Repo != "" {
+		binary.BigEndian.PutUint16(buf[48:50], uint16(len(h.Repo)))
+		copy(buf[50:], h.Repo)
+	}
+	return buf, nil
+}
+
+// DecodeRSEGHeader parses and validates a 48-byte RSEG header without variable-length extensions.
 func DecodeRSEGHeader(raw []byte) (RSEGHeader, error) {
+	hdr, err := decodeRSEGFixedHeader(raw)
+	if err != nil {
+		return RSEGHeader{}, err
+	}
+	if hdr.Flags != 0 {
+		return RSEGHeader{}, fmt.Errorf("unsupported RSEG flags 0x%04x", hdr.Flags)
+	}
+	return hdr, nil
+}
+
+func decodeRSEGFixedHeader(raw []byte) (RSEGHeader, error) {
 	if len(raw) != RSEGHeaderSize {
 		return RSEGHeader{}, fmt.Errorf("invalid RSEG header length %d", len(raw))
 	}
@@ -161,7 +245,7 @@ func DecodeRSEGHeader(raw []byte) (RSEGHeader, error) {
 		return RSEGHeader{}, fmt.Errorf("unsupported RSEG version %d", raw[4])
 	}
 	flags := binary.BigEndian.Uint16(raw[6:8])
-	if flags != 0 {
+	if flags&^RSEGFlagHasRepo != 0 {
 		return RSEGHeader{}, fmt.Errorf("unsupported RSEG flags 0x%04x", flags)
 	}
 	objType, err := CodeToType(SegmentObjectCode(raw[5]))
@@ -178,7 +262,7 @@ func DecodeRSEGHeader(raw []byte) (RSEGHeader, error) {
 	}, nil
 }
 
-// ReadRSEGHeader reads and decodes the next 48-byte RSEG header from r.
+// ReadRSEGHeader reads and decodes the next RSEG header (and optional repo tag) from r.
 // Returns io.EOF only when 0 bytes were read before EOF.
 func ReadRSEGHeader(r io.Reader) (RSEGHeader, error) {
 	var buf [RSEGHeaderSize]byte
@@ -186,7 +270,37 @@ func ReadRSEGHeader(r io.Reader) (RSEGHeader, error) {
 	if err != nil {
 		return RSEGHeader{}, err
 	}
-	return DecodeRSEGHeader(buf[:])
+	hdr, err := decodeRSEGFixedHeader(buf[:])
+	if err != nil {
+		return RSEGHeader{}, err
+	}
+	if hdr.Flags&RSEGFlagHasRepo == 0 {
+		return hdr, nil
+	}
+	var lenBuf [2]byte
+	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+		if err == io.EOF {
+			return RSEGHeader{}, io.ErrUnexpectedEOF
+		}
+		return RSEGHeader{}, err
+	}
+	repoLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if repoLen == 0 || repoLen > maxRepoNameLen {
+		return RSEGHeader{}, fmt.Errorf("invalid RSEG repo length %d", repoLen)
+	}
+	repoBytes := make([]byte, repoLen)
+	if _, err := io.ReadFull(r, repoBytes); err != nil {
+		if err == io.EOF {
+			return RSEGHeader{}, io.ErrUnexpectedEOF
+		}
+		return RSEGHeader{}, err
+	}
+	repo := string(repoBytes)
+	if err := ValidateRepoName(repo); err != nil {
+		return RSEGHeader{}, fmt.Errorf("invalid RSEG repo: %w", err)
+	}
+	hdr.Repo = repo
+	return hdr, nil
 }
 
 // RMETHeader is the 64-byte authenticated header for metadata snapshots.
