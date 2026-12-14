@@ -276,6 +276,54 @@ func TestRebootBudgetSurvivesNTPBackwardClockJump(t *testing.T) {
 	}
 }
 
+func TestRebootBudgetSurvivesNTPForwardClockJump(t *testing.T) {
+	budget := config.RebootBudgetConfig{
+		MaxReboots: 1,
+		Window:     config.Duration(time.Hour),
+		MinGap:     config.Duration(15 * time.Minute),
+	}
+
+	// RTC-less host recorded a reboot near Unix epoch during boot-1.
+	// On boot-2, brief connectivity steps the wall clock forward to 2026, then network fails again.
+	boot1Epoch := time.Date(1970, 1, 1, 0, 10, 0, 0, time.UTC)
+	boot2Synced := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	history := []RebootEntry{
+		{At: boot1Epoch, BootID: "boot-1", UptimeSec: 600},
+	}
+
+	// At uptime 5m in boot-2: forward jump must NOT erase boot-1 history or bypass budget/min_gap.
+	st := EvaluateRebootBudget(history, budget, boot2Synced, 5*time.Minute, "boot-2")
+	if st.Used != 1 || !st.Exhausted || st.Allowed {
+		t.Fatalf("expected budget exhausted after forward NTP jump, got %+v", st)
+	}
+
+	// With MaxReboots=2, min_gap must also be enforced via uptime fallback.
+	budgetTwo := budget
+	budgetTwo.MaxReboots = 2
+	st = EvaluateRebootBudget(history, budgetTwo, boot2Synced, 5*time.Minute, "boot-2")
+	if st.Used != 1 || st.Allowed || st.WaitForMinGap.Std() != 10*time.Minute {
+		t.Fatalf("expected min_gap 10m via uptime fallback after forward NTP jump, got %+v", st)
+	}
+
+	// Machine.Evaluate must not prune the prior-boot entry on forward jump either.
+	cfg := testConfig()
+	cfg.RebootBudget = budget
+	m := NewMachine(cfg, State{
+		BootID:        "boot-1",
+		RebootHistory: history,
+	}, "boot-2", "edge-1")
+	m.Evaluate(onlineCycle(), boot2Synced, 5*time.Minute)
+	if len(m.State().RebootHistory) != 1 {
+		t.Fatalf("expected reboot history preserved after forward NTP jump, got %+v", m.State().RebootHistory)
+	}
+
+	// Once real uptime exceeds the 1h window, the entry expires cleanly.
+	st = EvaluateRebootBudget(history, budget, boot2Synced.Add(60*time.Minute), 65*time.Minute, "boot-2")
+	if st.Used != 0 || st.Exhausted || !st.Allowed {
+		t.Fatalf("expected reboot entry expired after 65m uptime, got %+v", st)
+	}
+}
+
 func TestMachineNoActionsConfiguredOpensCircuitImmediately(t *testing.T) {
 	cfg := testConfig()
 	cfg.Monitor.BootGrace = 0

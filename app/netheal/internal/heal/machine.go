@@ -443,7 +443,7 @@ func EvaluateRebootBudget(
 	hasRecent := false
 
 	for _, entry := range history {
-		elapsed := rebootElapsed(entry, now, uptime, currentBootID)
+		elapsed := rebootElapsed(entry, now, uptime, currentBootID, window)
 		if elapsed < window {
 			status.Used++
 			if !hasRecent || elapsed < smallestElapsed {
@@ -468,19 +468,25 @@ func EvaluateRebootBudget(
 }
 
 // rebootElapsed returns a conservative lower bound on elapsed time since a recorded reboot.
-// On backward wall-clock jumps (e.g. hosts without an RTC), it falls back to kernel uptime
-// so reboot history is never prematurely erased and min_gap waits real uptime rather than years.
-func rebootElapsed(entry RebootEntry, now time.Time, uptime time.Duration, currentBootID string) time.Duration {
+// On backward wall-clock jumps or implausible forward jumps (wallElapsed exceeding uptime + window,
+// such as an RTC-less host stepping from epoch to current time via NTP), it falls back to kernel
+// uptime so reboot history is never prematurely erased. Trade-off: after a genuine power-off longer
+// than window, prior reboot entries remain counted until kernel uptime exceeds window (fail-safe).
+func rebootElapsed(entry RebootEntry, now time.Time, uptime time.Duration, currentBootID string, window time.Duration) time.Duration {
 	if currentBootID != "" && entry.BootID == currentBootID {
 		entryUptime := time.Duration(entry.UptimeSec * float64(time.Second))
 		return max(uptime-entryUptime, 0)
 	}
 
+	safeUptime := max(uptime, 0)
 	wallElapsed := now.Sub(entry.At)
 	if wallElapsed < 0 {
-		return max(uptime, 0)
+		return safeUptime
 	}
-	return max(wallElapsed, uptime)
+	if window > 0 && wallElapsed-safeUptime > window {
+		return safeUptime
+	}
+	return max(wallElapsed, safeUptime)
 }
 
 func (m *Machine) pruneRebootHistory(now time.Time, uptime time.Duration) bool {
@@ -494,7 +500,7 @@ func (m *Machine) pruneRebootHistory(now time.Time, uptime time.Duration) bool {
 	kept := m.state.RebootHistory[:0]
 	pruned := false
 	for _, entry := range m.state.RebootHistory {
-		if rebootElapsed(entry, now, uptime, m.state.BootID) < window {
+		if rebootElapsed(entry, now, uptime, m.state.BootID, window) < window {
 			kept = append(kept, entry)
 		} else {
 			pruned = true

@@ -15,7 +15,7 @@ Autonomous Linux network connectivity watchdog and self-healing daemon built as 
   - Boot grace via `/proc/uptime`: suppresses failure counting while interfaces initialize after boot, while still closing cross-reboot incidents immediately once probes succeed.
   - Ordered escalation ladder (`restart_unit`, argv-only `exec`, `reboot`) with per-step `soak` windows and bounded command output capture.
   - Atomic `state.json` persistence (`fsync` temp file + rename + parent directory `fsync`) keyed by `/proc/sys/kernel/random/boot_id`, with advisory `flock` single-instance protection and zero steady-state flash writes while healthy.
-  - Clock-jump-safe reboot budget (`max_reboots`, `window`, `min_gap`): falls back to kernel uptime on backward wall-clock jumps (such as hosts without an RTC) so reboot history is never erased and `min_gap` never stalls across epoch resets.
+  - Clock-jump-safe reboot budget (`max_reboots`, `window`, `min_gap`): falls back to kernel uptime on backward wall-clock jumps and on implausible forward jumps (`wallElapsed > uptime + window`, such as an RTC-less host stepping via NTP) so reboot history is never prematurely erased and `min_gap` never stalls across epoch resets. Trade-off: after a genuine power-off longer than `window`, prior reboot entries remain counted until kernel uptime exceeds `window` (fail-safe).
 - **Deferred post-mortem notifications (`ntfy`, `webhook`):**
   - Queued in `state.json` (bounded FIFO, per-target delivery deduplication) and delivered once connectivity returns.
   - Supports Bearer tokens via inline `token` or `token_file` with URL/credential redaction in error logs.
