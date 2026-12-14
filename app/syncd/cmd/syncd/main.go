@@ -901,6 +901,15 @@ func renderInspectText(w io.Writer, report client.InspectReport, singleFolder bo
 
 		if f.Error != "" {
 			fmt.Fprintf(w, "  Folder error: %s\n", f.Error)
+		} else if !f.Paused && isInactiveFolderState(state) {
+			switch state {
+			case "error":
+				fmt.Fprintln(w, "  Folder is in error state.")
+			case "paused":
+				fmt.Fprintln(w, "  Folder is paused.")
+			default:
+				fmt.Fprintln(w, "  Folder is not running.")
+			}
 		}
 
 		needShown := len(f.Progress) + len(f.Queued) + len(f.Rest)
@@ -955,7 +964,8 @@ func renderInspectText(w io.Writer, report client.InspectReport, singleFolder bo
 }
 
 func folderInspectHasFindings(f client.FolderInspect) bool {
-	return f.Error != "" ||
+	return (!f.Paused && isInactiveFolderState(f.State)) ||
+		f.Error != "" ||
 		f.NeedTotalItems > 0 ||
 		f.Errors > 0 ||
 		f.ReceiveOnlyTotalItems > 0 ||

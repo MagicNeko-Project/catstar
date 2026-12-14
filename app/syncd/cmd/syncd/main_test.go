@@ -1620,6 +1620,46 @@ func TestCLIInspectSubcommand(t *testing.T) {
 			t.Fatalf("inspect %v got code %d, want 2 (stderr=%q)", bad, code, stderr.String())
 		}
 	}
+
+	// 5. Unpaused folders in inactive states ("unknown", "", detail-less "error", raced "paused")
+	// must surface in default inspect rather than claiming all folders are healthy, while
+	// intentionally paused folders remain omitted in default inspect.
+	inactiveReport := client.InspectReport{
+		Limit: client.DefaultInspectLimit,
+		Folders: []client.FolderInspect{
+			{ID: "paused-ok", Mode: config.FolderModeSync, State: "paused", Paused: true},
+			{ID: "stopped-unknown", Mode: config.FolderModeSync, State: "unknown"},
+			{ID: "errored-no-detail", Mode: config.FolderModeSend, State: "error"},
+			{ID: "raced-paused", Mode: config.FolderModeReceive, State: "paused"},
+		},
+	}
+	stdout.Reset()
+	renderInspectText(&stdout, inactiveReport, false)
+	inactiveOut := stdout.String()
+	if strings.Contains(inactiveOut, "All folders healthy") {
+		t.Fatalf("default inspect falsely reported healthy when inactive unpaused folders exist:\n%s", inactiveOut)
+	}
+	if strings.Contains(inactiveOut, "Folder paused-ok") {
+		t.Fatalf("default inspect should omit intentionally paused folder:\n%s", inactiveOut)
+	}
+	for _, want := range []string{
+		"Folder stopped-unknown (sync, unknown)\n  Folder is not running.\n",
+		"Folder errored-no-detail (send, error)\n  Folder is in error state.\n",
+		"Folder raced-paused (receive, paused)\n  Folder is paused.\n",
+	} {
+		if !strings.Contains(inactiveOut, want) {
+			t.Fatalf("default inspect missing %q:\n%s", want, inactiveOut)
+		}
+	}
+
+	stdout.Reset()
+	renderInspectText(&stdout, client.InspectReport{
+		Limit:   client.DefaultInspectLimit,
+		Folders: []client.FolderInspect{{ID: "stopped-unknown", Mode: config.FolderModeSync, State: "unknown"}},
+	}, true)
+	if !strings.Contains(stdout.String(), "Folder is not running.") || strings.Contains(stdout.String(), "No needed items") {
+		t.Fatalf("scoped inspect on stopped folder unexpected output:\n%s", stdout.String())
+	}
 }
 
 func TestCLIRevertAndOverrideSubcommands(t *testing.T) {
