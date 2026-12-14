@@ -2268,3 +2268,56 @@ func TestCompactorRangeModeAbortsOnCorruptRetainedPayload(t *testing.T) {
 		}
 	}
 }
+
+func TestHydrateMissingPinnedMetaCoalescesSameSegmentRanges(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := newCountingRangeRemote()
+	metaRem := newFullMemRemote()
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, MetaRemote: metaRem, Cache: cm, Staging: sb})
+
+	idx1 := []byte("index-payload-one")
+	idx2 := []byte("index-payload-two")
+	snap1 := []byte("snapshot-payload-one")
+	snap2 := []byte("snapshot-payload-two")
+	stageTestObject(t, st, sb, format.TypeIndex, idx1)
+	stageTestObject(t, st, sb, format.TypeIndex, idx2)
+	stageTestObject(t, st, sb, format.TypeSnapshots, snap1)
+	stageTestObject(t, st, sb, format.TypeSnapshots, snap2)
+
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	clearDirFiles(filepath.Join(st.DataDir(), "meta"))
+	rem.getRangeCalls.Store(0)
+
+	unhydrated, remErr, err := HydrateMissingPinnedMetaBestEffort(ctx, st, rem, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil || remErr != nil || unhydrated != 0 {
+		t.Fatalf("HydrateMissingPinnedMetaBestEffort = (%d, %v, %v), want (0, nil, nil)", unhydrated, remErr, err)
+	}
+	if gotCalls := rem.getRangeCalls.Load(); gotCalls != 1 {
+		t.Fatalf("expected 4 adjacent pinned metadata objects in 1 segment to coalesce into 1 GetRange call, got %d", gotCalls)
+	}
+	for _, tc := range []struct {
+		typ  format.ObjectType
+		want []byte
+	}{
+		{format.TypeIndex, idx1},
+		{format.TypeIndex, idx2},
+		{format.TypeSnapshots, snap1},
+		{format.TypeSnapshots, snap2},
+	} {
+		got, rerr := os.ReadFile(st.MetaPath("", tc.typ, sha256.Sum256(tc.want)))
+		if rerr != nil || !bytes.Equal(got, tc.want) {
+			t.Fatalf("hydrated %s mismatch: got=%q err=%v", tc.typ, got, rerr)
+		}
+	}
+}

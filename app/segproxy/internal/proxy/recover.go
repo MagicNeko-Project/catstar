@@ -523,7 +523,8 @@ func HydrateMissingPinnedMetaBestEffort(
 		}
 		missingRemote = append(missingRemote, rec)
 	}
-	for i, rec := range missingRemote {
+	hydrated := 0
+	for start := 0; start < len(missingRemote); {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return unhydrated, firstRemoteErr, ctx.Err()
 		}
@@ -531,13 +532,30 @@ func HydrateMissingPinnedMetaBestEffort(
 			if firstRemoteErr == nil {
 				firstRemoteErr = ctx.Err()
 			}
-			unhydrated += len(missingRemote) - i
+			remaining := len(missingRemote) - hydrated
 			logger.Warn("deferred pinned metadata hydration after data-remote probe deadline",
-				"remaining", len(missingRemote)-i, "err", ctx.Err())
-			return unhydrated, firstRemoteErr, nil
+				"remaining", remaining, "err", ctx.Err())
+			return remaining, firstRemoteErr, nil
 		}
-		metaPath := st.MetaPath(rec.Repo, rec.Type, rec.SHA256)
-		if ferr := fetchAndVerifyToPath(ctx, dataRemote, rec, metaPath); ferr != nil {
+
+		segID := missingRemote[start].SegID
+		end := start + 1
+		for end < len(missingRemote) && missingRemote[end].SegID == segID {
+			end++
+		}
+		group := missingRemote[start:end]
+		start = end
+
+		_, ferr := FetchSegmentObjects(ctx, dataRemote, segID, group, SegmentFetchOptions{}, func(rec store.ObjectRecord, payload io.Reader) error {
+			metaPath := st.MetaPath(rec.Repo, rec.Type, rec.SHA256)
+			if err := writeAtomicPayloadFile(metaPath, payload); err != nil {
+				return err
+			}
+			hydrated++
+			logger.Debug("hydrated pinned metadata object", "type", rec.Type, "name", rec.Name)
+			return nil
+		})
+		if ferr != nil {
 			if errors.Is(ferr, context.Canceled) {
 				return unhydrated, firstRemoteErr, ferr
 			}
@@ -545,14 +563,13 @@ func HydrateMissingPinnedMetaBestEffort(
 				if firstRemoteErr == nil {
 					firstRemoteErr = ferr
 				}
-				unhydrated += len(missingRemote) - i
+				remaining := len(missingRemote) - hydrated
 				logger.Warn("deferred pinned metadata hydration during data-remote outage",
-					"remaining", len(missingRemote)-i, "err", ferr)
-				return unhydrated, firstRemoteErr, nil
+					"remaining", remaining, "err", ferr)
+				return remaining, firstRemoteErr, nil
 			}
-			return unhydrated, firstRemoteErr, fmt.Errorf("hydrate %s/%s from %s: %w", rec.Type, rec.Name, rec.SegID, ferr)
+			return unhydrated, firstRemoteErr, fmt.Errorf("hydrate pinned metadata from %s: %w", segID, ferr)
 		}
-		logger.Debug("hydrated pinned metadata object", "type", rec.Type, "name", rec.Name)
 	}
 	return 0, nil, nil
 }
@@ -569,7 +586,7 @@ func (rr remoteReadErrReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func fetchAndVerifyToPath(ctx context.Context, dataRemote remote.RemoteStore, rec store.ObjectRecord, destPath string) error {
+func writeAtomicPayloadFile(destPath string, payload io.Reader) error {
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o750); err != nil {
 		return err
 	}
@@ -580,29 +597,13 @@ func fetchAndVerifyToPath(ctx context.Context, dataRemote remote.RemoteStore, re
 	if err != nil {
 		return err
 	}
-
-	if rec.Size == 0 {
-		if sha256.Sum256(nil) != rec.SHA256 {
-			_ = f.Close()
-			return errors.New("zero-byte digest mismatch")
-		}
-	} else {
-		rc, err := dataRemote.GetRange(ctx, "/segments/"+rec.SegID+".seg", rec.PayloadOffset, rec.PayloadOffset+rec.Size-1)
-		if err != nil {
-			_ = f.Close()
-			return fmt.Errorf("%w: %w", errRemoteRead, err)
-		}
-		err = copyAndVerifyPayload(f, remoteReadErrReader{r: rc}, uint64(rec.Size), rec.SHA256)
-		_ = rc.Close()
-		if err != nil {
-			_ = f.Close()
-			if errors.Is(err, io.ErrUnexpectedEOF) {
-				return fmt.Errorf("%w: %w", errRemoteRead, err)
-			}
-			return err
-		}
+	bufPtr := getIOBuf()
+	_, copyErr := io.CopyBuffer(f, payload, *bufPtr)
+	putIOBuf(bufPtr)
+	if copyErr != nil {
+		_ = f.Close()
+		return copyErr
 	}
-
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
 		return err
