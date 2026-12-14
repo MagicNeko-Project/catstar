@@ -573,9 +573,27 @@ func TestParseRatesAndDiskSize(t *testing.T) {
 	if err != nil || sz.Value != 1.5 || sz.Unit != "%" {
 		t.Fatalf("ParseDiskSize(1.5%%) got (%+v, %v)", sz, err)
 	}
-	szKB, err := ParseDiskSize("500kB")
-	if err != nil || szKB.Value != 500 || szKB.Unit != "kB" {
-		t.Fatalf("ParseDiskSize(500kB) got (%+v, %v)", szKB, err)
+	diskCases := []struct {
+		in       string
+		wantVal  float64
+		wantUnit string
+	}{
+		{"0", 0, ""},
+		{"500kB", 500, "kB"},
+		{"500KB", 500, "kB"},
+		{"500K", 500, "kB"},
+		{"10M", 10, "MB"},
+		{"2G", 2, "GB"},
+		{"1T", 1, "TB"},
+	}
+	for _, tc := range diskCases {
+		got, err := ParseDiskSize(tc.in)
+		if err != nil || got.Value != tc.wantVal || got.Unit != tc.wantUnit {
+			t.Fatalf("ParseDiskSize(%q) got (%+v, %v), want (%v %q)", tc.in, got, err, tc.wantVal, tc.wantUnit)
+		}
+	}
+	if _, err := ParseDiskSize("100"); err == nil {
+		t.Fatal("expected error for non-zero unitless disk size")
 	}
 	if _, err := ParseDiskSize("150%"); err == nil {
 		t.Fatal("expected error for >100% disk size")
@@ -703,11 +721,19 @@ func TestAPIKeyPathAndRuntimeDirResolution(t *testing.T) {
 			want:     "/home/user/.cache/syncd/runtime",
 		},
 		{
-			name:     "linux_root_prefers_run_tmpfs_over_root_cache",
+			name:     "linux_root_prefers_run_tmpfs_over_pam_xdg_and_root_cache",
+			xdg:      "/run/user/0",
 			cacheDir: "/root/.cache",
 			goos:     "linux",
 			isRoot:   true,
 			want:     DefaultRuntimeDir,
+		},
+		{
+			name:    "relative_systemd_runtime_dir_ignored",
+			systemd: "relative/runtime",
+			xdg:     "/run/user/1000",
+			goos:    "linux",
+			want:    "/run/user/1000/syncd/runtime",
 		},
 		{
 			name:     "macos_user_uses_cache_dir",
@@ -738,10 +764,12 @@ func TestAPIKeyPathAndRuntimeDirResolution(t *testing.T) {
 		})
 	}
 
-	// Verify live ResolveRuntimeDir honors XDG_RUNTIME_DIR when explicit/systemd are empty.
-	t.Setenv("XDG_RUNTIME_DIR", "/run/user/4242")
-	if got := ResolveRuntimeDir("", ""); got != "/run/user/4242/syncd/runtime" {
-		t.Fatalf("ResolveRuntimeDir with XDG_RUNTIME_DIR got %q", got)
+	// Verify live ResolveRuntimeDir honors XDG_RUNTIME_DIR for non-root when explicit/systemd are empty.
+	if os.Geteuid() != 0 {
+		t.Setenv("XDG_RUNTIME_DIR", "/run/user/4242")
+		if got := ResolveRuntimeDir("", ""); got != "/run/user/4242/syncd/runtime" {
+			t.Fatalf("ResolveRuntimeDir with XDG_RUNTIME_DIR got %q", got)
+		}
 	}
 }
 
@@ -1424,6 +1452,44 @@ folders:
 	for _, tc := range invalidCases {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := Parse([]byte(tc.yaml)); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+
+	// password_file: null in structured folder peer entries decodes cleanly as unset.
+	peerID := testDeviceID("null-pass-peer")
+	nullPassYAML := `
+identity: /var/lib/syncd/id
+data_dir: /var/lib/syncd/data
+peers:
+  nas:
+    id: ` + peerID + `
+folders:
+  notes:
+    path: /srv/notes
+    peers:
+      - peer: nas
+        password_file: null
+`
+	if cfg, err := Parse([]byte(nullPassYAML)); err != nil || cfg.Folders["notes"].Peers[0].PasswordFile != "" {
+		t.Fatalf("expected password_file: null to parse as empty, got (%+v, %v)", cfg.Folders["notes"].Peers, err)
+	}
+
+	// receive_encrypted rejects contradictory preserve options and ignore patterns.
+	for _, tc := range []struct {
+		name    string
+		snippet string
+		wantErr string
+	}{
+		{"preserve_perms", "preserve:\n      permissions: true", "preserve"},
+		{"preserve_owner", "preserve:\n      ownership: true", "preserve"},
+		{"preserve_xattrs", "preserve:\n      xattrs: true", "preserve"},
+		{"ignore_patterns", "ignore:\n      - '*.tmp'", "ignore"},
+	} {
+		t.Run("receive_encrypted_"+tc.name, func(t *testing.T) {
+			y := "identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\nfolders:\n  vault:\n    path: /srv/vault\n    mode: receive_encrypted\n    " + tc.snippet + "\n"
+			if _, err := Parse([]byte(y)); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
 			}
 		})

@@ -201,6 +201,11 @@ func (ref *FolderPeerRef) UnmarshalYAML(node *yaml.Node) error {
 				if seenPassword {
 					return errors.New("duplicate key \"password_file\" in folder peer entry")
 				}
+				if valNode.Kind == yaml.ScalarNode && valNode.Tag == "!!null" {
+					ref.PasswordFile = ""
+					seenPassword = true
+					continue
+				}
 				if valNode.Kind != yaml.ScalarNode || valNode.Tag != "!!str" {
 					return errors.New("folder peer \"password_file\" must be a string")
 				}
@@ -869,6 +874,15 @@ func (cfg Config) validateFolders() error {
 			return fmt.Errorf("folders.%s.mode %q must be one of sync, send, receive, receive_encrypted", id, folder.Mode)
 		}
 
+		if folder.Mode == FolderModeReceiveEncrypted {
+			if (folder.Preserve.Permissions != nil && *folder.Preserve.Permissions) || folder.Preserve.Ownership || folder.Preserve.Xattrs {
+				return fmt.Errorf("folders.%s (receive_encrypted) does not support preserve options", id)
+			}
+			if len(folder.Ignore) > 0 {
+				return fmt.Errorf("folders.%s (receive_encrypted) does not support ignore patterns", id)
+			}
+		}
+
 		if folder.Conflicts != nil && *folder.Conflicts < -1 {
 			return fmt.Errorf("folders.%s.conflicts must be >= -1 (got %d)", id, *folder.Conflicts)
 		}
@@ -1127,9 +1141,9 @@ func ReadSecretFile(path string) (string, error) {
 
 // ResolveRuntimeDir resolves the ephemeral Syncthing --config directory path using:
 // 1. Explicit cfgRuntimeDir from YAML
-// 2. systemd $RUNTIME_DIRECTORY (first entry + "/runtime")
-// 3. $XDG_RUNTIME_DIR/syncd/runtime (Linux user tmpfs)
-// 4. /run/syncd/runtime when running as root on Linux
+// 2. systemd $RUNTIME_DIRECTORY (first absolute entry + "/runtime")
+// 3. /run/syncd/runtime when running as root on Linux
+// 4. $XDG_RUNTIME_DIR/syncd/runtime (Linux user tmpfs)
 // 5. os.UserCacheDir()/syncd/runtime (macOS and non-root fallback)
 // 6. /run/syncd/runtime
 func ResolveRuntimeDir(cfgRuntimeDir, envRuntimeDir string) string {
@@ -1149,15 +1163,15 @@ func resolveRuntimeDir(cfgRuntimeDir, systemdRuntimeDir, xdgRuntimeDir, userCach
 		return filepath.Clean(trimmed)
 	}
 	for _, entry := range filepath.SplitList(systemdRuntimeDir) {
-		if trimmed := strings.TrimSpace(entry); trimmed != "" {
+		if trimmed := strings.TrimSpace(entry); trimmed != "" && filepath.IsAbs(trimmed) {
 			return filepath.Join(filepath.Clean(trimmed), "runtime")
 		}
 	}
-	if trimmed := strings.TrimSpace(xdgRuntimeDir); trimmed != "" && filepath.IsAbs(trimmed) {
-		return filepath.Join(filepath.Clean(trimmed), AppName, "runtime")
-	}
 	if goos == "linux" && isRoot {
 		return DefaultRuntimeDir
+	}
+	if trimmed := strings.TrimSpace(xdgRuntimeDir); trimmed != "" && filepath.IsAbs(trimmed) {
+		return filepath.Join(filepath.Clean(trimmed), AppName, "runtime")
 	}
 	if trimmed := strings.TrimSpace(userCacheDir); trimmed != "" && filepath.IsAbs(trimmed) {
 		return filepath.Join(filepath.Clean(trimmed), AppName, "runtime")
@@ -1283,8 +1297,21 @@ func ParseDiskSize(raw string) (DiskSize, error) {
 		return DiskSize{}, fmt.Errorf("invalid disk size number in %q", raw)
 	}
 	unit := strings.TrimSpace(s[splitIdx:])
+	// Normalize shorthand/uppercase aliases to Syncthing's exact Size.BaseValue units.
 	switch unit {
-	case "", "%", "kB", "KB", "MB", "GB", "TB", "K", "M", "G", "T":
+	case "":
+		if val > 0 {
+			return DiskSize{}, fmt.Errorf("disk size %q requires a unit (%%, kB, MB, GB, TB) unless 0", raw)
+		}
+	case "%", "kB", "MB", "GB", "TB":
+	case "KB", "K":
+		unit = "kB"
+	case "M":
+		unit = "MB"
+	case "G":
+		unit = "GB"
+	case "T":
+		unit = "TB"
 	default:
 		return DiskSize{}, fmt.Errorf("unsupported disk size unit %q in %q", unit, raw)
 	}
