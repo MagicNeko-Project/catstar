@@ -1,0 +1,374 @@
+package runtime
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/MagicNeko-Project/syncd/internal/config"
+	"github.com/MagicNeko-Project/syncd/internal/identity"
+)
+
+func createStubExecutable(t *testing.T, dir, name string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("create stub executable %s: %v", name, err)
+	}
+	return p
+}
+
+func TestPrepareRuntimeMountSafetyAndIdempotentStignore(t *testing.T) {
+	base := t.TempDir()
+	identDir := filepath.Join(base, "identity")
+	dataDir := filepath.Join(base, "data")
+	runtimeDir := filepath.Join(base, "runtime")
+	socketPath := filepath.Join(base, "run", "api.sock")
+
+	mountedFolder := filepath.Join(base, "mounted")
+	unmountedFolder := filepath.Join(base, "unmounted")
+	missingMarkerFolder := filepath.Join(base, "no-marker")
+	unmanagedFolder := filepath.Join(base, "unmanaged")
+
+	localID, _, err := identity.EnsureIdentity(identDir, identity.DefaultNodeCommonName)
+	if err != nil {
+		t.Fatalf("EnsureIdentity: %v", err)
+	}
+
+	// Set up mounted folder with .stfolder
+	if err := os.MkdirAll(filepath.Join(mountedFolder, stfolderMarker), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Set up missingMarkerFolder WITHOUT .stfolder
+	if err := os.MkdirAll(missingMarkerFolder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Set up unmanagedFolder WITH .stfolder and a user-authored .stignore
+	if err := os.MkdirAll(filepath.Join(unmanagedFolder, stfolderMarker), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	userIgnoreContent := []byte("// user custom ignore\n*.bak\n")
+	if err := os.WriteFile(filepath.Join(unmanagedFolder, stignoreFilename), userIgnoreContent, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Parse([]byte(`
+identity: ` + identDir + `
+data_dir: ` + dataDir + `
+runtime_dir: ` + runtimeDir + `
+control_socket: ` + socketPath + `
+folders:
+  mounted:
+    path: ` + mountedFolder + `
+    ignore:
+      - ".DS_Store"
+      - "*.tmp"
+  unmounted:
+    path: ` + unmountedFolder + `
+    ignore:
+      - "*.tmp"
+  nomarker:
+    path: ` + missingMarkerFolder + `
+    ignore:
+      - "*.tmp"
+  unmanaged:
+    path: ` + unmanagedFolder + `
+`))
+	if err != nil {
+		t.Fatalf("Parse config: %v", err)
+	}
+
+	var warnBuf bytes.Buffer
+	prepared, err := PrepareRuntime(cfg, runtimeDir, &warnBuf)
+	if err != nil {
+		t.Fatalf("PrepareRuntime failed: %v", err)
+	}
+	if prepared.LocalDeviceID != localID {
+		t.Fatalf("LocalDeviceID got %s, want %s", prepared.LocalDeviceID, localID)
+	}
+
+	// Verify symlinks in runtime dir
+	for _, fn := range []string{identity.CertFilename, identity.KeyFilename} {
+		target, err := os.Readlink(filepath.Join(runtimeDir, fn))
+		if err != nil {
+			t.Fatalf("Readlink %s: %v", fn, err)
+		}
+		want := filepath.Join(identDir, fn)
+		if target != want {
+			t.Fatalf("symlink %s -> %q, want %q", fn, target, want)
+		}
+	}
+
+	// Verify config.xml mode 0600 and API key file mode 0600
+	cfgInfo, err := os.Stat(prepared.ConfigXMLPath)
+	if err != nil || cfgInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("config.xml stat/perm error: info=%v err=%v", cfgInfo, err)
+	}
+	keyInfo, err := os.Stat(prepared.APIKeyPath)
+	if err != nil || keyInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("api.key stat/perm error: info=%v err=%v", keyInfo, err)
+	}
+	keyBytes, err := os.ReadFile(prepared.APIKeyPath)
+	if err != nil || strings.TrimSpace(string(keyBytes)) != prepared.APIKey || len(prepared.APIKey) != 64 {
+		t.Fatalf("unexpected api key file contents: %q vs %q", string(keyBytes), prepared.APIKey)
+	}
+
+	// Verify mount safety: unmounted folder was NOT created, nomarker got NO .stignore
+	if _, err := os.Stat(unmountedFolder); !os.IsNotExist(err) {
+		t.Fatal("PrepareRuntime must never create missing folder directories")
+	}
+	if _, err := os.Stat(filepath.Join(missingMarkerFolder, stignoreFilename)); !os.IsNotExist(err) {
+		t.Fatal("PrepareRuntime must never write .stignore when .stfolder is absent")
+	}
+	if !strings.Contains(warnBuf.String(), "unmounted") || !strings.Contains(warnBuf.String(), "nomarker") {
+		t.Fatalf("expected warnings for skipped folders, got %q", warnBuf.String())
+	}
+
+	// Verify user-authored .stignore untouched when ignore list is empty
+	gotUserIgnore, err := os.ReadFile(filepath.Join(unmanagedFolder, stignoreFilename))
+	if err != nil || !bytes.Equal(gotUserIgnore, userIgnoreContent) {
+		t.Fatalf("unmanaged .stignore was modified: got %q", string(gotUserIgnore))
+	}
+
+	// Verify managed .stignore uses Syncthing '//' comment syntax and is idempotent (preserves mtime)
+	mountedIgnorePath := filepath.Join(mountedFolder, stignoreFilename)
+	gotManaged, err := os.ReadFile(mountedIgnorePath)
+	if err != nil {
+		t.Fatalf("read managed .stignore: %v", err)
+	}
+	wantManaged := managedIgnoreHeader + ".DS_Store\n*.tmp\n"
+	if string(gotManaged) != wantManaged {
+		t.Fatalf("managed .stignore got %q, want %q", string(gotManaged), wantManaged)
+	}
+
+	pastTime := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
+	if err := os.Chtimes(mountedIgnorePath, pastTime, pastTime); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PrepareRuntime(cfg, runtimeDir, nil); err != nil {
+		t.Fatalf("second PrepareRuntime failed: %v", err)
+	}
+	afterInfo, err := os.Stat(mountedIgnorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !afterInfo.ModTime().Equal(pastTime) {
+		t.Fatalf("unchanged .stignore was rewritten unnecessarily (mtime %v != %v)", afterInfo.ModTime(), pastTime)
+	}
+
+	// Removing all ignores from YAML should clean up previously managed .stignore
+	f := cfg.Folders["mounted"]
+	f.Ignore = nil
+	cfg.Folders["mounted"] = f
+	if _, err := PrepareRuntime(cfg, runtimeDir, nil); err != nil {
+		t.Fatalf("PrepareRuntime after clearing ignores failed: %v", err)
+	}
+	if _, err := os.Stat(mountedIgnorePath); !os.IsNotExist(err) {
+		t.Fatal("expected managed .stignore to be removed when ignore list becomes empty")
+	}
+}
+
+func TestPrepareRuntimeRejectsRuntimeEqualIdentity(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "identity")
+	dataDir := filepath.Join(t.TempDir(), "data")
+	if _, _, err := identity.EnsureIdentity(dir, identity.DefaultNodeCommonName); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Parse([]byte(`
+identity: ` + dir + `
+data_dir: ` + dataDir + `
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PrepareRuntime(cfg, dir, nil); err == nil {
+		t.Fatal("expected error when runtime_dir equals identity directory")
+	}
+	if _, err := PrepareRuntime(cfg, dataDir, nil); err == nil {
+		t.Fatal("expected error when runtime_dir equals data_dir")
+	}
+
+	// Pre-existing runtime_dir with loose 0755 mode must be hardened to 0700.
+	looseRuntime := filepath.Join(t.TempDir(), "loose-runtime")
+	if err := os.MkdirAll(looseRuntime, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PrepareRuntime(cfg, looseRuntime, nil); err != nil {
+		t.Fatalf("PrepareRuntime on pre-existing runtime_dir failed: %v", err)
+	}
+	info, err := os.Stat(looseRuntime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("runtime_dir mode got %#o, want 0700", perm)
+	}
+}
+
+func TestInitFoldersCreatesMarkersAndStignore(t *testing.T) {
+	base := t.TempDir()
+	folderA := filepath.Join(base, "a")
+	folderB := filepath.Join(base, "b")
+	if err := os.MkdirAll(folderB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Parse([]byte(`
+identity: ` + filepath.Join(base, "id") + `
+data_dir: ` + filepath.Join(base, "data") + `
+folders:
+  alpha:
+    path: ` + folderA + `
+    ignore: ["*.tmp"]
+  beta:
+    path: ` + folderB + `
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	results, err := InitFolders(cfg)
+	if err != nil {
+		t.Fatalf("InitFolders failed: %v", err)
+	}
+	if len(results) != 2 {
+		t.Fatalf("expected 2 results, got %d", len(results))
+	}
+	if !results[0].CreatedDir || !results[0].CreatedMarker || !results[0].UpdatedIgnore {
+		t.Fatalf("unexpected alpha result: %+v", results[0])
+	}
+	if results[1].CreatedDir || !results[1].CreatedMarker || results[1].UpdatedIgnore {
+		t.Fatalf("unexpected beta result: %+v", results[1])
+	}
+
+	// Second run is a complete no-op
+	results2, err := InitFolders(cfg)
+	if err != nil {
+		t.Fatalf("second InitFolders failed: %v", err)
+	}
+	for _, r := range results2 {
+		if r.CreatedDir || r.CreatedMarker || r.UpdatedIgnore {
+			t.Fatalf("expected idempotent second run, got %+v", r)
+		}
+	}
+}
+
+func TestBuildSyncthingExecAndRelayExec(t *testing.T) {
+	base := t.TempDir()
+	binDir := filepath.Join(base, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeSyncthing := createStubExecutable(t, binDir, "syncthing")
+	fakeRelay := createStubExecutable(t, binDir, "strelaysrv")
+
+	cfg, err := config.Parse([]byte(`
+identity: ` + filepath.Join(base, "id") + `
+data_dir: ` + filepath.Join(base, "data") + `
+syncthing_bin: ` + fakeSyncthing + `
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prepared := PreparedRuntime{
+		RuntimeDir: filepath.Join(base, "runtime"),
+		APIKey:     "deadbeef",
+	}
+	spec, err := BuildSyncthingExec(cfg, prepared, []string{
+		"PATH=/usr/bin",
+		"STCONFDIR=/hijack",
+		"STGUIAPIKEY=stale",
+		"STNOUPGRADE=0",
+		"STPAUSED=1",
+		"STPROFILER=0.0.0.0:6060",
+		"STMONITORED=yes",
+		"STTRACE=connections",
+	})
+	if err != nil {
+		t.Fatalf("BuildSyncthingExec: %v", err)
+	}
+	wantArgv := []string{
+		fakeSyncthing,
+		"serve",
+		"--config=" + prepared.RuntimeDir,
+		"--data=" + cfg.DataDir,
+		"--no-browser",
+		"--no-restart",
+		"--no-upgrade",
+		"--no-port-probing",
+		"--logfile=-",
+	}
+	if !slices.Equal(spec.Argv, wantArgv) {
+		t.Fatalf("syncthing argv got %v, want %v", spec.Argv, wantArgv)
+	}
+	for _, stripped := range []string{"STCONFDIR=/hijack", "STGUIAPIKEY=stale", "STPAUSED=1", "STPROFILER=0.0.0.0:6060", "STMONITORED=yes"} {
+		if slices.Contains(spec.Env, stripped) {
+			t.Fatalf("ambient %s was not stripped: %v", stripped, spec.Env)
+		}
+	}
+	if !slices.Contains(spec.Env, "STNOUPGRADE=1") || !slices.Contains(spec.Env, "STGUIAPIKEY=deadbeef") || !slices.Contains(spec.Env, "STTRACE=connections") {
+		t.Fatalf("expected STNOUPGRADE=1, STGUIAPIKEY=deadbeef, and STTRACE=connections in env: %v", spec.Env)
+	}
+
+	// Missing relay keys error must recommend the real `--relay` flag (not nonexistent `--cn`).
+	missingRelayCfg, err := config.ParseRelay([]byte(`
+keys_dir: ` + filepath.Join(base, "missing-relay-keys") + `
+strelaysrv_bin: ` + fakeRelay + `
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = BuildRelayExec(missingRelayCfg, []string{"PATH=/usr/bin"})
+	if err == nil || !strings.Contains(err.Error(), "syncd init --relay --dir") || strings.Contains(err.Error(), "--cn") {
+		t.Fatalf("unexpected missing relay keys error: %v", err)
+	}
+
+	// Relay exec verification
+	relayKeys := filepath.Join(base, "relay-keys")
+	if _, _, err := identity.EnsureIdentity(relayKeys, identity.RelayCommonName); err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(base, "relay.token")
+	if err := os.WriteFile(tokenFile, []byte("private-relay-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	relayCfg, err := config.ParseRelay([]byte(`
+keys_dir: ` + relayKeys + `
+listen: 0.0.0.0:22067
+ext_address: relay.example.com:22067
+protocol: tcp4
+token_file: ` + tokenFile + `
+per_session_rate: 10MB/s
+global_rate: 50MB/s
+strelaysrv_bin: ` + fakeRelay + `
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	relaySpec, err := BuildRelayExec(relayCfg, []string{"PATH=/usr/bin"})
+	if err != nil {
+		t.Fatalf("BuildRelayExec: %v", err)
+	}
+	for _, mustHave := range []string{
+		"-pools=",
+		"-status-srv=",
+		"-nat=false",
+		"-token=private-relay-secret",
+		"-per-session-rate=10000000",
+		"-global-rate=50000000",
+		"-ext-address=relay.example.com:22067",
+	} {
+		if !slices.Contains(relaySpec.Argv, mustHave) {
+			t.Fatalf("relay argv missing %q: %v", mustHave, relaySpec.Argv)
+		}
+	}
+	redacted := RedactedArgv(relaySpec.Argv)
+	if slices.Contains(redacted, "-token=private-relay-secret") || !slices.Contains(redacted, "-token=REDACTED") {
+		t.Fatalf("RedactedArgv did not redact relay token: %v", redacted)
+	}
+}
