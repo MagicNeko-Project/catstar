@@ -452,3 +452,99 @@ func TestClientInspectSelectiveDetailQueriesAndPagination(t *testing.T) {
 		t.Fatal("expected error for non-positive limit")
 	}
 }
+
+func TestClientRevertAndOverrideSafetyGates(t *testing.T) {
+	const apiKey = "recovery-test-key"
+
+	var revertedFolders []string
+	var overriddenFolders []string
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/rest/config/folders", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]FolderConfigSummary{
+			{ID: "sync-folder", Path: "/srv/sync", Type: "sendreceive"},
+			{ID: "send-folder", Path: "/srv/send", Type: "sendonly"},
+			{ID: "send-paused", Path: "/srv/send-paused", Type: "sendonly", Paused: true},
+			{ID: "recv-dirty", Path: "/srv/recv-dirty", Type: "receiveonly"},
+			{ID: "recv-clean", Path: "/srv/recv-clean", Type: "receiveonly"},
+			{ID: "recv-enc-dirty", Path: "/srv/recv-enc", Type: "receiveencrypted"},
+			{ID: "recv-paused", Path: "/srv/recv-paused", Type: "receiveonly", Paused: true},
+		})
+	})
+	mux.HandleFunc("/rest/db/status", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("folder") {
+		case "recv-dirty", "recv-enc-dirty":
+			_ = json.NewEncoder(w).Encode(FolderDBStatus{
+				State:                 "idle",
+				ReceiveOnlyTotalItems: 2,
+			})
+		case "recv-clean":
+			_ = json.NewEncoder(w).Encode(FolderDBStatus{
+				State:                 "idle",
+				ReceiveOnlyTotalItems: 0,
+			})
+		default:
+			http.Error(w, "unexpected status query", http.StatusNotFound)
+		}
+	})
+	mux.HandleFunc("/rest/db/revert", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		revertedFolders = append(revertedFolders, r.URL.Query().Get("folder"))
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/rest/db/override", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		overriddenFolders = append(overriddenFolders, r.URL.Query().Get("folder"))
+		w.WriteHeader(http.StatusOK)
+	})
+
+	socketPath := startMockSyncthingUnixAPI(t, apiKey, mux)
+	c, err := New(socketPath, "")
+	if err != nil {
+		t.Fatalf("New client: %v", err)
+	}
+	ctx := context.Background()
+
+	// Reject invalid revert targets without posting.
+	for _, badFolder := range []string{"", "nonexistent", "recv-paused", "sync-folder", "send-folder"} {
+		if reverted, err := c.Revert(ctx, badFolder); err == nil || reverted {
+			t.Fatalf("Revert(%q) = (%v, %v), expected error", badFolder, reverted, err)
+		}
+	}
+
+	// Clean receiveonly folder returns (false, nil) without posting.
+	if reverted, err := c.Revert(ctx, "recv-clean"); err != nil || reverted {
+		t.Fatalf("Revert(recv-clean) = (%v, %v), want (false, nil)", reverted, err)
+	}
+
+	// Dirty receiveonly and receiveencrypted folders post /rest/db/revert.
+	for _, okFolder := range []string{"recv-dirty", "recv-enc-dirty"} {
+		if reverted, err := c.Revert(ctx, okFolder); err != nil || !reverted {
+			t.Fatalf("Revert(%q) = (%v, %v), want (true, nil)", okFolder, reverted, err)
+		}
+	}
+	if !slices.Equal(revertedFolders, []string{"recv-dirty", "recv-enc-dirty"}) {
+		t.Fatalf("unexpected reverted folders posted: %v", revertedFolders)
+	}
+
+	// Reject invalid override targets without posting.
+	for _, badFolder := range []string{"", "nonexistent", "send-paused", "sync-folder", "recv-dirty", "recv-enc-dirty"} {
+		if err := c.Override(ctx, badFolder); err == nil {
+			t.Fatalf("Override(%q) succeeded, expected error", badFolder)
+		}
+	}
+
+	// Active sendonly folder posts /rest/db/override.
+	if err := c.Override(ctx, "send-folder"); err != nil {
+		t.Fatalf("Override(send-folder) failed: %v", err)
+	}
+	if !slices.Equal(overriddenFolders, []string{"send-folder"}) {
+		t.Fatalf("unexpected overridden folders posted: %v", overriddenFolders)
+	}
+}

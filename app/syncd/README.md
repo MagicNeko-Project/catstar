@@ -4,7 +4,7 @@ Stateless declarative compiler and `execve` launcher for hardened, private Synct
 
 ## Architecture
 
-Every YAML configuration is a single-service document tagged with a required top-level discriminator: `kind: node` or `kind: relay`. Core commands (`init`, `id`, `validate`, `run`) dispatch automatically from `kind:`, while node-only commands (`render`, `init-folders`, `status`, `peers`, `inspect`, `conflicts`, `rescan`) fail fast on `kind: relay` files.
+Every YAML configuration is a single-service document tagged with a required top-level discriminator: `kind: node` or `kind: relay`. Core commands (`init`, `id`, `validate`, `run`) dispatch automatically from `kind:`, while node-only commands (`render`, `init-folders`, `status`, `peers`, `inspect`, `conflicts`, `rescan`, `revert`, `override`) fail fast on `kind: relay` files.
 
 - **Hardened Syncthing node (`kind: node`):**
   - Treats Syncthing's `config.xml` strictly as an ephemeral build artifact. At startup `syncd run` validates the read-only YAML, derives the local Device ID from persistent `identity/cert.pem`, resolves secret files (`token_file`, `password_file`), compiles a locked-down `config.xml` into tmpfs (`runtime_dir`), reconciles managed `.stignore` files on mounted folders, and replaces itself with `syncthing serve` via `execve(2)`.
@@ -49,6 +49,8 @@ All config-reading subcommands accept `-c` / `--config` and fall back to `$SYNCD
 | `syncd inspect [-c <yaml> \| --socket <path>] [--folder <id>] [--limit 50] [--json]` | Inspect needed files, per-file errors, and receive-only local changes (`kind: node`) |
 | `syncd conflicts [-c <yaml> \| --socket <path>] [--json]` | Scan mounted folders for `*.sync-conflict-*` files (`kind: node`) |
 | `syncd rescan [-c <yaml> \| --socket <path>] [--folder <id>] [sub...]` | Trigger folder rescan via control socket (`kind: node`) |
+| `syncd revert [-c <yaml> \| --socket <path>] --folder <id>` | Revert local changes on a `receive` or `receive_encrypted` folder (`kind: node`) |
+| `syncd override [-c <yaml> \| --socket <path>] --folder <id>` | Override remote changes from a `send` folder (`kind: node`) |
 | `syncd version` | Print version and build metadata |
 
 Runtime directory precedence (`kind: node`): `runtime_dir` in YAML > `$RUNTIME_DIRECTORY/runtime` > `/run/syncd/runtime` (Linux root) > `$XDG_RUNTIME_DIR/syncd/runtime` (Linux user) > `os.UserCacheDir()/syncd/runtime` (macOS and non-root fallback) > `/run/syncd/runtime`. When running `syncd run` directly outside systemd on macOS or without a tmpfs runtime directory, `0600` files in `runtime_dir` remain on disk after `syncthing` exits.

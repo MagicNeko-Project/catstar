@@ -104,6 +104,10 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return cmdConflicts(args[1:], stdout, stderr)
 	case "rescan":
 		return cmdRescan(args[1:], stdout, stderr)
+	case "revert":
+		return cmdRevert(args[1:], stdout, stderr)
+	case "override":
+		return cmdOverride(args[1:], stdout, stderr)
 	case "version", "--version", "-version":
 		v, c, d := resolveVersionInfo()
 		fmt.Fprintf(stdout, "%s %s (commit: %s, built: %s)\n", filepath.Base(os.Args[0]), v, c, d)
@@ -135,6 +139,8 @@ Node Commands (kind: node):
   inspect        Inspect needed files, sync errors, and local receive-only changes
   conflicts      Scan mounted folders for Syncthing conflict copies
   rescan         Trigger a folder rescan via control socket
+  revert         Revert local changes on a receive or receive_encrypted folder
+  override       Override remote changes from a send folder
 
 Other:
   version        Print version and build metadata
@@ -1102,6 +1108,91 @@ func cmdRescan(args []string, stdout, stderr io.Writer) int {
 	} else {
 		fmt.Fprintf(stdout, "Triggered rescan for folder %q (%s).\n", folderID, strings.Join(subpaths, ", "))
 	}
+	return 0
+}
+
+func cmdRevert(args []string, stdout, stderr io.Writer) int {
+	var (
+		configPath string
+		socketFlag string
+		folderID   string
+	)
+	fs := pflag.NewFlagSet("revert", pflag.ContinueOnError)
+	fs.StringVarP(&configPath, "config", "c", "", "Path to node YAML configuration file")
+	fs.StringVar(&socketFlag, "socket", "", "Control Unix socket path (overrides --config)")
+	fs.StringVar(&folderID, "folder", "", "Receive or receive_encrypted folder ID to revert (required)")
+	if code, ok := parseSubcommandFlags(fs, args, stdout, stderr); !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected positional arguments: %v\n", fs.Args())
+		return 2
+	}
+	folderID = strings.TrimSpace(folderID)
+	if folderID == "" {
+		fmt.Fprintln(stderr, "--folder <id> is required")
+		return 2
+	}
+
+	c, errCode, err := openControlClient(configPath, socketFlag, "revert")
+	if err != nil {
+		fmt.Fprintf(stderr, "control client: %v\n", err)
+		return errCode
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	reverted, err := c.Revert(ctx, folderID)
+	if err != nil {
+		fmt.Fprintf(stderr, "revert failed: %v\n", err)
+		return 1
+	}
+	if !reverted {
+		fmt.Fprintf(stdout, "Folder %q: no local changes to revert.\n", folderID)
+		return 0
+	}
+	fmt.Fprintf(stdout, "Triggered revert for folder %q.\n", folderID)
+	return 0
+}
+
+func cmdOverride(args []string, stdout, stderr io.Writer) int {
+	var (
+		configPath string
+		socketFlag string
+		folderID   string
+	)
+	fs := pflag.NewFlagSet("override", pflag.ContinueOnError)
+	fs.StringVarP(&configPath, "config", "c", "", "Path to node YAML configuration file")
+	fs.StringVar(&socketFlag, "socket", "", "Control Unix socket path (overrides --config)")
+	fs.StringVar(&folderID, "folder", "", "Send folder ID to override remote changes from (required)")
+	if code, ok := parseSubcommandFlags(fs, args, stdout, stderr); !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected positional arguments: %v\n", fs.Args())
+		return 2
+	}
+	folderID = strings.TrimSpace(folderID)
+	if folderID == "" {
+		fmt.Fprintln(stderr, "--folder <id> is required")
+		return 2
+	}
+
+	c, errCode, err := openControlClient(configPath, socketFlag, "override")
+	if err != nil {
+		fmt.Fprintf(stderr, "control client: %v\n", err)
+		return errCode
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := c.Override(ctx, folderID); err != nil {
+		fmt.Fprintf(stderr, "override failed: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Triggered override for folder %q.\n", folderID)
 	return 0
 }
 

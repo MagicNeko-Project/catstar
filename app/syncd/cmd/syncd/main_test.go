@@ -268,6 +268,8 @@ binary: ` + fakeRelay + `
 		{"inspect", "-c", relayCfgPath},
 		{"conflicts", "-c", relayCfgPath},
 		{"rescan", "-c", relayCfgPath},
+		{"revert", "-c", relayCfgPath, "--folder", "notes"},
+		{"override", "-c", relayCfgPath, "--folder", "notes"},
 	} {
 		stdout.Reset()
 		stderr.Reset()
@@ -1476,5 +1478,99 @@ func TestCLIInspectSubcommand(t *testing.T) {
 		if code := runCLI(bad, &stdout, &stderr); code != 2 {
 			t.Fatalf("inspect %v got code %d, want 2 (stderr=%q)", bad, code, stderr.String())
 		}
+	}
+}
+
+func TestCLIRevertAndOverrideSubcommands(t *testing.T) {
+	socketPath := shortSocketPath(t)
+	const apiKey = "recovery-cli-key"
+	if err := os.WriteFile(config.APIKeyPath(socketPath), []byte(apiKey+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+
+	var posted []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/rest/config/folders", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]client.FolderConfigSummary{
+			{ID: "send-only", Path: "/srv/send", Type: "sendonly"},
+			{ID: "recv-dirty", Path: "/srv/recv-dirty", Type: "receiveonly"},
+			{ID: "recv-clean", Path: "/srv/recv-clean", Type: "receiveonly"},
+		})
+	})
+	mux.HandleFunc("/rest/db/status", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("folder") == "recv-dirty" {
+			_ = json.NewEncoder(w).Encode(client.FolderDBStatus{State: "idle", ReceiveOnlyTotalItems: 1})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(client.FolderDBStatus{State: "idle", ReceiveOnlyTotalItems: 0})
+	})
+	mux.HandleFunc("/rest/db/revert", func(w http.ResponseWriter, r *http.Request) {
+		posted = append(posted, "revert:"+r.URL.Query().Get("folder"))
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/rest/db/override", func(w http.ResponseWriter, r *http.Request) {
+		posted = append(posted, "override:"+r.URL.Query().Get("folder"))
+		w.WriteHeader(http.StatusOK)
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = ln.Close()
+	})
+
+	// Missing --folder and unexpected positional args return exit 2.
+	for _, bad := range [][]string{
+		{"revert", "--socket", socketPath},
+		{"override", "--socket", socketPath},
+		{"revert", "--socket", socketPath, "--folder", "recv-dirty", "extra"},
+		{"override", "--socket", socketPath, "--folder", "send-only", "extra"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := runCLI(bad, &stdout, &stderr); code != 2 {
+			t.Fatalf("%v got code %d, want 2 (stderr=%q)", bad, code, stderr.String())
+		}
+	}
+
+	// Clean receive folder exits 0 with no-op message and does NOT post.
+	var stdout, stderr bytes.Buffer
+	if code := runCLI([]string{"revert", "--socket", socketPath, "--folder", "recv-clean"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("revert recv-clean failed (code %d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "no local changes to revert") {
+		t.Fatalf("expected no-op message for clean revert, got %q", stdout.String())
+	}
+
+	// Wrong mode fails with exit 1 and does NOT post.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"revert", "--socket", socketPath, "--folder", "send-only"}, &stdout, &stderr); code != 1 {
+		t.Fatalf("revert send-only got code %d, want 1", code)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"override", "--socket", socketPath, "--folder", "recv-dirty"}, &stdout, &stderr); code != 1 {
+		t.Fatalf("override recv-dirty got code %d, want 1", code)
+	}
+
+	// Valid revert and override succeed and post expected endpoints.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"revert", "--socket", socketPath, "--folder", "recv-dirty"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("revert recv-dirty failed (code %d): %s", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"override", "--socket", socketPath, "--folder", "send-only"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("override send-only failed (code %d): %s", code, stderr.String())
+	}
+
+	wantPosted := []string{"revert:recv-dirty", "override:send-only"}
+	if strings.Join(posted, ",") != strings.Join(wantPosted, ",") {
+		t.Fatalf("posted mutations = %v, want %v", posted, wantPosted)
 	}
 }

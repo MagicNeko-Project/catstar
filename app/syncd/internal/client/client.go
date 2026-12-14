@@ -597,23 +597,81 @@ func (c *Client) Rescan(ctx context.Context, folderID string, subpaths []string)
 	if encoded := q.Encode(); encoded != "" {
 		endpoint += "?" + encoded
 	}
+	return c.postEmpty(ctx, endpoint)
+}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost"+endpoint, nil)
+// Revert triggers /rest/db/revert for a receive or receive_encrypted folder after
+// pre-validating folder existence, active state, mode, and non-zero local changes.
+// Returns (false, nil) without posting when there are no local changes to revert.
+func (c *Client) Revert(ctx context.Context, folderID string) (bool, error) {
+	folderID = strings.TrimSpace(folderID)
+	if folderID == "" {
+		return false, errors.New("folder ID is required")
+	}
+
+	folder, err := c.lookupActiveFolder(ctx, folderID)
+	if err != nil {
+		return false, err
+	}
+	if folder.Type != "receiveonly" && folder.Type != "receiveencrypted" {
+		return false, fmt.Errorf("folder %q has mode %q (revert requires %q or %q)",
+			folderID, NormalizeFolderMode(folder.Type), config.FolderModeReceive, config.FolderModeReceiveEncrypted)
+	}
+
+	q := url.Values{}
+	q.Set("folder", folderID)
+	var dbStatus FolderDBStatus
+	if err := c.getJSON(ctx, "/rest/db/status?"+q.Encode(), &dbStatus); err != nil {
+		return false, err
+	}
+	if dbStatus.ReceiveOnlyTotalItems == 0 {
+		return false, nil
+	}
+
+	if err := c.postEmpty(ctx, "/rest/db/revert?"+q.Encode()); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// Override triggers /rest/db/override for a send folder after pre-validating
+// folder existence, active state, and sendonly mode.
+func (c *Client) Override(ctx context.Context, folderID string) error {
+	folderID = strings.TrimSpace(folderID)
+	if folderID == "" {
+		return errors.New("folder ID is required")
+	}
+
+	folder, err := c.lookupActiveFolder(ctx, folderID)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("X-API-Key", c.apiKey)
+	if folder.Type != "sendonly" {
+		return fmt.Errorf("folder %q has mode %q (override requires %q)",
+			folderID, NormalizeFolderMode(folder.Type), config.FolderModeSend)
+	}
 
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("POST %s: %w", endpoint, err)
+	q := url.Values{}
+	q.Set("folder", folderID)
+	return c.postEmpty(ctx, "/rest/db/override?"+q.Encode())
+}
+
+// lookupActiveFolder pre-validates folder existence and paused state via /rest/config/folders
+// because Syncthing's /rest/db/override and /rest/db/revert silently return HTTP 200 on invalid targets.
+func (c *Client) lookupActiveFolder(ctx context.Context, folderID string) (FolderConfigSummary, error) {
+	var cfgFolders []FolderConfigSummary
+	if err := c.getJSON(ctx, "/rest/config/folders", &cfgFolders); err != nil {
+		return FolderConfigSummary{}, err
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("POST %s returned HTTP %d: %s", endpoint, resp.StatusCode, strings.TrimSpace(string(body)))
+	for _, f := range cfgFolders {
+		if f.ID == folderID {
+			if f.Paused {
+				return FolderConfigSummary{}, fmt.Errorf("folder %q is paused", folderID)
+			}
+			return f, nil
+		}
 	}
-	return nil
+	return FolderConfigSummary{}, fmt.Errorf("folder %q not found", folderID)
 }
 
 // ScanConflicts walks mounted folders (those with both root dir and .stfolder marker)
@@ -739,6 +797,25 @@ func (c *Client) getJSON(ctx context.Context, path string, dst any) error {
 	}
 	if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
 		return fmt.Errorf("decode response from %s: %w", path, err)
+	}
+	return nil
+}
+
+func (c *Client) postEmpty(ctx context.Context, endpoint string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost"+endpoint, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-API-Key", c.apiKey)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("POST %s: %w", endpoint, err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("POST %s returned HTTP %d: %s", endpoint, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return nil
 }
