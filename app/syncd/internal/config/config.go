@@ -994,29 +994,18 @@ func (cfg NodeConfig) Validate() error {
 	if strings.ContainsRune(cfg.Binary, 0) {
 		return errors.New("binary must not contain NUL bytes")
 	}
-	if err := validateAbsPath("identity", cfg.Identity); err != nil {
+	if err := validateNonRootAbsPath("identity", cfg.Identity); err != nil {
 		return err
 	}
-	if err := validateAbsPath("data_dir", cfg.DataDir); err != nil {
+	if err := validateNonRootAbsPath("data_dir", cfg.DataDir); err != nil {
 		return err
 	}
 	cleanIdentity := filepath.Clean(cfg.Identity)
 	cleanDataDir := filepath.Clean(cfg.DataDir)
-	if cleanIdentity == cleanDataDir {
-		return fmt.Errorf("identity %q and data_dir %q must be distinct directories", cfg.Identity, cfg.DataDir)
+	if PathsOverlap(cleanIdentity, cleanDataDir) {
+		return fmt.Errorf("identity %q and data_dir %q must be distinct directories and must not overlap", cfg.Identity, cfg.DataDir)
 	}
-	if cfg.RuntimeDir != "" {
-		if err := validateAbsPath("runtime_dir", cfg.RuntimeDir); err != nil {
-			return err
-		}
-		cleanRuntimeDir := filepath.Clean(cfg.RuntimeDir)
-		if cleanRuntimeDir == cleanIdentity {
-			return fmt.Errorf("runtime_dir %q must not equal identity directory %q", cfg.RuntimeDir, cfg.Identity)
-		}
-		if cleanRuntimeDir == cleanDataDir {
-			return fmt.Errorf("runtime_dir %q must not equal data_dir %q", cfg.RuntimeDir, cfg.DataDir)
-		}
-	}
+	var cleanSocket string
 	if cfg.Control != nil {
 		if !cfg.Control.IsEnabled() {
 			if cfg.Control.Socket != "" {
@@ -1027,11 +1016,18 @@ func (cfg NodeConfig) Validate() error {
 			if err := validateAbsPath("control.socket", sock); err != nil {
 				return err
 			}
-			if strings.HasSuffix(sock, "/") || strings.HasSuffix(sock, "/.") || strings.HasSuffix(sock, "/..") || filepath.Clean(sock) == "/" {
+			cleanSocket = filepath.Clean(sock)
+			if strings.HasSuffix(sock, "/") || strings.HasSuffix(sock, "/.") || strings.HasSuffix(sock, "/..") || isFilesystemRoot(cleanSocket) {
 				return fmt.Errorf("control.socket %q must be a socket file path, not a directory", sock)
 			}
 			if maxLen := maxUnixSocketPathLen(runtime.GOOS); maxLen > 0 && len(sock) > maxLen {
 				return fmt.Errorf("control.socket %q exceeds %s Unix socket path limit (%d bytes > %d); use a shorter path", sock, runtime.GOOS, len(sock), maxLen)
+			}
+			if PathsOverlap(cleanSocket, cleanIdentity) {
+				return fmt.Errorf("control.socket %q must not overlap identity directory %q", sock, cfg.Identity)
+			}
+			if PathsOverlap(cleanSocket, cleanDataDir) {
+				return fmt.Errorf("control.socket %q must not overlap data_dir %q", sock, cfg.DataDir)
 			}
 		}
 	}
@@ -1042,8 +1038,58 @@ func (cfg NodeConfig) Validate() error {
 	if err := cfg.validatePeers(); err != nil {
 		return err
 	}
-	if err := cfg.validateFolders(); err != nil {
+	if err := cfg.validateFolders(cleanSocket); err != nil {
 		return err
+	}
+	if cfg.RuntimeDir != "" {
+		if err := cfg.ValidateRuntimeDir(cfg.RuntimeDir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ValidateRuntimeDir verifies that a resolved ephemeral runtime directory is an
+// absolute non-root path that does not lexically overlap identity, data_dir,
+// synced folders, or folder versioning paths, and does not equal or nest inside
+// control.socket. Checks are lexical and do not follow filesystem symlinks.
+func (cfg NodeConfig) ValidateRuntimeDir(runtimeDir string) error {
+	if err := validateNonRootAbsPath("runtime_dir", runtimeDir); err != nil {
+		return err
+	}
+	cleanRuntime := filepath.Clean(runtimeDir)
+	if cfg.Identity != "" {
+		cleanIdentity := filepath.Clean(cfg.Identity)
+		if PathsOverlap(cleanRuntime, cleanIdentity) {
+			return fmt.Errorf("runtime_dir %q must not overlap identity directory %q", runtimeDir, cfg.Identity)
+		}
+	}
+	if cfg.DataDir != "" {
+		cleanDataDir := filepath.Clean(cfg.DataDir)
+		if PathsOverlap(cleanRuntime, cleanDataDir) {
+			return fmt.Errorf("runtime_dir %q must not overlap data_dir %q", runtimeDir, cfg.DataDir)
+		}
+	}
+	if sock := cfg.ControlSocketPath(); sock != "" {
+		cleanSock := filepath.Clean(sock)
+		if pathContains(cleanSock, cleanRuntime) {
+			return fmt.Errorf("control.socket %q must not equal or contain runtime_dir %q", sock, runtimeDir)
+		}
+	}
+	for _, id := range sortedKeys(cfg.Folders) {
+		folder := cfg.Folders[id]
+		if folder.Path != "" {
+			cleanFolder := filepath.Clean(folder.Path)
+			if PathsOverlap(cleanRuntime, cleanFolder) {
+				return fmt.Errorf("runtime_dir %q must not overlap folders.%s.path %q", runtimeDir, id, cleanFolder)
+			}
+		}
+		if folder.Versioning != nil && folder.Versioning.Path != "" {
+			cleanVer := filepath.Clean(folder.Versioning.Path)
+			if PathsOverlap(cleanRuntime, cleanVer) {
+				return fmt.Errorf("runtime_dir %q must not overlap folders.%s.versioning.path %q", runtimeDir, id, cleanVer)
+			}
+		}
 	}
 	return nil
 }
@@ -1140,31 +1186,39 @@ func (cfg NodeConfig) validatePeers() error {
 	return nil
 }
 
-func (cfg NodeConfig) validateFolders() error {
+func (cfg NodeConfig) validateFolders(cleanSocket string) error {
 	cleanIdentity := filepath.Clean(cfg.Identity)
 	cleanDataDir := filepath.Clean(cfg.DataDir)
-	var cleanRuntimeDir string
-	if cfg.RuntimeDir != "" {
-		cleanRuntimeDir = filepath.Clean(cfg.RuntimeDir)
+	type labeledPath struct {
+		id   string
+		path string
 	}
-	seenPaths := make(map[string]string, len(cfg.Folders))
-	seenVersionPaths := make(map[string]string)
+	folderPaths := make([]labeledPath, 0, len(cfg.Folders))
+	versionPaths := make([]labeledPath, 0)
 
 	for _, id := range sortedKeys(cfg.Folders) {
 		folder := cfg.Folders[id]
 		if strings.TrimSpace(id) == "" {
 			return errors.New("folders key must not be empty")
 		}
-		if err := validateAbsPath(fmt.Sprintf("folders.%s.path", id), folder.Path); err != nil {
+		if err := validateNonRootAbsPath(fmt.Sprintf("folders.%s.path", id), folder.Path); err != nil {
 			return err
 		}
 		cleanPath := filepath.Clean(folder.Path)
-		if prevID, dup := seenPaths[cleanPath]; dup {
-			return fmt.Errorf("folders.%s.path %q duplicates folders.%s", id, cleanPath, prevID)
+		for _, prev := range folderPaths {
+			if cleanPath == prev.path {
+				return fmt.Errorf("folders.%s.path %q duplicates folders.%s", id, cleanPath, prev.id)
+			}
+			if PathsOverlap(cleanPath, prev.path) {
+				return fmt.Errorf("folders.%s.path %q must not overlap folders.%s.path %q", id, cleanPath, prev.id, prev.path)
+			}
 		}
-		seenPaths[cleanPath] = id
-		if cleanPath == cleanIdentity || cleanPath == cleanDataDir || (cleanRuntimeDir != "" && cleanPath == cleanRuntimeDir) {
+		folderPaths = append(folderPaths, labeledPath{id: id, path: cleanPath})
+		if PathsOverlap(cleanPath, cleanIdentity) || PathsOverlap(cleanPath, cleanDataDir) {
 			return fmt.Errorf("folders.%s.path %q must not overlap identity, data_dir, or runtime_dir", id, cleanPath)
+		}
+		if cleanSocket != "" && PathsOverlap(cleanSocket, cleanPath) {
+			return fmt.Errorf("control.socket %q must not overlap folders.%s.path %q", cleanSocket, id, cleanPath)
 		}
 
 		switch folder.Mode {
@@ -1201,8 +1255,20 @@ func (cfg NodeConfig) validateFolders() error {
 		}
 
 		if folder.Versioning != nil {
-			if err := validateFolderVersioning(id, folder, cleanPath, cleanIdentity, cleanDataDir, cleanRuntimeDir, seenVersionPaths); err != nil {
+			cleanVerPath, err := validateFolderVersioning(id, folder, cleanPath, cleanIdentity, cleanDataDir, cleanSocket)
+			if err != nil {
 				return err
+			}
+			if cleanVerPath != "" {
+				for _, prev := range versionPaths {
+					if cleanVerPath == prev.path {
+						return fmt.Errorf("folders.%s.versioning.path %q duplicates folders.%s.versioning.path", id, cleanVerPath, prev.id)
+					}
+					if PathsOverlap(cleanVerPath, prev.path) {
+						return fmt.Errorf("folders.%s.versioning.path %q must not overlap folders.%s.versioning.path %q", id, cleanVerPath, prev.id, prev.path)
+					}
+				}
+				versionPaths = append(versionPaths, labeledPath{id: id, path: cleanVerPath})
 			}
 		}
 
@@ -1239,88 +1305,98 @@ func (cfg NodeConfig) validateFolders() error {
 		}
 	}
 
-	for _, verPath := range sortedKeys(seenVersionPaths) {
-		if folderID, overlaps := seenPaths[verPath]; overlaps {
-			return fmt.Errorf("folders.%s.versioning.path %q must not equal folders.%s.path", seenVersionPaths[verPath], verPath, folderID)
+	for _, ver := range versionPaths {
+		for _, f := range folderPaths {
+			if ver.id == f.id {
+				// Own-folder descendant versioning paths (e.g. <folder>/.versions) are permitted;
+				// equality and ancestor containment were already rejected in validateFolderVersioning.
+				continue
+			}
+			if PathsOverlap(ver.path, f.path) {
+				return fmt.Errorf("folders.%s.versioning.path %q must not overlap folders.%s.path %q", ver.id, ver.path, f.id, f.path)
+			}
 		}
 	}
 	return nil
 }
 
-func validateFolderVersioning(id string, folder FolderConfig, cleanFolderPath, cleanIdentity, cleanDataDir, cleanRuntimeDir string, seenVersionPaths map[string]string) error {
+func validateFolderVersioning(id string, folder FolderConfig, cleanFolderPath, cleanIdentity, cleanDataDir, cleanSocket string) (string, error) {
 	v := folder.Versioning
 	if folder.Mode == FolderModeReceiveEncrypted {
-		return fmt.Errorf("folders.%s (receive_encrypted) does not support versioning", id)
+		return "", fmt.Errorf("folders.%s (receive_encrypted) does not support versioning", id)
 	}
 	if folder.Mode == FolderModeSend {
-		return fmt.Errorf("folders.%s (send) does not support versioning; versioning only applies to sync and receive folders", id)
+		return "", fmt.Errorf("folders.%s (send) does not support versioning; versioning only applies to sync and receive folders", id)
 	}
 
 	switch v.Type {
 	case VersioningTrashcan:
 		if v.Keep != nil {
-			return fmt.Errorf("folders.%s.versioning: keep is only valid for type \"simple\"", id)
+			return "", fmt.Errorf("folders.%s.versioning: keep is only valid for type \"simple\"", id)
 		}
 		if v.MaxAgeDays != nil {
-			return fmt.Errorf("folders.%s.versioning: max_age_days is only valid for type \"staggered\"", id)
+			return "", fmt.Errorf("folders.%s.versioning: max_age_days is only valid for type \"staggered\"", id)
 		}
 		if v.CleanoutDays != nil && *v.CleanoutDays < 0 {
-			return fmt.Errorf("folders.%s.versioning.cleanout_days must be >= 0 (got %d)", id, *v.CleanoutDays)
+			return "", fmt.Errorf("folders.%s.versioning.cleanout_days must be >= 0 (got %d)", id, *v.CleanoutDays)
 		}
 	case VersioningSimple:
 		if v.MaxAgeDays != nil {
-			return fmt.Errorf("folders.%s.versioning: max_age_days is only valid for type \"staggered\"", id)
+			return "", fmt.Errorf("folders.%s.versioning: max_age_days is only valid for type \"staggered\"", id)
 		}
 		if v.Keep != nil && *v.Keep < 1 {
-			return fmt.Errorf("folders.%s.versioning.keep must be >= 1 (got %d)", id, *v.Keep)
+			return "", fmt.Errorf("folders.%s.versioning.keep must be >= 1 (got %d)", id, *v.Keep)
 		}
 		if v.CleanoutDays != nil && *v.CleanoutDays < 0 {
-			return fmt.Errorf("folders.%s.versioning.cleanout_days must be >= 0 (got %d)", id, *v.CleanoutDays)
+			return "", fmt.Errorf("folders.%s.versioning.cleanout_days must be >= 0 (got %d)", id, *v.CleanoutDays)
 		}
 	case VersioningStaggered:
 		if v.Keep != nil {
-			return fmt.Errorf("folders.%s.versioning: keep is only valid for type \"simple\"", id)
+			return "", fmt.Errorf("folders.%s.versioning: keep is only valid for type \"simple\"", id)
 		}
 		if v.CleanoutDays != nil {
-			return fmt.Errorf("folders.%s.versioning: cleanout_days is only valid for types \"trashcan\" and \"simple\"", id)
+			return "", fmt.Errorf("folders.%s.versioning: cleanout_days is only valid for types \"trashcan\" and \"simple\"", id)
 		}
 		if v.MaxAgeDays != nil {
 			if *v.MaxAgeDays < 0 {
-				return fmt.Errorf("folders.%s.versioning.max_age_days must be >= 0 (got %d)", id, *v.MaxAgeDays)
+				return "", fmt.Errorf("folders.%s.versioning.max_age_days must be >= 0 (got %d)", id, *v.MaxAgeDays)
 			}
 			if int64(*v.MaxAgeDays) > math.MaxInt64/86400 {
-				return fmt.Errorf("folders.%s.versioning.max_age_days exceeds supported range", id)
+				return "", fmt.Errorf("folders.%s.versioning.max_age_days exceeds supported range", id)
 			}
 		}
 	default:
-		return fmt.Errorf("folders.%s.versioning.type %q must be one of trashcan, simple, staggered", id, v.Type)
+		return "", fmt.Errorf("folders.%s.versioning.type %q must be one of trashcan, simple, staggered", id, v.Type)
 	}
 
 	if v.CleanupInterval != nil {
 		d := v.CleanupInterval.Std()
 		if d < 0 || (d > 0 && (d < time.Second || d%time.Second != 0)) {
-			return fmt.Errorf("folders.%s.versioning.cleanup_interval %q must be 0 or a whole number of seconds (>= 1s)", id, d)
+			return "", fmt.Errorf("folders.%s.versioning.cleanup_interval %q must be 0 or a whole number of seconds (>= 1s)", id, d)
 		}
 		if d > 365*24*time.Hour {
-			return fmt.Errorf("folders.%s.versioning.cleanup_interval exceeds 365d maximum", id)
+			return "", fmt.Errorf("folders.%s.versioning.cleanup_interval exceeds 365d maximum", id)
 		}
 	}
 
 	if v.Path != "" {
-		if err := validateAbsPath(fmt.Sprintf("folders.%s.versioning.path", id), v.Path); err != nil {
-			return err
+		if err := validateNonRootAbsPath(fmt.Sprintf("folders.%s.versioning.path", id), v.Path); err != nil {
+			return "", err
 		}
 		cleanVerPath := filepath.Clean(v.Path)
-		if cleanVerPath == cleanFolderPath || cleanVerPath == cleanIdentity || cleanVerPath == cleanDataDir || (cleanRuntimeDir != "" && cleanVerPath == cleanRuntimeDir) {
-			return fmt.Errorf("folders.%s.versioning.path %q must not equal folder path, identity, data_dir, or runtime_dir", id, cleanVerPath)
+		if pathContains(cleanVerPath, cleanFolderPath) {
+			return "", fmt.Errorf("folders.%s.versioning.path %q must not equal or contain folder path %q", id, cleanVerPath, cleanFolderPath)
 		}
-		if prevID, dup := seenVersionPaths[cleanVerPath]; dup {
-			return fmt.Errorf("folders.%s.versioning.path %q duplicates folders.%s.versioning.path", id, cleanVerPath, prevID)
+		if PathsOverlap(cleanVerPath, cleanIdentity) || PathsOverlap(cleanVerPath, cleanDataDir) {
+			return "", fmt.Errorf("folders.%s.versioning.path %q must not overlap identity, data_dir, or runtime_dir", id, cleanVerPath)
 		}
-		seenVersionPaths[cleanVerPath] = id
+		if cleanSocket != "" && PathsOverlap(cleanVerPath, cleanSocket) {
+			return "", fmt.Errorf("control.socket %q must not overlap folders.%s.versioning.path %q", cleanSocket, id, cleanVerPath)
+		}
+		return cleanVerPath, nil
 	}
 
-	return nil
+	return "", nil
 }
 
 // Validate checks all structural and transport invariants of RelayConfig.
@@ -1334,7 +1410,7 @@ func (cfg RelayConfig) Validate() error {
 	if strings.ContainsRune(cfg.Binary, 0) {
 		return errors.New("binary must not contain NUL bytes")
 	}
-	if err := validateAbsPath("identity", cfg.Identity); err != nil {
+	if err := validateNonRootAbsPath("identity", cfg.Identity); err != nil {
 		return err
 	}
 	if err := validateHostPort(cfg.Listen, true); err != nil {
@@ -1640,6 +1716,42 @@ func validateAbsPath(field, value string) error {
 		return fmt.Errorf("%s %q must be an absolute path", field, value)
 	}
 	return nil
+}
+
+func validateNonRootAbsPath(field, value string) error {
+	if err := validateAbsPath(field, value); err != nil {
+		return err
+	}
+	if isFilesystemRoot(filepath.Clean(value)) {
+		return fmt.Errorf("%s %q must not be the filesystem root", field, value)
+	}
+	return nil
+}
+
+func isFilesystemRoot(cleanPath string) bool {
+	return filepath.Dir(cleanPath) == cleanPath
+}
+
+// PathsOverlap reports whether two absolute paths are lexically equal or one is
+// contained within the other. It does not inspect or follow filesystem symlinks.
+func PathsOverlap(a, b string) bool {
+	cleanA := filepath.Clean(a)
+	cleanB := filepath.Clean(b)
+	return pathContains(cleanA, cleanB) || pathContains(cleanB, cleanA)
+}
+
+func pathContains(cleanParent, cleanChild string) bool {
+	if cleanParent == cleanChild {
+		return true
+	}
+	rel, err := filepath.Rel(cleanParent, cleanChild)
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func validateDirectTransportURL(raw string, allowEmptyHost bool) error {

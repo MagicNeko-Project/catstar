@@ -437,7 +437,7 @@ identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 runtime_dir: /var/lib/syncd/data
 `,
-			wantErr: "must not equal data_dir",
+			wantErr: "must not overlap data_dir",
 		},
 		{
 			name: "control_socket_dot_dir",
@@ -1741,7 +1741,7 @@ folders:
       type: simple
       path: /srv/a/
 `,
-			wantErr: "must not equal folder path",
+			wantErr: "must not equal or contain folder path",
 		},
 		{
 			name: "versioning_path_equals_other_folder_path_rejected",
@@ -1758,7 +1758,7 @@ folders:
   b:
     path: /srv/b
 `,
-			wantErr: "must not equal folders.b.path",
+			wantErr: "must not overlap folders.b.path",
 		},
 		{
 			name: "duplicate_versioning_paths_across_folders_rejected",
@@ -1827,5 +1827,395 @@ folders:
 				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
 			}
 		})
+	}
+}
+
+func TestPathContainmentAndRootRejection(t *testing.T) {
+	rejected := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name: "identity_inside_folder",
+			yaml: `
+kind: node
+identity: /srv/notes/.identity
+data_dir: /var/lib/syncd/data
+folders:
+  notes:
+    path: /srv/notes
+`,
+			wantErr: "must not overlap",
+		},
+		{
+			name: "folder_inside_identity",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+folders:
+  notes:
+    path: /var/lib/syncd/identity/notes
+`,
+			wantErr: "must not overlap",
+		},
+		{
+			name: "data_dir_inside_folder",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /srv/notes/.data
+folders:
+  notes:
+    path: /srv/notes
+`,
+			wantErr: "must not overlap",
+		},
+		{
+			name: "runtime_dir_inside_folder",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+runtime_dir: /srv/notes/.runtime
+folders:
+  notes:
+    path: /srv/notes
+`,
+			wantErr: "must not overlap",
+		},
+		{
+			name: "folder_inside_runtime_dir",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+runtime_dir: /run/syncd/runtime
+folders:
+  notes:
+    path: /run/syncd/runtime/notes
+`,
+			wantErr: "must not overlap",
+		},
+		{
+			name: "control_socket_inside_folder",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+control:
+  socket: /srv/notes/api.sock
+folders:
+  notes:
+    path: /srv/notes
+`,
+			wantErr: "must not overlap",
+		},
+		{
+			name: "control_socket_nested_inside_folder",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+control:
+  socket: /srv/notes/sub/api.sock
+folders:
+  notes:
+    path: /srv/notes
+`,
+			wantErr: "must not overlap",
+		},
+		{
+			name: "control_socket_inside_identity",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+control:
+  socket: /var/lib/syncd/identity/api.sock
+`,
+			wantErr: "must not overlap",
+		},
+		{
+			name: "control_socket_inside_data_dir",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+control:
+  socket: /var/lib/syncd/data/api.sock
+`,
+			wantErr: "must not overlap",
+		},
+		{
+			name: "control_socket_inside_versioning_path",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+control:
+  socket: /srv/versions/notes/api.sock
+folders:
+  notes:
+    path: /srv/notes
+    versioning:
+      type: simple
+      path: /srv/versions/notes
+`,
+			wantErr: "must not overlap",
+		},
+		{
+			name: "control_socket_equals_runtime_dir",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+runtime_dir: /run/syncd/rt
+control:
+  socket: /run/syncd/rt
+`,
+			wantErr: "must not equal or contain runtime_dir",
+		},
+		{
+			name: "data_dir_inside_runtime_dir",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /run/syncd/runtime/data
+runtime_dir: /run/syncd/runtime
+`,
+			wantErr: "must not overlap data_dir",
+		},
+		{
+			name: "runtime_dir_inside_data_dir",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+runtime_dir: /var/lib/syncd/data/runtime
+`,
+			wantErr: "must not overlap data_dir",
+		},
+		{
+			name: "identity_inside_data_dir",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/data/identity
+data_dir: /var/lib/syncd/data
+`,
+			wantErr: "must not overlap",
+		},
+		{
+			name: "data_dir_inside_identity",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/identity/data
+`,
+			wantErr: "must not overlap",
+		},
+		{
+			name: "identity_inside_runtime_dir",
+			yaml: `
+kind: node
+identity: /run/syncd/runtime/identity
+data_dir: /var/lib/syncd/data
+runtime_dir: /run/syncd/runtime
+`,
+			wantErr: "must not overlap identity",
+		},
+		{
+			name: "nested_folders",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+folders:
+  parent:
+    path: /srv/sync
+  child:
+    path: /srv/sync/notes
+`,
+			wantErr: "must not overlap",
+		},
+		{
+			name: "versioning_path_inside_other_folder",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+folders:
+  a:
+    path: /srv/a
+    versioning:
+      type: simple
+      path: /srv/b/.versions
+  b:
+    path: /srv/b
+`,
+			wantErr: "must not overlap folders.b.path",
+		},
+		{
+			name: "versioning_path_contains_other_folder",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+folders:
+  a:
+    path: /srv/a
+    versioning:
+      type: simple
+      path: /srv/other
+  b:
+    path: /srv/other/b
+`,
+			wantErr: "must not overlap folders.b.path",
+		},
+		{
+			name: "versioning_path_contains_own_folder",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+folders:
+  a:
+    path: /srv/group/a
+    versioning:
+      type: simple
+      path: /srv/group
+`,
+			wantErr: "must not equal or contain folder path",
+		},
+		{
+			name: "versioning_path_nested_inside_other_versioning_path",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+folders:
+  a:
+    path: /srv/a
+    versioning:
+      type: simple
+      path: /srv/versions
+  b:
+    path: /srv/b
+    versioning:
+      type: trashcan
+      path: /srv/versions/b
+`,
+			wantErr: "must not overlap folders.a.versioning.path",
+		},
+		{
+			name: "versioning_path_inside_runtime_dir",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+runtime_dir: /run/syncd/runtime
+folders:
+  a:
+    path: /srv/a
+    versioning:
+      type: simple
+      path: /run/syncd/runtime/versions
+`,
+			wantErr: "must not overlap folders.a.versioning.path",
+		},
+		{
+			name: "folder_at_root",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+folders:
+  root:
+    path: /
+`,
+			wantErr: "filesystem root",
+		},
+		{
+			name: "runtime_dir_at_root",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+runtime_dir: /
+`,
+			wantErr: "filesystem root",
+		},
+		{
+			name: "identity_at_root",
+			yaml: `
+kind: node
+identity: /
+data_dir: /var/lib/syncd/data
+`,
+			wantErr: "filesystem root",
+		},
+		{
+			name: "data_dir_at_root",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /
+`,
+			wantErr: "filesystem root",
+		},
+		{
+			name: "versioning_path_at_root",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+folders:
+  a:
+    path: /srv/a
+    versioning:
+      type: simple
+      path: /
+`,
+			wantErr: "filesystem root",
+		},
+	}
+
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParseNode([]byte(tc.yaml)); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+
+	// Relay identity at filesystem root is also rejected.
+	if _, err := ParseRelay([]byte("kind: relay\nidentity: /\n")); err == nil || !strings.Contains(err.Error(), "filesystem root") {
+		t.Fatalf("expected relay root identity error, got %v", err)
+	}
+
+	// Clean sibling layout (including prefix-similar names, own-folder versioning,
+	// and control.socket inside runtime_dir) is accepted.
+	validLayout := `
+kind: node
+identity: /var/lib/syncd/id
+data_dir: /var/lib/syncd/id-data
+runtime_dir: /run/syncd/rt
+control:
+  socket: /run/syncd/rt/api.sock
+folders:
+  note:
+    path: /srv/note
+    versioning:
+      type: simple
+      path: /srv/note/.versions
+  notes:
+    path: /srv/notes
+    versioning:
+      type: trashcan
+      path: /srv/versions/notes
+`
+	if _, err := ParseNode([]byte(validLayout)); err != nil {
+		t.Fatalf("valid sibling + own-folder versioning layout rejected: %v", err)
 	}
 }

@@ -145,17 +145,14 @@ func PrepareRuntime(cfg config.NodeConfig, runtimeDir string, warn io.Writer) (P
 }
 
 func buildRuntimePlan(cfg config.NodeConfig, runtimeDir string, warn io.Writer) (runtimePlan, error) {
+	if err := cfg.ValidateRuntimeDir(runtimeDir); err != nil {
+		return runtimePlan{}, err
+	}
 	cleanRuntime := filepath.Clean(runtimeDir)
 	cleanIdentity := filepath.Clean(cfg.Identity)
 	cleanData := filepath.Clean(cfg.DataDir)
-	if cleanRuntime == cleanIdentity {
-		return runtimePlan{}, fmt.Errorf("runtime_dir %q must not equal identity directory %q", cleanRuntime, cleanIdentity)
-	}
-	if cleanRuntime == cleanData {
-		return runtimePlan{}, fmt.Errorf("runtime_dir %q must not equal data_dir %q", cleanRuntime, cleanData)
-	}
-	if cleanIdentity == cleanData {
-		return runtimePlan{}, fmt.Errorf("identity %q and data_dir %q must be distinct directories", cleanIdentity, cleanData)
+	if config.PathsOverlap(cleanIdentity, cleanData) {
+		return runtimePlan{}, fmt.Errorf("identity %q and data_dir %q must be distinct directories and must not overlap", cleanIdentity, cleanData)
 	}
 
 	localID, err := identity.LoadKeyPairDeviceID(cleanIdentity)

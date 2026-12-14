@@ -200,6 +200,40 @@ data_dir: ` + dataDir + `
 		t.Fatal("expected error when runtime_dir equals data_dir")
 	}
 
+	// Plan-level containment check rejects env-resolved runtime_dir overlapping folders,
+	// identity, data_dir, versioning.path, or filesystem root before any files are written.
+	folderRoot := filepath.Join(t.TempDir(), "notes")
+	versionRoot := filepath.Join(t.TempDir(), "versions")
+	cfgWithFolder, err := config.ParseNode([]byte(`
+kind: node
+identity: ` + dir + `
+data_dir: ` + dataDir + `
+folders:
+  notes:
+    path: ` + folderRoot + `
+    versioning:
+      type: simple
+      path: ` + versionRoot + `
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, badRuntime := range []string{
+		filepath.Join(folderRoot, ".runtime"),
+		filepath.Dir(folderRoot),
+		filepath.Join(dir, "runtime"),
+		filepath.Dir(dataDir),
+		filepath.Join(versionRoot, "rt"),
+		"/",
+	} {
+		if _, err := PlanRuntime(cfgWithFolder, badRuntime, nil); err == nil {
+			t.Fatalf("PlanRuntime unexpectedly accepted overlapping/root runtime_dir %q", badRuntime)
+		}
+		if _, err := PrepareRuntime(cfgWithFolder, badRuntime, nil); err == nil {
+			t.Fatalf("PrepareRuntime unexpectedly accepted overlapping/root runtime_dir %q", badRuntime)
+		}
+	}
+
 	// Pre-existing runtime_dir with loose 0755 mode must be hardened to 0700.
 	looseRuntime := filepath.Join(t.TempDir(), "loose-runtime")
 	if err := os.MkdirAll(looseRuntime, 0o755); err != nil {
