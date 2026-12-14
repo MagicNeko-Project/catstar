@@ -6,7 +6,7 @@ ConditionPathExists=/etc/syncd/%i.yaml
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/syncd run -c /etc/syncd/%i.yaml
+ExecStart=/usr/local/bin/syncd run --kind node -c /etc/syncd/%i.yaml
 RuntimeDirectory=syncd/%i
 RuntimeDirectoryMode=0700
 StateDirectory=syncd/%i
