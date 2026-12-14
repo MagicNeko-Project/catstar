@@ -1215,3 +1215,143 @@ func TestStatusRenderColumnsAndWatchMode(t *testing.T) {
 		t.Fatalf("expected live transfer rate suffix on second text frame:\n%s", stdout.String())
 	}
 }
+
+func TestFormatPeerSyncAndPeersCLIOutput(t *testing.T) {
+	cases := []struct {
+		name string
+		peer client.PeerStatus
+		want string
+	}{
+		{
+			name: "paused peer",
+			peer: client.PeerStatus{Paused: true, Completion: 100},
+			want: "-",
+		},
+		{
+			name: "remote paused",
+			peer: client.PeerStatus{RemoteState: "paused", Completion: 100},
+			want: "-",
+		},
+		{
+			name: "not sharing",
+			peer: client.PeerStatus{RemoteState: "notSharing", Completion: 100},
+			want: "-",
+		},
+		{
+			name: "aggregate no shared folders (all zeros)",
+			peer: client.PeerStatus{RemoteState: "unknown"},
+			want: "-",
+		},
+		{
+			name: "aggregate synced 100% with Syncthing unknown remoteState",
+			peer: client.PeerStatus{Completion: 100, GlobalBytes: 4096, GlobalItems: 3, RemoteState: "unknown"},
+			want: "100%",
+		},
+		{
+			name: "in progress with bytes",
+			peer: client.PeerStatus{Completion: 84.3, GlobalBytes: 2000000000, NeedBytes: 310 * 1024 * 1024, NeedItems: 10, RemoteState: "unknown"},
+			want: "84.3% (310.0 MiB)",
+		},
+		{
+			name: "0-byte pending items clamp 100 to 99.9%",
+			peer: client.PeerStatus{Completion: 100, GlobalBytes: 4096, NeedBytes: 0, NeedItems: 4, RemoteState: "unknown"},
+			want: "99.9% (4 items)",
+		},
+		{
+			name: "pending single delete",
+			peer: client.PeerStatus{Completion: 95, GlobalBytes: 4096, NeedBytes: 0, NeedDeletes: 1, RemoteState: "unknown"},
+			want: "95.0% (1 item)",
+		},
+		{
+			name: "0% synced with pending bytes",
+			peer: client.PeerStatus{Completion: 0, GlobalBytes: 1048576, NeedBytes: 1048576, NeedItems: 2, RemoteState: "unknown"},
+			want: "0.0% (1.0 MiB)",
+		},
+	}
+	for _, tc := range cases {
+		if got := formatPeerSync(tc.peer); got != tc.want {
+			t.Fatalf("formatPeerSync(%s) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	socketPath := shortSocketPath(t)
+	const apiKey = "peers-cli-key"
+	if err := os.WriteFile(config.APIKeyPath(socketPath), []byte(apiKey+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/rest/system/status", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(client.SystemStatus{MyID: "SELF-ID"})
+	})
+	mux.HandleFunc("/rest/config/devices", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]client.DeviceConfigSummary{
+			{DeviceID: "SELF-ID", Name: "self"},
+			{DeviceID: "PEER-1-LONGID", Name: "nas"},
+			{DeviceID: "PEER-2-LONGID", Name: "backup"},
+		})
+	})
+	mux.HandleFunc("/rest/system/connections", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(client.ConnectionsResponse{
+			Connections: map[string]client.ConnectionInfo{
+				"PEER-1-LONGID": {Connected: true, Address: "10.0.0.2:22000", Type: "tcp-client"},
+				"PEER-2-LONGID": {Connected: true, Address: "10.0.0.3:22000", Type: "relay-client"},
+			},
+		})
+	})
+	mux.HandleFunc("/rest/db/completion", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("device") == "PEER-1-LONGID" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"completion":  100,
+				"globalBytes": 4096,
+				"globalItems": 2,
+				"needBytes":   0,
+				"needItems":   0,
+				"needDeletes": 0,
+				"remoteState": "unknown",
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"completion":  84.3,
+			"globalBytes": 2000000000,
+			"globalItems": 100,
+			"needBytes":   310 * 1024 * 1024,
+			"needItems":   4,
+			"needDeletes": 1,
+			"remoteState": "valid",
+		})
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = ln.Close()
+	})
+
+	var stdout, stderr bytes.Buffer
+	if code := runCLI([]string{"peers", "--socket", socketPath}, &stdout, &stderr); code != 0 {
+		t.Fatalf("peers failed (code %d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "SYNC") ||
+		!strings.Contains(stdout.String(), "100%") ||
+		!strings.Contains(stdout.String(), "84.3% (310.0 MiB)") {
+		t.Fatalf("peers text output missing SYNC completion details:\n%s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"peers", "--socket", socketPath, "--json"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("peers --json failed (code %d): %s", code, stderr.String())
+	}
+	var gotPeers []client.PeerStatus
+	if err := json.Unmarshal(stdout.Bytes(), &gotPeers); err != nil {
+		t.Fatalf("decode peers json: %v", err)
+	}
+	if len(gotPeers) != 2 || gotPeers[0].Name != "backup" || gotPeers[0].NeedDeletes != 1 || gotPeers[1].Completion != 100 {
+		t.Fatalf("unexpected peers json: %+v", gotPeers)
+	}
+}

@@ -14,14 +14,16 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/MagicNeko-Project/syncd/internal/config"
 )
 
 const (
-	defaultHTTPTimeout = 15 * time.Second
-	conflictMarker     = ".sync-conflict-"
+	defaultHTTPTimeout           = 15 * time.Second
+	conflictMarker               = ".sync-conflict-"
+	maxPeerCompletionConcurrency = 8
 )
 
 // Client queries a running Syncthing instance over its local Unix control socket.
@@ -169,7 +171,7 @@ type StatusReport struct {
 	Folders        []FolderDBStatus `json:"folders"`
 }
 
-// PeerStatus describes a single remote peer's identity and live connection state.
+// PeerStatus describes a single remote peer's identity, live connection state, and sync completion.
 type PeerStatus struct {
 	Name          string    `json:"name"`
 	DeviceID      string    `json:"device_id"`
@@ -182,6 +184,23 @@ type PeerStatus struct {
 	InBytesTotal  int64     `json:"in_bytes_total"`
 	OutBytesTotal int64     `json:"out_bytes_total"`
 	StartedAt     time.Time `json:"started_at,omitzero"`
+	Completion    float64   `json:"completion"`
+	GlobalBytes   int64     `json:"global_bytes"`
+	GlobalItems   int64     `json:"global_items"`
+	NeedBytes     int64     `json:"need_bytes"`
+	NeedItems     int64     `json:"need_items"`
+	NeedDeletes   int64     `json:"need_deletes"`
+	RemoteState   string    `json:"remote_state,omitempty"`
+}
+
+type dbCompletionResponse struct {
+	Completion  float64 `json:"completion"`
+	GlobalBytes int64   `json:"globalBytes"`
+	NeedBytes   int64   `json:"needBytes"`
+	GlobalItems int64   `json:"globalItems"`
+	NeedItems   int64   `json:"needItems"`
+	NeedDeletes int64   `json:"needDeletes"`
+	RemoteState string  `json:"remoteState"`
 }
 
 // FolderTarget identifies a local folder to scan for Syncthing conflict files.
@@ -331,6 +350,49 @@ func (c *Client) Peers(ctx context.Context) ([]PeerStatus, error) {
 		}
 		return strings.Compare(a.DeviceID, b.DeviceID)
 	})
+
+	if len(peers) > 0 {
+		sem := make(chan struct{}, min(len(peers), maxPeerCompletionConcurrency))
+		var wg sync.WaitGroup
+		for i := range peers {
+			if peers[i].Paused {
+				peers[i].RemoteState = "paused"
+				continue
+			}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				wg.Wait()
+				return nil, ctx.Err()
+			}
+			wg.Add(1)
+			go func(idx int, deviceID string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if ctx.Err() != nil {
+					return
+				}
+				var comp dbCompletionResponse
+				q := url.Values{}
+				q.Set("device", deviceID)
+				if err := c.getJSON(ctx, "/rest/db/completion?"+q.Encode(), &comp); err != nil {
+					return
+				}
+				peers[idx].Completion = comp.Completion
+				peers[idx].GlobalBytes = comp.GlobalBytes
+				peers[idx].GlobalItems = comp.GlobalItems
+				peers[idx].NeedBytes = comp.NeedBytes
+				peers[idx].NeedItems = comp.NeedItems
+				peers[idx].NeedDeletes = comp.NeedDeletes
+				peers[idx].RemoteState = comp.RemoteState
+			}(i, peers[i].DeviceID)
+		}
+		wg.Wait()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+
 	return peers, nil
 }
 

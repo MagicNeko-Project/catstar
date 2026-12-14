@@ -45,7 +45,7 @@ All config-reading subcommands accept `-c` / `--config` and fall back to `$SYNCD
 | `syncd render [-c <yaml>] [--show-secrets]` | Compile and print hardened `config.xml` (`kind: node`; secrets redacted by default) |
 | `syncd init-folders [-c <yaml>]` | Explicitly create missing folder directories and `.stfolder` markers (`kind: node`) |
 | `syncd status [-c <yaml> \| --socket <path>] [--watch] [--interval 2s] [--json]` | Inspect live node and folder sync status (`kind: node`) |
-| `syncd peers [-c <yaml> \| --socket <path>] [--json]` | Inspect live peer connection status (`kind: node`) |
+| `syncd peers [-c <yaml> \| --socket <path>] [--json]` | Inspect live peer connection and sync completion status (`kind: node`) |
 | `syncd conflicts [-c <yaml> \| --socket <path>] [--json]` | Scan mounted folders for `*.sync-conflict-*` files (`kind: node`) |
 | `syncd rescan [-c <yaml> \| --socket <path>] [--folder <id>] [sub...]` | Trigger folder rescan via control socket (`kind: node`) |
 | `syncd version` | Print version and build metadata |

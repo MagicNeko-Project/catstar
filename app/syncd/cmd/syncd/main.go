@@ -768,7 +768,7 @@ func cmdPeers(args []string, stdout, stderr io.Writer) int {
 	}
 
 	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tSTATE\tTYPE\tADDRESS\tRX\tTX\tID")
+	fmt.Fprintln(tw, "NAME\tSTATE\tSYNC\tTYPE\tADDRESS\tRX\tTX\tID")
 	for _, p := range peers {
 		state := "offline"
 		switch {
@@ -792,8 +792,8 @@ func cmdPeers(args []string, stdout, stderr io.Writer) int {
 		if len(shortID) > 7 {
 			shortID = shortID[:7]
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			p.Name, state, connType, addr,
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			p.Name, state, formatPeerSync(p), connType, addr,
 			formatBytes(p.InBytesTotal), formatBytes(p.OutBytesTotal), shortID)
 	}
 	_ = tw.Flush()
@@ -1235,6 +1235,28 @@ func formatFolderLocalChanges(f client.FolderDBStatus) string {
 		return fmt.Sprintf("%d (%s)", f.ReceiveOnlyTotalItems, formatBytes(f.ReceiveOnlyChangedBytes))
 	}
 	return formatItemCount(f.ReceiveOnlyTotalItems)
+}
+
+func formatPeerSync(p client.PeerStatus) string {
+	if p.Paused || p.RemoteState == "paused" || p.RemoteState == "notSharing" {
+		return "-"
+	}
+	// Syncthing's aggregate /rest/db/completion?device=<id> returns all-zero counters
+	// with remoteState="unknown" when a peer shares no unpaused folders (or when
+	// completion could not be queried).
+	if p.Completion == 0 && p.GlobalBytes == 0 && p.GlobalItems == 0 &&
+		p.NeedBytes == 0 && p.NeedItems == 0 && p.NeedDeletes == 0 {
+		return "-"
+	}
+	needCount := p.NeedItems + p.NeedDeletes
+	if needCount == 0 && p.NeedBytes == 0 {
+		return "100%"
+	}
+	pct := clampIncompletePercent(p.Completion)
+	if p.NeedBytes > 0 {
+		return fmt.Sprintf("%.1f%% (%s)", pct, formatBytes(p.NeedBytes))
+	}
+	return fmt.Sprintf("%.1f%% (%s)", pct, formatItemCount(needCount))
 }
 
 func isTerminalWriter(w io.Writer) bool {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -247,5 +248,99 @@ func TestNormalizeFolderMode(t *testing.T) {
 		if got := NormalizeFolderMode(tc.in); got != tc.want {
 			t.Fatalf("NormalizeFolderMode(%q) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestClientPeersConcurrentCompletion(t *testing.T) {
+	const apiKey = "peer-comp-key"
+	const myID = "LOCALID-LOCALID-LOCALID-LOCALID-LOCALID-LOCALID-LOCALID-LOCALID"
+	const peerSynced = "PEER001-PEER001-PEER001-PEER001-PEER001-PEER001-PEER001-PEER001"
+	const peerSyncing = "PEER002-PEER002-PEER002-PEER002-PEER002-PEER002-PEER002-PEER002"
+	const peerPaused = "PEER003-PEER003-PEER003-PEER003-PEER003-PEER003-PEER003-PEER003"
+
+	var completionCalls atomic.Int32
+	var pausedCalled atomic.Bool
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/rest/system/status", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(SystemStatus{MyID: myID, Uptime: 100})
+	})
+	mux.HandleFunc("/rest/config/devices", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]DeviceConfigSummary{
+			{DeviceID: myID, Name: "self"},
+			{DeviceID: peerSyncing, Name: "laptop"},
+			{DeviceID: peerSynced, Name: "nas"},
+			{DeviceID: peerPaused, Name: "offsite", Paused: true},
+		})
+	})
+	mux.HandleFunc("/rest/system/connections", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(ConnectionsResponse{
+			Connections: map[string]ConnectionInfo{
+				peerSynced:  {Connected: true, Address: "10.0.0.2:22000", Type: "tcp-client"},
+				peerSyncing: {Connected: true, Address: "10.0.0.3:22000", Type: "quic-client"},
+				peerPaused:  {Connected: false, Paused: true},
+			},
+		})
+	})
+	mux.HandleFunc("/rest/db/completion", func(w http.ResponseWriter, r *http.Request) {
+		completionCalls.Add(1)
+		switch r.URL.Query().Get("device") {
+		case peerSynced:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"completion":  100.0,
+				"globalBytes": 8192,
+				"globalItems": 4,
+				"needBytes":   0,
+				"needItems":   0,
+				"needDeletes": 0,
+				"remoteState": "unknown",
+			})
+		case peerSyncing:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"completion":  84.3,
+				"globalBytes": 2000000000,
+				"globalItems": 100,
+				"needBytes":   325058560,
+				"needItems":   12,
+				"needDeletes": 2,
+				"remoteState": "valid",
+			})
+		case peerPaused:
+			pausedCalled.Store(true)
+			http.Error(w, "should not query paused peer", http.StatusInternalServerError)
+		default:
+			http.Error(w, "unknown device", http.StatusNotFound)
+		}
+	})
+
+	socketPath := startMockSyncthingUnixAPI(t, apiKey, mux)
+	c, err := New(socketPath, "")
+	if err != nil {
+		t.Fatalf("New client: %v", err)
+	}
+
+	peers, err := c.Peers(context.Background())
+	if err != nil {
+		t.Fatalf("Peers failed: %v", err)
+	}
+	if len(peers) != 3 {
+		t.Fatalf("expected 3 peers, got %+v", peers)
+	}
+	if pausedCalled.Load() {
+		t.Fatal("expected paused peer to skip /rest/db/completion query")
+	}
+	if got := completionCalls.Load(); got != 2 {
+		t.Fatalf("expected 2 completion calls, got %d", got)
+	}
+
+	// Peers are sorted by Name: laptop, nas, offsite.
+	if peers[0].Name != "laptop" || peers[0].Completion != 84.3 || peers[0].NeedBytes != 325058560 || peers[0].NeedItems != 12 || peers[0].NeedDeletes != 2 || peers[0].RemoteState != "valid" {
+		t.Fatalf("unexpected syncing peer: %+v", peers[0])
+	}
+	if peers[1].Name != "nas" || peers[1].Completion != 100 || peers[1].NeedBytes != 0 || peers[1].RemoteState != "unknown" {
+		t.Fatalf("unexpected synced peer: %+v", peers[1])
+	}
+	if peers[2].Name != "offsite" || !peers[2].Paused || peers[2].RemoteState != "paused" {
+		t.Fatalf("unexpected paused peer: %+v", peers[2])
 	}
 }
