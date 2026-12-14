@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -301,6 +302,11 @@ func buildFolders(
 			xmlDevs[i] = d.xml
 		}
 
+		versioning, err := buildFolderVersioning(folder.Versioning)
+		if err != nil {
+			return nil, fmt.Errorf("folders.%s.versioning: %w", id, err)
+		}
+
 		out = append(out, xmlFolder{
 			ID:               id,
 			Label:            folder.Label,
@@ -317,6 +323,7 @@ func buildFolders(
 				Unit:  minDiskFree.Unit,
 				Value: minDiskFree.Value,
 			},
+			Versioning:    versioning,
 			MaxConflicts:  maxConflicts,
 			MarkerName:    defaultMarkerName,
 			Paused:        folder.Paused,
@@ -410,6 +417,60 @@ func buildOptions(cfg config.Config, relayURIs map[string]string) (xmlOptions, e
 	}, nil
 }
 
+func buildFolderVersioning(v *config.FolderVersioningConfig) (*xmlVersioning, error) {
+	if v == nil {
+		return nil, nil
+	}
+
+	cleanupS := int(config.DefaultVersioningCleanupInterval / time.Second)
+	if v.CleanupInterval != nil {
+		cleanupS = int(v.CleanupInterval.Std() / time.Second)
+	}
+
+	var params []xmlVersioningParam
+	switch v.Type {
+	case config.VersioningTrashcan:
+		days := config.DefaultVersioningCleanoutDays
+		if v.CleanoutDays != nil {
+			days = *v.CleanoutDays
+		}
+		params = []xmlVersioningParam{
+			{Key: "cleanoutDays", Val: strconv.Itoa(days)},
+		}
+	case config.VersioningSimple:
+		days := config.DefaultVersioningCleanoutDays
+		if v.CleanoutDays != nil {
+			days = *v.CleanoutDays
+		}
+		keep := config.DefaultVersioningKeep
+		if v.Keep != nil {
+			keep = *v.Keep
+		}
+		params = []xmlVersioningParam{
+			{Key: "cleanoutDays", Val: strconv.Itoa(days)},
+			{Key: "keep", Val: strconv.Itoa(keep)},
+		}
+	case config.VersioningStaggered:
+		days := config.DefaultVersioningStaggeredMaxAge
+		if v.MaxAgeDays != nil {
+			days = *v.MaxAgeDays
+		}
+		params = []xmlVersioningParam{
+			{Key: "maxAge", Val: strconv.FormatInt(int64(days)*86400, 10)},
+		}
+	default:
+		return nil, fmt.Errorf("unsupported versioning type %q", v.Type)
+	}
+
+	return &xmlVersioning{
+		Type:             v.Type,
+		Params:           params,
+		CleanupIntervalS: cleanupS,
+		FSPath:           v.Path,
+		FSType:           "basic",
+	}, nil
+}
+
 func syncthingFolderType(mode string) (string, error) {
 	switch mode {
 	case config.FolderModeSync:
@@ -456,6 +517,7 @@ type xmlFolder struct {
 	FilesystemType   string            `xml:"filesystemType"`
 	Devices          []xmlFolderDevice `xml:"device"`
 	MinDiskFree      xmlSize           `xml:"minDiskFree"`
+	Versioning       *xmlVersioning    `xml:"versioning,omitempty"`
 	MaxConflicts     int               `xml:"maxConflicts"`
 	MarkerName       string            `xml:"markerName"`
 	Paused           bool              `xml:"paused"`
@@ -474,6 +536,19 @@ type xmlFolderDevice struct {
 type xmlSize struct {
 	Unit  string  `xml:"unit,attr"`
 	Value float64 `xml:",chardata"`
+}
+
+type xmlVersioning struct {
+	Type             string               `xml:"type,attr"`
+	Params           []xmlVersioningParam `xml:"param"`
+	CleanupIntervalS int                  `xml:"cleanupIntervalS"`
+	FSPath           string               `xml:"fsPath"`
+	FSType           string               `xml:"fsType"`
+}
+
+type xmlVersioningParam struct {
+	Key string `xml:"key,attr"`
+	Val string `xml:"val,attr"`
 }
 
 type xmlDevice struct {

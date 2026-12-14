@@ -41,6 +41,15 @@ const (
 	FolderModeSend             = "send"
 	FolderModeReceive          = "receive"
 	FolderModeReceiveEncrypted = "receive_encrypted"
+
+	VersioningTrashcan  = "trashcan"
+	VersioningSimple    = "simple"
+	VersioningStaggered = "staggered"
+
+	DefaultVersioningKeep            = 5
+	DefaultVersioningCleanoutDays    = 0
+	DefaultVersioningStaggeredMaxAge = 365
+	DefaultVersioningCleanupInterval = time.Hour
 )
 
 // Config is the declarative per-host node configuration.
@@ -119,17 +128,28 @@ type PeerConfig struct {
 
 // FolderConfig defines a synchronized folder.
 type FolderConfig struct {
-	Path           string               `yaml:"path"`
-	Label          string               `yaml:"label"`
-	Mode           string               `yaml:"mode"`
-	Peers          []FolderPeerRef      `yaml:"peers"`
-	Ignore         []string             `yaml:"ignore"`
-	Conflicts      *int                 `yaml:"conflicts"`
-	Preserve       FolderPreserveConfig `yaml:"preserve"`
-	RescanInterval *Duration            `yaml:"rescan_interval"`
-	FSWatcher      *bool                `yaml:"fs_watcher"`
-	MinDiskFree    string               `yaml:"min_disk_free"`
-	Paused         bool                 `yaml:"paused"`
+	Path           string                  `yaml:"path"`
+	Label          string                  `yaml:"label"`
+	Mode           string                  `yaml:"mode"`
+	Peers          []FolderPeerRef         `yaml:"peers"`
+	Ignore         []string                `yaml:"ignore"`
+	Conflicts      *int                    `yaml:"conflicts"`
+	Preserve       FolderPreserveConfig    `yaml:"preserve"`
+	Versioning     *FolderVersioningConfig `yaml:"versioning"`
+	RescanInterval *Duration               `yaml:"rescan_interval"`
+	FSWatcher      *bool                   `yaml:"fs_watcher"`
+	MinDiskFree    string                  `yaml:"min_disk_free"`
+	Paused         bool                    `yaml:"paused"`
+}
+
+// FolderVersioningConfig configures Syncthing file versioning on sync or receive folders.
+type FolderVersioningConfig struct {
+	Type            string    `yaml:"type"`
+	Keep            *int      `yaml:"keep"`
+	CleanoutDays    *int      `yaml:"cleanout_days"`
+	MaxAgeDays      *int      `yaml:"max_age_days"`
+	CleanupInterval *Duration `yaml:"cleanup_interval"`
+	Path            string    `yaml:"path"`
 }
 
 // FolderPreserveConfig controls metadata preservation semantics for a folder.
@@ -396,6 +416,10 @@ func applyNodeDefaults(cfg *Config) {
 		if folder.MinDiskFree == "" {
 			folder.MinDiskFree = DefaultMinDiskFreeSpec
 		}
+		if folder.Versioning != nil {
+			folder.Versioning.Type = strings.TrimSpace(folder.Versioning.Type)
+			folder.Versioning.Path = strings.TrimSpace(folder.Versioning.Path)
+		}
 		cfg.Folders[id] = folder
 	}
 }
@@ -483,6 +507,11 @@ func expandNodePaths(cfg *Config) error {
 		for i := range folder.Peers {
 			field := fmt.Sprintf("folders.%s.peers.%s.password_file", id, folder.Peers[i].Peer)
 			if folder.Peers[i].PasswordFile, err = expandFieldPath(field, folder.Peers[i].PasswordFile); err != nil {
+				return err
+			}
+		}
+		if folder.Versioning != nil {
+			if folder.Versioning.Path, err = expandFieldPath(fmt.Sprintf("folders.%s.versioning.path", id), folder.Versioning.Path); err != nil {
 				return err
 			}
 		}
@@ -815,6 +844,7 @@ func (cfg Config) validateFolders() error {
 		cleanRuntimeDir = filepath.Clean(cfg.RuntimeDir)
 	}
 	seenPaths := make(map[string]string, len(cfg.Folders))
+	seenVersionPaths := make(map[string]string)
 
 	for _, id := range sortedKeys(cfg.Folders) {
 		folder := cfg.Folders[id]
@@ -845,7 +875,7 @@ func (cfg Config) validateFolders() error {
 
 		if folder.RescanInterval != nil {
 			d := folder.RescanInterval.Std()
-			if d > 0 && (d < time.Second || d%time.Second != 0) {
+			if d < 0 || (d > 0 && (d < time.Second || d%time.Second != 0)) {
 				return fmt.Errorf("folders.%s.rescan_interval %q must be 0 or a whole number of seconds (>= 1s)", id, d)
 			}
 			if d > 365*24*time.Hour {
@@ -855,6 +885,12 @@ func (cfg Config) validateFolders() error {
 
 		if _, err := ParseDiskSize(folder.MinDiskFree); err != nil {
 			return fmt.Errorf("folders.%s.min_disk_free: %w", id, err)
+		}
+
+		if folder.Versioning != nil {
+			if err := validateFolderVersioning(id, folder, cleanPath, cleanIdentity, cleanDataDir, cleanRuntimeDir, seenVersionPaths); err != nil {
+				return err
+			}
 		}
 
 		for i, pat := range folder.Ignore {
@@ -889,6 +925,88 @@ func (cfg Config) validateFolders() error {
 			}
 		}
 	}
+
+	for _, verPath := range sortedKeys(seenVersionPaths) {
+		if folderID, overlaps := seenPaths[verPath]; overlaps {
+			return fmt.Errorf("folders.%s.versioning.path %q must not equal folders.%s.path", seenVersionPaths[verPath], verPath, folderID)
+		}
+	}
+	return nil
+}
+
+func validateFolderVersioning(id string, folder FolderConfig, cleanFolderPath, cleanIdentity, cleanDataDir, cleanRuntimeDir string, seenVersionPaths map[string]string) error {
+	v := folder.Versioning
+	if folder.Mode == FolderModeReceiveEncrypted {
+		return fmt.Errorf("folders.%s (receive_encrypted) does not support versioning", id)
+	}
+	if folder.Mode == FolderModeSend {
+		return fmt.Errorf("folders.%s (send) does not support versioning; versioning only applies to sync and receive folders", id)
+	}
+
+	switch v.Type {
+	case VersioningTrashcan:
+		if v.Keep != nil {
+			return fmt.Errorf("folders.%s.versioning: keep is only valid for type \"simple\"", id)
+		}
+		if v.MaxAgeDays != nil {
+			return fmt.Errorf("folders.%s.versioning: max_age_days is only valid for type \"staggered\"", id)
+		}
+		if v.CleanoutDays != nil && *v.CleanoutDays < 0 {
+			return fmt.Errorf("folders.%s.versioning.cleanout_days must be >= 0 (got %d)", id, *v.CleanoutDays)
+		}
+	case VersioningSimple:
+		if v.MaxAgeDays != nil {
+			return fmt.Errorf("folders.%s.versioning: max_age_days is only valid for type \"staggered\"", id)
+		}
+		if v.Keep != nil && *v.Keep < 1 {
+			return fmt.Errorf("folders.%s.versioning.keep must be >= 1 (got %d)", id, *v.Keep)
+		}
+		if v.CleanoutDays != nil && *v.CleanoutDays < 0 {
+			return fmt.Errorf("folders.%s.versioning.cleanout_days must be >= 0 (got %d)", id, *v.CleanoutDays)
+		}
+	case VersioningStaggered:
+		if v.Keep != nil {
+			return fmt.Errorf("folders.%s.versioning: keep is only valid for type \"simple\"", id)
+		}
+		if v.CleanoutDays != nil {
+			return fmt.Errorf("folders.%s.versioning: cleanout_days is only valid for types \"trashcan\" and \"simple\"", id)
+		}
+		if v.MaxAgeDays != nil {
+			if *v.MaxAgeDays < 0 {
+				return fmt.Errorf("folders.%s.versioning.max_age_days must be >= 0 (got %d)", id, *v.MaxAgeDays)
+			}
+			if int64(*v.MaxAgeDays) > math.MaxInt64/86400 {
+				return fmt.Errorf("folders.%s.versioning.max_age_days exceeds supported range", id)
+			}
+		}
+	default:
+		return fmt.Errorf("folders.%s.versioning.type %q must be one of trashcan, simple, staggered", id, v.Type)
+	}
+
+	if v.CleanupInterval != nil {
+		d := v.CleanupInterval.Std()
+		if d < 0 || (d > 0 && (d < time.Second || d%time.Second != 0)) {
+			return fmt.Errorf("folders.%s.versioning.cleanup_interval %q must be 0 or a whole number of seconds (>= 1s)", id, d)
+		}
+		if d > 365*24*time.Hour {
+			return fmt.Errorf("folders.%s.versioning.cleanup_interval exceeds 365d maximum", id)
+		}
+	}
+
+	if v.Path != "" {
+		if err := validateAbsPath(fmt.Sprintf("folders.%s.versioning.path", id), v.Path); err != nil {
+			return err
+		}
+		cleanVerPath := filepath.Clean(v.Path)
+		if cleanVerPath == cleanFolderPath || cleanVerPath == cleanIdentity || cleanVerPath == cleanDataDir || (cleanRuntimeDir != "" && cleanVerPath == cleanRuntimeDir) {
+			return fmt.Errorf("folders.%s.versioning.path %q must not equal folder path, identity, data_dir, or runtime_dir", id, cleanVerPath)
+		}
+		if prevID, dup := seenVersionPaths[cleanVerPath]; dup {
+			return fmt.Errorf("folders.%s.versioning.path %q duplicates folders.%s.versioning.path", id, cleanVerPath, prevID)
+		}
+		seenVersionPaths[cleanVerPath] = id
+	}
+
 	return nil
 }
 

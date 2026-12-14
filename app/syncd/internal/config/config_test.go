@@ -1158,3 +1158,274 @@ func TestControlConfigResolution(t *testing.T) {
 		}
 	}
 }
+
+func TestFolderVersioningValidation(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	validYAML := `
+identity: /var/lib/syncd/id
+data_dir: /var/lib/syncd/data
+folders:
+  trash:
+    path: /srv/trash
+    mode: sync
+    versioning:
+      type: trashcan
+      cleanout_days: 30
+  simple:
+    path: /srv/simple
+    mode: receive
+    versioning:
+      type: simple
+      keep: 5
+      cleanout_days: 0
+      cleanup_interval: 30m
+      path: ~/versions/simple
+  staggered:
+    path: /srv/staggered
+    mode: sync
+    versioning:
+      type: staggered
+      max_age_days: 0
+      cleanup_interval: 0
+`
+	cfg, err := Parse([]byte(validYAML))
+	if err != nil {
+		t.Fatalf("Parse valid versioning configs failed: %v", err)
+	}
+	if cfg.Folders["simple"].Versioning.Path != filepath.Join(home, "versions/simple") {
+		t.Fatalf("versioning.path did not expand tilde: %q", cfg.Folders["simple"].Versioning.Path)
+	}
+
+	invalidCases := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name: "receive_encrypted_disallows_versioning",
+			yaml: `
+identity: /var/lib/syncd/id
+data_dir: /var/lib/syncd/data
+folders:
+  vault:
+    path: /srv/vault
+    mode: receive_encrypted
+    versioning:
+      type: trashcan
+`,
+			wantErr: "receive_encrypted",
+		},
+		{
+			name: "send_disallows_versioning",
+			yaml: `
+identity: /var/lib/syncd/id
+data_dir: /var/lib/syncd/data
+folders:
+  outbox:
+    path: /srv/outbox
+    mode: send
+    versioning:
+      type: simple
+`,
+			wantErr: "send",
+		},
+		{
+			name: "unsupported_versioning_type",
+			yaml: `
+identity: /var/lib/syncd/id
+data_dir: /var/lib/syncd/data
+folders:
+  a:
+    path: /srv/a
+    versioning:
+      type: external
+`,
+			wantErr: "must be one of trashcan, simple, staggered",
+		},
+		{
+			name: "keep_rejected_for_trashcan",
+			yaml: `
+identity: /var/lib/syncd/id
+data_dir: /var/lib/syncd/data
+folders:
+  a:
+    path: /srv/a
+    versioning:
+      type: trashcan
+      keep: 5
+`,
+			wantErr: "keep is only valid",
+		},
+		{
+			name: "cleanout_days_rejected_for_staggered",
+			yaml: `
+identity: /var/lib/syncd/id
+data_dir: /var/lib/syncd/data
+folders:
+  a:
+    path: /srv/a
+    versioning:
+      type: staggered
+      cleanout_days: 7
+`,
+			wantErr: "cleanout_days is only valid",
+		},
+		{
+			name: "max_age_days_rejected_for_simple",
+			yaml: `
+identity: /var/lib/syncd/id
+data_dir: /var/lib/syncd/data
+folders:
+  a:
+    path: /srv/a
+    versioning:
+      type: simple
+      max_age_days: 30
+`,
+			wantErr: "max_age_days is only valid",
+		},
+		{
+			name: "simple_keep_zero_rejected",
+			yaml: `
+identity: /var/lib/syncd/id
+data_dir: /var/lib/syncd/data
+folders:
+  a:
+    path: /srv/a
+    versioning:
+      type: simple
+      keep: 0
+`,
+			wantErr: "keep must be >= 1",
+		},
+		{
+			name: "negative_cleanout_days_rejected",
+			yaml: `
+identity: /var/lib/syncd/id
+data_dir: /var/lib/syncd/data
+folders:
+  a:
+    path: /srv/a
+    versioning:
+      type: trashcan
+      cleanout_days: -1
+`,
+			wantErr: "cleanout_days must be >= 0",
+		},
+		{
+			name: "negative_max_age_days_rejected",
+			yaml: `
+identity: /var/lib/syncd/id
+data_dir: /var/lib/syncd/data
+folders:
+  a:
+    path: /srv/a
+    versioning:
+      type: staggered
+      max_age_days: -5
+`,
+			wantErr: "max_age_days must be >= 0",
+		},
+		{
+			name: "subsecond_cleanup_interval_rejected",
+			yaml: `
+identity: /var/lib/syncd/id
+data_dir: /var/lib/syncd/data
+folders:
+  a:
+    path: /srv/a
+    versioning:
+      type: trashcan
+      cleanup_interval: 500ms
+`,
+			wantErr: "whole number of seconds",
+		},
+		{
+			name: "cleanup_interval_over_365d_rejected",
+			yaml: `
+identity: /var/lib/syncd/id
+data_dir: /var/lib/syncd/data
+folders:
+  a:
+    path: /srv/a
+    versioning:
+      type: trashcan
+      cleanup_interval: 10000h
+`,
+			wantErr: "exceeds 365d maximum",
+		},
+		{
+			name: "relative_versioning_path_rejected",
+			yaml: `
+identity: /var/lib/syncd/id
+data_dir: /var/lib/syncd/data
+folders:
+  a:
+    path: /srv/a
+    versioning:
+      type: simple
+      path: .versions
+`,
+			wantErr: "absolute path",
+		},
+		{
+			name: "versioning_path_equals_folder_root_rejected",
+			yaml: `
+identity: /var/lib/syncd/id
+data_dir: /var/lib/syncd/data
+folders:
+  a:
+    path: /srv/a
+    versioning:
+      type: simple
+      path: /srv/a/
+`,
+			wantErr: "must not equal folder path",
+		},
+		{
+			name: "versioning_path_equals_other_folder_path_rejected",
+			yaml: `
+identity: /var/lib/syncd/id
+data_dir: /var/lib/syncd/data
+folders:
+  a:
+    path: /srv/a
+    versioning:
+      type: simple
+      path: /srv/b
+  b:
+    path: /srv/b
+`,
+			wantErr: "must not equal folders.b.path",
+		},
+		{
+			name: "duplicate_versioning_paths_across_folders_rejected",
+			yaml: `
+identity: /var/lib/syncd/id
+data_dir: /var/lib/syncd/data
+folders:
+  a:
+    path: /srv/a
+    versioning:
+      type: simple
+      path: /srv/shared-versions
+  b:
+    path: /srv/b
+    versioning:
+      type: trashcan
+      path: /srv/shared-versions/
+`,
+			wantErr: "duplicates folders.a.versioning.path",
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Parse([]byte(tc.yaml)); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}

@@ -59,6 +59,14 @@ folders:
       - ".DS_Store"
       - "*.tmp"
     conflicts: 10
+    # Optional file versioning on sync/receive folders (trashcan | simple | staggered):
+    # versioning:
+    #   type: simple          # trashcan | simple | staggered
+    #   keep: 5               # simple only (default 5)
+    #   cleanout_days: 30     # trashcan / simple (default 0 = never)
+    #   # max_age_days: 365   # staggered only (default 365; 0 = forever)
+    #   # cleanup_interval: 1h
+    #   # path: /srv/versions/notes
     preserve:
       permissions: true
       ownership: false

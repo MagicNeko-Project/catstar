@@ -338,3 +338,89 @@ transport:
 		t.Fatal("expected limitBandwidthInLan=false when transport.limits.lan is explicitly false")
 	}
 }
+
+func TestRenderFolderVersioning(t *testing.T) {
+	localID := testID("versioning-node")
+	cfg, err := config.Parse([]byte(`
+identity: /var/lib/syncd/id
+data_dir: /var/lib/syncd/data
+folders:
+  plain:
+    path: /srv/plain
+  trash:
+    path: /srv/trash
+    versioning:
+      type: trashcan
+      cleanout_days: 14
+  simple:
+    path: /srv/simple
+    versioning:
+      type: simple
+      keep: 7
+      cleanout_days: 30
+      cleanup_interval: 2h
+      path: /var/backups/simple-versions
+  staggered-default:
+    path: /srv/stag-def
+    versioning:
+      type: staggered
+  staggered-forever:
+    path: /srv/stag-inf
+    versioning:
+      type: staggered
+      max_age_days: 0
+      cleanup_interval: 0
+`))
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+
+	rawXML, err := Render(cfg, Options{LocalDeviceID: localID})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+
+	var doc xmlConfiguration
+	if err := xml.Unmarshal(rawXML, &doc); err != nil {
+		t.Fatalf("xml.Unmarshal failed: %v", err)
+	}
+
+	byID := make(map[string]xmlFolder, len(doc.Folders))
+	for _, f := range doc.Folders {
+		byID[f.ID] = f
+	}
+
+	if byID["plain"].Versioning != nil {
+		t.Fatalf("expected nil versioning for plain folder, got %+v", byID["plain"].Versioning)
+	}
+
+	trash := byID["trash"].Versioning
+	if trash == nil || trash.Type != "trashcan" || trash.CleanupIntervalS != 3600 || trash.FSPath != "" || trash.FSType != "basic" {
+		t.Fatalf("unexpected trashcan versioning: %+v", trash)
+	}
+	if !slices.Equal(trash.Params, []xmlVersioningParam{{Key: "cleanoutDays", Val: "14"}}) {
+		t.Fatalf("unexpected trashcan params: %+v", trash.Params)
+	}
+
+	simple := byID["simple"].Versioning
+	if simple == nil || simple.Type != "simple" || simple.CleanupIntervalS != 7200 || simple.FSPath != "/var/backups/simple-versions" || simple.FSType != "basic" {
+		t.Fatalf("unexpected simple versioning: %+v", simple)
+	}
+	wantSimpleParams := []xmlVersioningParam{
+		{Key: "cleanoutDays", Val: "30"},
+		{Key: "keep", Val: "7"},
+	}
+	if !slices.Equal(simple.Params, wantSimpleParams) {
+		t.Fatalf("unexpected simple params: %+v, want %+v", simple.Params, wantSimpleParams)
+	}
+
+	stagDef := byID["staggered-default"].Versioning
+	if stagDef == nil || stagDef.Type != "staggered" || !slices.Equal(stagDef.Params, []xmlVersioningParam{{Key: "maxAge", Val: "31536000"}}) {
+		t.Fatalf("unexpected staggered-default versioning: %+v", stagDef)
+	}
+
+	stagInf := byID["staggered-forever"].Versioning
+	if stagInf == nil || stagInf.Type != "staggered" || stagInf.CleanupIntervalS != 0 || !slices.Equal(stagInf.Params, []xmlVersioningParam{{Key: "maxAge", Val: "0"}}) {
+		t.Fatalf("unexpected staggered-forever versioning: %+v", stagInf)
+	}
+}
