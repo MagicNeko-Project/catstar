@@ -6,6 +6,8 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -1025,6 +1027,16 @@ func TestFormatDurationAndFolderSyncEdgeCases(t *testing.T) {
 			want:   "-",
 		},
 		{
+			name:   "empty not-running state",
+			folder: client.FolderDBStatus{State: ""},
+			want:   "-",
+		},
+		{
+			name:   "unknown state",
+			folder: client.FolderDBStatus{State: "unknown"},
+			want:   "-",
+		},
+		{
 			name:   "error folder",
 			folder: client.FolderDBStatus{State: "error", Error: "missing"},
 			want:   "-",
@@ -1060,6 +1072,28 @@ func TestFormatDurationAndFolderSyncEdgeCases(t *testing.T) {
 			t.Fatalf("formatFolderSync(%s) = %q, want %q", tc.name, got, tc.want)
 		}
 	}
+
+	if got := formatFolderNeed(client.FolderDBStatus{State: ""}); got != "-" {
+		t.Fatalf("formatFolderNeed(empty state) = %q, want \"-\"", got)
+	}
+	if got := formatFolderNeed(client.FolderDBStatus{State: "unknown"}); got != "-" {
+		t.Fatalf("formatFolderNeed(unknown state) = %q, want \"-\"", got)
+	}
+	if got := clampIncompletePercent(100 * (1 - 81.0/100.0)); got != 19.0 {
+		t.Fatalf("clampIncompletePercent(100*(1-81/100)) = %v, want 19.0", got)
+	}
+	if got := clampIncompletePercent(math.NaN()); got != 0 {
+		t.Fatalf("clampIncompletePercent(NaN) = %v, want 0", got)
+	}
+	if got := clampIncompletePercent(math.Inf(1)); got != 99.9 {
+		t.Fatalf("clampIncompletePercent(+Inf) = %v, want 99.9", got)
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) {
+	return 0, errors.New("broken pipe")
 }
 
 type cancelAfterCountWriter struct {
@@ -1101,11 +1135,22 @@ func TestStatusRenderColumnsAndWatchMode(t *testing.T) {
 	reportWithLocal.Folders = []client.FolderDBStatus{
 		{ID: "docs", Mode: config.FolderModeSync, State: "idle", GlobalBytes: 4096, InSyncBytes: 4096, GlobalTotalItems: 2},
 		{ID: "mirror", Mode: config.FolderModeReceive, State: "idle", GlobalBytes: 4096, InSyncBytes: 4096, GlobalTotalItems: 2, ReceiveOnlyTotalItems: 3, ReceiveOnlyChangedBytes: 2048},
+		{ID: "stopped", Mode: config.FolderModeSync, State: ""},
+		{ID: "broken", Mode: config.FolderModeSync, State: "error", Error: "marker missing\ncheck\tmount"},
 	}
 	out.Reset()
 	renderStatusText(&out, reportWithLocal)
-	if !strings.Contains(out.String(), "LOCAL") || !strings.Contains(out.String(), "3 (2.0 KiB)") {
-		t.Fatalf("expected LOCAL column with receive-only drift:\n%s", out.String())
+	rendered := out.String()
+	if !strings.Contains(rendered, "LOCAL") || !strings.Contains(rendered, "3 (2.0 KiB)") {
+		t.Fatalf("expected LOCAL column with receive-only drift:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, "marker missing check mount") {
+		t.Fatalf("expected multiline/tabbed folder error sanitized onto one row:\n%s", rendered)
+	}
+	for line := range strings.SplitSeq(rendered, "\n") {
+		if strings.HasPrefix(line, "stopped") && (!strings.Contains(line, "unknown") || strings.Contains(line, "100%")) {
+			t.Fatalf("stopped folder should render unknown state and '-' sync, got: %q", line)
+		}
 	}
 
 	// 2. Verify --interval <= 0 fails with exit code 2.
@@ -1216,6 +1261,101 @@ func TestStatusRenderColumnsAndWatchMode(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "/s)") {
 		t.Fatalf("expected live transfer rate suffix on second text frame:\n%s", stdout.String())
+	}
+
+	// Test text write failure exits with code 1 cleanly rather than looping forever.
+	calls.Store(0)
+	stderr.Reset()
+	if code := runStatusWatch(context.Background(), c, 15*time.Millisecond, false, failingWriter{}, &stderr); code != 1 {
+		t.Fatalf("runStatusWatch on failing writer got code %d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "broken pipe") {
+		t.Fatalf("expected write error diagnostic on stderr, got %q", stderr.String())
+	}
+}
+
+func TestStatusWatchTransientMidWatchErrorRecovery(t *testing.T) {
+	socketPath := shortSocketPath(t)
+	const apiKey = "watch-recovery-key"
+	if err := os.WriteFile(config.APIKeyPath(socketPath), []byte(apiKey+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+
+	var calls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/rest/system/status", func(w http.ResponseWriter, _ *http.Request) {
+		n := calls.Add(1)
+		if n == 2 {
+			http.Error(w, "temporary failure", http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(client.SystemStatus{MyID: "SELF-ID", Uptime: int64(100 + n)})
+	})
+	mux.HandleFunc("/rest/system/version", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(client.SystemVersion{Version: "v2.0.0"})
+	})
+	mux.HandleFunc("/rest/system/connections", func(w http.ResponseWriter, _ *http.Request) {
+		n := calls.Load()
+		_ = json.NewEncoder(w).Encode(client.ConnectionsResponse{
+			Total: client.ConnectionInfo{
+				InBytesTotal:  int64(n) * 4096,
+				OutBytesTotal: int64(n) * 2048,
+			},
+		})
+	})
+	mux.HandleFunc("/rest/config/folders", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]client.FolderConfigSummary{})
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = ln.Close()
+	})
+
+	c, err := client.New(socketPath, apiKey)
+	if err != nil {
+		t.Fatalf("client.New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	w := &cancelAfterCountWriter{buf: &stdout, substr: "\n", target: 3, cancel: cancel}
+	if code := runStatusWatch(ctx, c, 15*time.Millisecond, true, w, &stderr); code != 0 {
+		t.Fatalf("runStatusWatch recovery got code %d, want 0 (stderr=%q)", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "warning: query status:") {
+		t.Fatalf("expected mid-watch warning on stderr, got %q", stderr.String())
+	}
+
+	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 rendered frames around transient error, got %d:\n%s", len(lines), stdout.String())
+	}
+	var frames []client.StatusReport
+	for _, line := range lines {
+		var r client.StatusReport
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatalf("decode NDJSON frame: %v", err)
+		}
+		frames = append(frames, r)
+	}
+	// Frame 0: initial (no rate). Tick 2 errored and reset hasPrev.
+	// Frame 1 (tick 3): first frame after recovery MUST omit rate instead of using stale delta.
+	// Frame 2 (tick 4): resumes computing live positive rates.
+	if frames[0].InBytesPerSec != nil || frames[0].OutBytesPerSec != nil {
+		t.Fatalf("initial frame should omit rates, got %+v", frames[0])
+	}
+	if frames[1].InBytesPerSec != nil || frames[1].OutBytesPerSec != nil {
+		t.Fatalf("post-recovery frame should reset baseline and omit rates, got rx=%v tx=%v", frames[1].InBytesPerSec, frames[1].OutBytesPerSec)
+	}
+	if frames[2].InBytesPerSec == nil || *frames[2].InBytesPerSec <= 0 || frames[2].OutBytesPerSec == nil || *frames[2].OutBytesPerSec <= 0 {
+		t.Fatalf("frame after recovery should resume positive rates, got rx=%v tx=%v", frames[2].InBytesPerSec, frames[2].OutBytesPerSec)
 	}
 }
 

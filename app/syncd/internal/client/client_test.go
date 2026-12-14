@@ -3,11 +3,13 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -483,6 +485,10 @@ func TestClientRevertAndOverrideSafetyGates(t *testing.T) {
 				State:                 "idle",
 				ReceiveOnlyTotalItems: 0,
 			})
+		case "send-folder":
+			_ = json.NewEncoder(w).Encode(FolderDBStatus{
+				State: "idle",
+			})
 		default:
 			http.Error(w, "unexpected status query", http.StatusNotFound)
 		}
@@ -546,5 +552,281 @@ func TestClientRevertAndOverrideSafetyGates(t *testing.T) {
 	}
 	if !slices.Equal(overriddenFolders, []string{"send-folder"}) {
 		t.Fatalf("unexpected overridden folders posted: %v", overriddenFolders)
+	}
+}
+
+func TestClientRevertRejectsStoppedAndErroredFolders(t *testing.T) {
+	const apiKey = "revert-state-key"
+	var posted atomic.Int32
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/rest/config/folders", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]FolderConfigSummary{
+			{ID: "recv-stopped", Path: "/srv/stopped", Type: "receiveonly"},
+			{ID: "recv-errored", Path: "/srv/errored", Type: "receiveonly"},
+		})
+	})
+	mux.HandleFunc("/rest/db/status", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("folder") {
+		case "recv-stopped":
+			// Syncthing returns HTTP 200 with empty state when a folder is not running.
+			_ = json.NewEncoder(w).Encode(FolderDBStatus{State: "", ReceiveOnlyTotalItems: 0})
+		case "recv-errored":
+			_ = json.NewEncoder(w).Encode(FolderDBStatus{State: "error", Error: "folder marker missing", ReceiveOnlyTotalItems: 0})
+		default:
+			http.Error(w, "unknown folder", http.StatusNotFound)
+		}
+	})
+	mux.HandleFunc("/rest/db/revert", func(w http.ResponseWriter, _ *http.Request) {
+		posted.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	socketPath := startMockSyncthingUnixAPI(t, apiKey, mux)
+	c, err := New(socketPath, "")
+	if err != nil {
+		t.Fatalf("New client: %v", err)
+	}
+
+	if reverted, err := c.Revert(context.Background(), "recv-stopped"); err == nil || reverted || !strings.Contains(err.Error(), "not running") {
+		t.Fatalf("Revert(recv-stopped) = (%v, %v), want not-running error", reverted, err)
+	}
+	if reverted, err := c.Revert(context.Background(), "recv-errored"); err == nil || reverted || !strings.Contains(err.Error(), "folder marker missing") {
+		t.Fatalf("Revert(recv-errored) = (%v, %v), want folder error", reverted, err)
+	}
+	if got := posted.Load(); got != 0 {
+		t.Fatalf("expected 0 /rest/db/revert calls, got %d", got)
+	}
+}
+
+func TestClientOverrideRejectsStoppedAndErroredFolders(t *testing.T) {
+	const apiKey = "override-state-key"
+	var posted atomic.Int32
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/rest/config/folders", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]FolderConfigSummary{
+			{ID: "send-empty", Path: "/srv/empty", Type: "sendonly"},
+			{ID: "send-paused-state", Path: "/srv/paused-state", Type: "sendonly"},
+			{ID: "send-unknown", Path: "/srv/unknown", Type: "sendonly"},
+			{ID: "send-errored", Path: "/srv/errored", Type: "sendonly"},
+			{ID: "send-errored-no-msg", Path: "/srv/errored-no-msg", Type: "sendonly"},
+			{ID: "send-status-fail", Path: "/srv/status-fail", Type: "sendonly"},
+		})
+	})
+	mux.HandleFunc("/rest/db/status", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("folder") {
+		case "send-empty":
+			_ = json.NewEncoder(w).Encode(FolderDBStatus{State: ""})
+		case "send-paused-state":
+			_ = json.NewEncoder(w).Encode(FolderDBStatus{State: "paused"})
+		case "send-unknown":
+			_ = json.NewEncoder(w).Encode(FolderDBStatus{State: "unknown"})
+		case "send-errored":
+			_ = json.NewEncoder(w).Encode(FolderDBStatus{State: "error", Error: "folder path missing"})
+		case "send-errored-no-msg":
+			_ = json.NewEncoder(w).Encode(FolderDBStatus{State: "error"})
+		case "send-status-fail":
+			http.Error(w, "db unavailable", http.StatusInternalServerError)
+		default:
+			http.Error(w, "unknown folder", http.StatusNotFound)
+		}
+	})
+	mux.HandleFunc("/rest/db/override", func(w http.ResponseWriter, _ *http.Request) {
+		posted.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	socketPath := startMockSyncthingUnixAPI(t, apiKey, mux)
+	c, err := New(socketPath, "")
+	if err != nil {
+		t.Fatalf("New client: %v", err)
+	}
+
+	ctx := context.Background()
+	for _, folder := range []string{"send-empty", "send-paused-state", "send-unknown"} {
+		if err := c.Override(ctx, folder); err == nil || !strings.Contains(err.Error(), "not running") {
+			t.Fatalf("Override(%q) = %v, want not-running error", folder, err)
+		}
+	}
+	if err := c.Override(ctx, "send-errored"); err == nil || !strings.Contains(err.Error(), "folder path missing") {
+		t.Fatalf("Override(send-errored) = %v, want folder error message", err)
+	}
+	if err := c.Override(ctx, "send-errored-no-msg"); err == nil || !strings.Contains(err.Error(), "in error state") {
+		t.Fatalf("Override(send-errored-no-msg) = %v, want generic error state message", err)
+	}
+	if err := c.Override(ctx, "send-status-fail"); err == nil || !isHTTPStatus(err, http.StatusInternalServerError) {
+		t.Fatalf("Override(send-status-fail) = %v, want HTTP 500 error", err)
+	}
+	if got := posted.Load(); got != 0 {
+		t.Fatalf("expected 0 /rest/db/override calls, got %d", got)
+	}
+}
+
+func TestClientPeersCompletionErrorsAndCancellation(t *testing.T) {
+	const apiKey = "peers-err-key"
+	const myID = "LOCALID-LOCALID-LOCALID-LOCALID-LOCALID-LOCALID-LOCALID-LOCALID"
+	const peerOK = "PEER001-PEER001-PEER001-PEER001-PEER001-PEER001-PEER001-PEER001"
+	const peerFail = "PEER002-PEER002-PEER002-PEER002-PEER002-PEER002-PEER002-PEER002"
+
+	var failStatus atomic.Int32
+	failStatus.Store(http.StatusNotFound)
+	var blockPeerFail atomic.Bool
+	blocked := make(chan struct{}, 1)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/rest/system/status", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(SystemStatus{MyID: myID})
+	})
+	mux.HandleFunc("/rest/config/devices", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]DeviceConfigSummary{
+			{DeviceID: myID, Name: "self"},
+			{DeviceID: peerOK, Name: "alpha"},
+			{DeviceID: peerFail, Name: "beta"},
+		})
+	})
+	mux.HandleFunc("/rest/system/connections", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(ConnectionsResponse{
+			Connections: map[string]ConnectionInfo{
+				peerOK:   {Connected: true},
+				peerFail: {Connected: true},
+			},
+		})
+	})
+	mux.HandleFunc("/rest/db/completion", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("device") == peerOK {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"completion":  100.0,
+				"globalBytes": 512,
+				"globalItems": 1,
+				"remoteState": "unknown",
+			})
+			return
+		}
+		if blockPeerFail.Load() {
+			select {
+			case blocked <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+			return
+		}
+		http.Error(w, "completion error", int(failStatus.Load()))
+	})
+
+	socketPath := startMockSyncthingUnixAPI(t, apiKey, mux)
+	c, err := New(socketPath, "")
+	if err != nil {
+		t.Fatalf("New client: %v", err)
+	}
+
+	// 1. HTTP 404 for one peer degrades gracefully while other peers populate completion.
+	peers, err := c.Peers(context.Background())
+	if err != nil {
+		t.Fatalf("Peers with single 404 failed: %v", err)
+	}
+	if len(peers) != 2 || peers[0].Completion != 100 || peers[1].Completion != 0 {
+		t.Fatalf("unexpected peers on 404 fallback: %+v", peers)
+	}
+
+	// 2. HTTP 500 propagates as an error rather than silently rendering '-'.
+	failStatus.Store(http.StatusInternalServerError)
+	if _, err := c.Peers(context.Background()); err == nil || !isHTTPStatus(err, http.StatusInternalServerError) {
+		t.Fatalf("Peers with HTTP 500 got err=%v, want HTTP 500 error", err)
+	}
+
+	// 3. Context cancellation mid-fanout returns ctx.Err() cleanly.
+	blockPeerFail.Store(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-blocked
+		cancel()
+	}()
+	if _, err := c.Peers(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Peers canceled mid-fanout got err=%v, want context.Canceled", err)
+	}
+}
+
+func TestClientInspectDetail404DegradationAndEmptyStateNormalization(t *testing.T) {
+	const apiKey = "inspect-degrade-key"
+	var needStatus atomic.Int32
+	needStatus.Store(http.StatusNotFound)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/rest/system/status", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(SystemStatus{MyID: "SELF-ID"})
+	})
+	mux.HandleFunc("/rest/system/version", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(SystemVersion{Version: "v2.0.0"})
+	})
+	mux.HandleFunc("/rest/system/connections", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(ConnectionsResponse{})
+	})
+	mux.HandleFunc("/rest/config/folders", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]FolderConfigSummary{
+			{ID: "alpha-race", Path: "/srv/a", Type: "sendreceive"},
+			{ID: "beta-err", Path: "/srv/b", Type: "sendreceive"},
+			{ID: "gamma-stopped", Path: "/srv/c", Type: "sendreceive"},
+		})
+	})
+	mux.HandleFunc("/rest/db/status", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("folder") {
+		case "alpha-race":
+			_ = json.NewEncoder(w).Encode(FolderDBStatus{State: "syncing", NeedTotalItems: 3, NeedBytes: 512})
+		case "beta-err":
+			_ = json.NewEncoder(w).Encode(FolderDBStatus{State: "idle", Errors: 1})
+		case "gamma-stopped":
+			_ = json.NewEncoder(w).Encode(FolderDBStatus{State: ""})
+		default:
+			http.Error(w, "unknown", http.StatusNotFound)
+		}
+	})
+	mux.HandleFunc("/rest/db/need", func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "folder is paused", int(needStatus.Load()))
+	})
+	mux.HandleFunc("/rest/folder/errors", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"folder": "beta-err",
+			"errors": []FolderFileError{{Path: "locked.dat", Error: "permission denied"}},
+		})
+	})
+
+	socketPath := startMockSyncthingUnixAPI(t, apiKey, mux)
+	c, err := New(socketPath, "")
+	if err != nil {
+		t.Fatalf("New client: %v", err)
+	}
+
+	// Empty /rest/db/status state normalizes to "unknown" in Status.
+	status, err := c.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if status.Folders[2].ID != "gamma-stopped" || status.Folders[2].State != "unknown" {
+		t.Fatalf("expected gamma-stopped state normalized to unknown, got %+v", status.Folders[2])
+	}
+
+	// Single-folder HTTP 404 on /rest/db/need degrades that folder entry without discarding beta-err.
+	report, err := c.Inspect(context.Background(), "", 20)
+	if err != nil {
+		t.Fatalf("Inspect with single-folder 404 failed: %v", err)
+	}
+	if len(report.Folders) != 3 {
+		t.Fatalf("expected 3 folders, got %+v", report.Folders)
+	}
+	if report.Folders[0].ID != "alpha-race" || !strings.Contains(report.Folders[0].Error, "HTTP 404") {
+		t.Fatalf("expected alpha-race to record 404 error, got %+v", report.Folders[0])
+	}
+	if report.Folders[1].ID != "beta-err" || len(report.Folders[1].FileErrors) != 1 {
+		t.Fatalf("expected beta-err file errors preserved, got %+v", report.Folders[1])
+	}
+	if report.Folders[2].ID != "gamma-stopped" || report.Folders[2].State != "unknown" {
+		t.Fatalf("expected gamma-stopped state normalized to unknown in inspect, got %+v", report.Folders[2])
+	}
+
+	// Non-404 detail failure (HTTP 500) aborts Inspect loudly.
+	needStatus.Store(http.StatusInternalServerError)
+	if _, err := c.Inspect(context.Background(), "", 20); err == nil || !isHTTPStatus(err, http.StatusInternalServerError) {
+		t.Fatalf("Inspect with HTTP 500 got err=%v, want HTTP 500 error", err)
 	}
 }

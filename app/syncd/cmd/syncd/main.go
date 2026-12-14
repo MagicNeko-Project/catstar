@@ -659,16 +659,18 @@ func runStatusWatch(ctx context.Context, c *client.Client, interval time.Duratio
 					fmt.Fprintf(stderr, "encode json: %v\n", err)
 					return 1
 				}
-			} else if isTTY {
-				var frame bytes.Buffer
-				frame.WriteString("\x1b[H\x1b[2J")
-				renderStatusText(&frame, report)
-				_, _ = stdout.Write(frame.Bytes())
 			} else {
-				if renderedFrames > 0 {
-					fmt.Fprintln(stdout)
+				var frame bytes.Buffer
+				if isTTY {
+					frame.WriteString("\x1b[H\x1b[2J")
+				} else if renderedFrames > 0 {
+					frame.WriteByte('\n')
 				}
-				renderStatusText(stdout, report)
+				renderStatusText(&frame, report)
+				if _, err := stdout.Write(frame.Bytes()); err != nil {
+					fmt.Fprintf(stderr, "write status: %v\n", err)
+					return 1
+				}
 			}
 			renderedFrames++
 		}
@@ -718,17 +720,21 @@ func renderStatusText(w io.Writer, report client.StatusReport) {
 		if mode == "" {
 			mode = "-"
 		}
+		state := f.State
+		if state == "" {
+			state = "unknown"
+		}
 		errCol := fmt.Sprintf("%d", max(f.Errors, f.PullErrors))
 		if f.Error != "" {
-			errCol = f.Error
+			errCol = sanitizeTableCell(f.Error)
 		}
 		if hasLocalChanges {
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-				f.ID, mode, f.State, formatFolderSync(f), formatFolderNeed(f),
+				f.ID, mode, state, formatFolderSync(f), formatFolderNeed(f),
 				formatFolderLocalChanges(f), errCol)
 		} else {
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
-				f.ID, mode, f.State, formatFolderSync(f), formatFolderNeed(f), errCol)
+				f.ID, mode, state, formatFolderSync(f), formatFolderNeed(f), errCol)
 		}
 	}
 	_ = tw.Flush()
@@ -879,7 +885,11 @@ func renderInspectText(w io.Writer, report client.InspectReport, singleFolder bo
 		if mode == "" {
 			mode = "-"
 		}
-		fmt.Fprintf(w, "Folder %s (%s, %s)\n", f.ID, mode, f.State)
+		state := f.State
+		if state == "" {
+			state = "unknown"
+		}
+		fmt.Fprintf(w, "Folder %s (%s, %s)\n", f.ID, mode, state)
 		if !hasFindings {
 			if f.Paused {
 				fmt.Fprintln(w, "  Folder is paused.")
@@ -895,7 +905,7 @@ func renderInspectText(w io.Writer, report client.InspectReport, singleFolder bo
 
 		needShown := len(f.Progress) + len(f.Queued) + len(f.Rest)
 		if f.NeedTotalItems > 0 || needShown > 0 {
-			fmt.Fprintf(w, "  Needed (%s):\n", formatItemsWithBytes(f.NeedTotalItems, f.NeedBytes))
+			fmt.Fprintf(w, "  Needed (%s):\n", formatItemsWithBytes(max(f.NeedTotalItems, int64(needShown)), f.NeedBytes))
 			tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
 			for _, item := range f.Progress {
 				fmt.Fprintf(tw, "    [syncing]\t%s\t%s\n", formatNeedItemDetail(item), item.Name)
@@ -907,7 +917,7 @@ func renderInspectText(w io.Writer, report client.InspectReport, singleFolder bo
 				fmt.Fprintf(tw, "    [pending]\t%s\t%s\n", formatNeedItemDetail(item), item.Name)
 			}
 			_ = tw.Flush()
-			if f.NeedTotalItems > int64(needShown) {
+			if needShown > 0 && f.NeedTotalItems > int64(needShown) {
 				fmt.Fprintf(w, "    ... and %d more (use --limit to show more)\n", f.NeedTotalItems-int64(needShown))
 			}
 		}
@@ -917,13 +927,13 @@ func renderInspectText(w io.Writer, report client.InspectReport, singleFolder bo
 			for _, fe := range f.FileErrors {
 				fmt.Fprintf(w, "    %s: %s\n", fe.Path, fe.Error)
 			}
-			if f.Errors > int64(len(f.FileErrors)) {
+			if len(f.FileErrors) > 0 && f.Errors > int64(len(f.FileErrors)) {
 				fmt.Fprintf(w, "    ... and %d more (use --limit to show more)\n", f.Errors-int64(len(f.FileErrors)))
 			}
 		}
 
 		if f.ReceiveOnlyTotalItems > 0 || len(f.LocalChanged) > 0 {
-			fmt.Fprintf(w, "  Local changes (%s):\n", formatItemsWithBytes(f.ReceiveOnlyTotalItems, f.ReceiveOnlyChangedBytes))
+			fmt.Fprintf(w, "  Local changes (%s):\n", formatItemsWithBytes(max(f.ReceiveOnlyTotalItems, int64(len(f.LocalChanged))), f.ReceiveOnlyChangedBytes))
 			tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
 			for _, item := range f.LocalChanged {
 				tag := "[changed]"
@@ -933,7 +943,7 @@ func renderInspectText(w io.Writer, report client.InspectReport, singleFolder bo
 				fmt.Fprintf(tw, "    %s\t%s\t%s\n", tag, formatNeedItemDetail(item), item.Name)
 			}
 			_ = tw.Flush()
-			if f.ReceiveOnlyTotalItems > int64(len(f.LocalChanged)) {
+			if len(f.LocalChanged) > 0 && f.ReceiveOnlyTotalItems > int64(len(f.LocalChanged)) {
 				fmt.Fprintf(w, "    ... and %d more (use --limit to show more)\n", f.ReceiveOnlyTotalItems-int64(len(f.LocalChanged)))
 			}
 		}
@@ -1439,14 +1449,21 @@ func formatDuration(seconds int64) string {
 }
 
 func clampIncompletePercent(pct float64) float64 {
-	if pct < 0 {
+	if math.IsNaN(pct) || pct <= 0 {
 		return 0
 	}
-	floored := math.Floor(pct*10) / 10
-	if floored > 99.9 {
+	if math.IsInf(pct, 1) || pct >= 99.9 {
 		return 99.9
 	}
-	return floored
+	rounded := math.Round(pct*10) / 10
+	if rounded > 99.9 {
+		return 99.9
+	}
+	return rounded
+}
+
+func sanitizeTableCell(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func formatItemCount(n int64) string {
@@ -1456,8 +1473,17 @@ func formatItemCount(n int64) string {
 	return fmt.Sprintf("%d items", n)
 }
 
+func isInactiveFolderState(state string) bool {
+	switch state {
+	case "", "unknown", "paused", "error":
+		return true
+	default:
+		return false
+	}
+}
+
 func formatFolderSync(f client.FolderDBStatus) string {
-	if f.State == "paused" || f.State == "error" {
+	if isInactiveFolderState(f.State) {
 		return "-"
 	}
 	needItems := max(f.NeedTotalItems, f.NeedFiles)
@@ -1478,7 +1504,7 @@ func formatFolderSync(f client.FolderDBStatus) string {
 }
 
 func formatFolderNeed(f client.FolderDBStatus) string {
-	if f.State == "paused" || f.State == "error" {
+	if isInactiveFolderState(f.State) {
 		return "-"
 	}
 	needItems := max(f.NeedTotalItems, f.NeedFiles)
@@ -1486,7 +1512,10 @@ func formatFolderNeed(f client.FolderDBStatus) string {
 		return "0"
 	}
 	if f.NeedBytes > 0 {
-		return fmt.Sprintf("%d (%s)", needItems, formatBytes(f.NeedBytes))
+		if needItems > 0 {
+			return fmt.Sprintf("%d (%s)", needItems, formatBytes(f.NeedBytes))
+		}
+		return formatBytes(f.NeedBytes)
 	}
 	return formatItemCount(needItems)
 }

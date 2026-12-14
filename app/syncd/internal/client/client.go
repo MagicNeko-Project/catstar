@@ -347,6 +347,8 @@ func (c *Client) Status(ctx context.Context) (StatusReport, error) {
 			}
 			dbStatus.State = "error"
 			dbStatus.Error = err.Error()
+		} else if dbStatus.State == "" {
+			dbStatus.State = "unknown"
 		}
 		dbStatus.ID = f.ID
 		dbStatus.Label = f.Label
@@ -410,8 +412,25 @@ func (c *Client) Peers(ctx context.Context) ([]PeerStatus, error) {
 	})
 
 	if len(peers) > 0 {
+		compCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
 		sem := make(chan struct{}, min(len(peers), maxPeerCompletionConcurrency))
-		var wg sync.WaitGroup
+		var (
+			wg       sync.WaitGroup
+			errMu    sync.Mutex
+			firstErr error
+		)
+		recordErr := func(err error) {
+			errMu.Lock()
+			if firstErr == nil {
+				firstErr = err
+				cancel()
+			}
+			errMu.Unlock()
+		}
+
+	fanout:
 		for i := range peers {
 			if peers[i].Paused {
 				peers[i].RemoteState = "paused"
@@ -419,21 +438,24 @@ func (c *Client) Peers(ctx context.Context) ([]PeerStatus, error) {
 			}
 			select {
 			case sem <- struct{}{}:
-			case <-ctx.Done():
-				wg.Wait()
-				return nil, ctx.Err()
+			case <-compCtx.Done():
+				break fanout
 			}
 			wg.Add(1)
 			go func(idx int, deviceID string) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				if ctx.Err() != nil {
+				if compCtx.Err() != nil {
 					return
 				}
 				var comp dbCompletionResponse
 				q := url.Values{}
 				q.Set("device", deviceID)
-				if err := c.getJSON(ctx, "/rest/db/completion?"+q.Encode(), &comp); err != nil {
+				if err := c.getJSON(compCtx, "/rest/db/completion?"+q.Encode(), &comp); err != nil {
+					if compCtx.Err() != nil || isHTTPStatus(err, http.StatusNotFound) {
+						return
+					}
+					recordErr(err)
 					return
 				}
 				peers[idx].Completion = comp.Completion
@@ -448,6 +470,9 @@ func (c *Client) Peers(ctx context.Context) ([]PeerStatus, error) {
 		wg.Wait()
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if firstErr != nil {
+			return nil, firstErr
 		}
 	}
 
@@ -532,6 +557,10 @@ func (c *Client) Inspect(ctx context.Context, folderID string, limit int) (Inspe
 			continue
 		}
 
+		if dbStatus.State == "" {
+			dbStatus.State = "unknown"
+		}
+
 		needItems := max(dbStatus.NeedTotalItems, dbStatus.NeedFiles)
 		errCount := max(dbStatus.Errors, dbStatus.PullErrors)
 		entry.State = dbStatus.State
@@ -548,30 +577,48 @@ func (c *Client) Inspect(ctx context.Context, folderID string, limit int) (Inspe
 		pageQuery.Set("perpage", strconv.Itoa(limit))
 		encodedPageQuery := pageQuery.Encode()
 
+		recordDetail404 := func(err error) {
+			if entry.Error == "" {
+				entry.Error = err.Error()
+			}
+		}
+
 		if needItems > 0 {
 			var needResp dbNeedResponse
 			if err := c.getJSON(ctx, "/rest/db/need?"+encodedPageQuery, &needResp); err != nil {
-				return InspectReport{}, err
+				if !isHTTPStatus(err, http.StatusNotFound) {
+					return InspectReport{}, err
+				}
+				recordDetail404(err)
+			} else {
+				entry.Progress = needResp.Progress
+				entry.Queued = needResp.Queued
+				entry.Rest = needResp.Rest
 			}
-			entry.Progress = needResp.Progress
-			entry.Queued = needResp.Queued
-			entry.Rest = needResp.Rest
 		}
 
 		if errCount > 0 {
 			var errResp folderErrorsResponse
 			if err := c.getJSON(ctx, "/rest/folder/errors?"+encodedPageQuery, &errResp); err != nil {
-				return InspectReport{}, err
+				if !isHTTPStatus(err, http.StatusNotFound) {
+					return InspectReport{}, err
+				}
+				recordDetail404(err)
+			} else {
+				entry.FileErrors = errResp.Errors
 			}
-			entry.FileErrors = errResp.Errors
 		}
 
 		if dbStatus.ReceiveOnlyTotalItems > 0 {
 			var changedResp dbLocalChangedResponse
 			if err := c.getJSON(ctx, "/rest/db/localchanged?"+encodedPageQuery, &changedResp); err != nil {
-				return InspectReport{}, err
+				if !isHTTPStatus(err, http.StatusNotFound) {
+					return InspectReport{}, err
+				}
+				recordDetail404(err)
+			} else {
+				entry.LocalChanged = changedResp.Files
 			}
-			entry.LocalChanged = changedResp.Files
 		}
 
 		report.Folders = append(report.Folders, entry)
@@ -601,7 +648,7 @@ func (c *Client) Rescan(ctx context.Context, folderID string, subpaths []string)
 }
 
 // Revert triggers /rest/db/revert for a receive or receive_encrypted folder after
-// pre-validating folder existence, active state, mode, and non-zero local changes.
+// pre-validating folder existence, active running state, mode, and non-zero local changes.
 // Returns (false, nil) without posting when there are no local changes to revert.
 func (c *Client) Revert(ctx context.Context, folderID string) (bool, error) {
 	folderID = strings.TrimSpace(folderID)
@@ -618,16 +665,16 @@ func (c *Client) Revert(ctx context.Context, folderID string) (bool, error) {
 			folderID, NormalizeFolderMode(folder.Type), config.FolderModeReceive, config.FolderModeReceiveEncrypted)
 	}
 
-	q := url.Values{}
-	q.Set("folder", folderID)
-	var dbStatus FolderDBStatus
-	if err := c.getJSON(ctx, "/rest/db/status?"+q.Encode(), &dbStatus); err != nil {
+	dbStatus, err := c.runningFolderDBStatus(ctx, folderID)
+	if err != nil {
 		return false, err
 	}
 	if dbStatus.ReceiveOnlyTotalItems == 0 {
 		return false, nil
 	}
 
+	q := url.Values{}
+	q.Set("folder", folderID)
 	if err := c.postEmpty(ctx, "/rest/db/revert?"+q.Encode()); err != nil {
 		return false, err
 	}
@@ -635,7 +682,7 @@ func (c *Client) Revert(ctx context.Context, folderID string) (bool, error) {
 }
 
 // Override triggers /rest/db/override for a send folder after pre-validating
-// folder existence, active state, and sendonly mode.
+// folder existence, active running state, and sendonly mode.
 func (c *Client) Override(ctx context.Context, folderID string) error {
 	folderID = strings.TrimSpace(folderID)
 	if folderID == "" {
@@ -651,9 +698,34 @@ func (c *Client) Override(ctx context.Context, folderID string) error {
 			folderID, NormalizeFolderMode(folder.Type), config.FolderModeSend)
 	}
 
+	if _, err := c.runningFolderDBStatus(ctx, folderID); err != nil {
+		return err
+	}
+
 	q := url.Values{}
 	q.Set("folder", folderID)
 	return c.postEmpty(ctx, "/rest/db/override?"+q.Encode())
+}
+
+// runningFolderDBStatus fetches /rest/db/status and refuses stopped or errored folders
+// so recovery actions do not silently succeed against non-running targets.
+func (c *Client) runningFolderDBStatus(ctx context.Context, folderID string) (FolderDBStatus, error) {
+	q := url.Values{}
+	q.Set("folder", folderID)
+	var dbStatus FolderDBStatus
+	if err := c.getJSON(ctx, "/rest/db/status?"+q.Encode(), &dbStatus); err != nil {
+		return FolderDBStatus{}, err
+	}
+	switch dbStatus.State {
+	case "", "paused", "unknown":
+		return FolderDBStatus{}, fmt.Errorf("folder %q is not running", folderID)
+	case "error":
+		if msg := strings.TrimSpace(dbStatus.Error); msg != "" {
+			return FolderDBStatus{}, fmt.Errorf("folder %q is in error state: %s", folderID, msg)
+		}
+		return FolderDBStatus{}, fmt.Errorf("folder %q is in error state", folderID)
+	}
+	return dbStatus, nil
 }
 
 // lookupActiveFolder pre-validates folder existence and paused state via /rest/config/folders
@@ -778,6 +850,22 @@ func ScanConflicts(targets []FolderTarget) (ConflictReport, error) {
 	return report, nil
 }
 
+type httpStatusError struct {
+	method     string
+	path       string
+	statusCode int
+	body       string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("%s %s returned HTTP %d: %s", e.method, e.path, e.statusCode, e.body)
+}
+
+func isHTTPStatus(err error, code int) bool {
+	statusErr, ok := errors.AsType[*httpStatusError](err)
+	return ok && statusErr.statusCode == code
+}
+
 func (c *Client) getJSON(ctx context.Context, path string, dst any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost"+path, nil)
 	if err != nil {
@@ -793,7 +881,12 @@ func (c *Client) getJSON(ctx context.Context, path string, dst any) error {
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("GET %s returned HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))
+		return &httpStatusError{
+			method:     http.MethodGet,
+			path:       path,
+			statusCode: resp.StatusCode,
+			body:       strings.TrimSpace(string(body)),
+		}
 	}
 	if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
 		return fmt.Errorf("decode response from %s: %w", path, err)
@@ -815,7 +908,12 @@ func (c *Client) postEmpty(ctx context.Context, endpoint string) error {
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("POST %s returned HTTP %d: %s", endpoint, resp.StatusCode, strings.TrimSpace(string(body)))
+		return &httpStatusError{
+			method:     http.MethodPost,
+			path:       endpoint,
+			statusCode: resp.StatusCode,
+			body:       strings.TrimSpace(string(body)),
+		}
 	}
 	return nil
 }
