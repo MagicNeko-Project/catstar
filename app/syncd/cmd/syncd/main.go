@@ -161,32 +161,10 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 		commonName = identity.RelayCommonName
 	}
 
-	targetDir, err := expandCLIPath(dirFlag)
+	targetDir, errCode, err := resolveIdentityDir(dirFlag, configPath, isRelay)
 	if err != nil {
-		fmt.Fprintf(stderr, "invalid --dir path: %v\n", err)
-		return 2
-	}
-	if targetDir == "" {
-		resolvedCfg, err := resolveConfigPath(configPath, isRelay)
-		if err != nil {
-			fmt.Fprintf(stderr, "resolve config path: %v\n", err)
-			return 2
-		}
-		if isRelay {
-			cfg, err := config.LoadRelay(resolvedCfg)
-			if err != nil {
-				fmt.Fprintf(stderr, "load relay config: %v\n", err)
-				return 1
-			}
-			targetDir = cfg.KeysDir
-		} else {
-			cfg, err := config.Load(resolvedCfg)
-			if err != nil {
-				fmt.Fprintf(stderr, "load config: %v\n", err)
-				return 1
-			}
-			targetDir = cfg.Identity
-		}
+		fmt.Fprintf(stderr, "%v\n", err)
+		return errCode
 	}
 
 	id, created, err := identity.EnsureIdentity(targetDir, commonName)
@@ -223,32 +201,10 @@ func cmdID(args []string, isRelay bool, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	targetDir, err := expandCLIPath(dirFlag)
+	targetDir, errCode, err := resolveIdentityDir(dirFlag, configPath, isRelay)
 	if err != nil {
-		fmt.Fprintf(stderr, "invalid --dir path: %v\n", err)
-		return 2
-	}
-	if targetDir == "" {
-		resolvedCfg, err := resolveConfigPath(configPath, isRelay)
-		if err != nil {
-			fmt.Fprintf(stderr, "resolve config path: %v\n", err)
-			return 2
-		}
-		if isRelay {
-			cfg, err := config.LoadRelay(resolvedCfg)
-			if err != nil {
-				fmt.Fprintf(stderr, "load relay config: %v\n", err)
-				return 1
-			}
-			targetDir = cfg.KeysDir
-		} else {
-			cfg, err := config.Load(resolvedCfg)
-			if err != nil {
-				fmt.Fprintf(stderr, "load config: %v\n", err)
-				return 1
-			}
-			targetDir = cfg.Identity
-		}
+		fmt.Fprintf(stderr, "%v\n", err)
+		return errCode
 	}
 
 	id, err := identity.LoadDeviceIDFromCert(filepath.Join(targetDir, identity.CertFilename))
@@ -929,6 +885,61 @@ func resolveConfigPathWith(flagValue, envValue, userConfigDir, systemPath, filen
 		return userPath, nil
 	}
 	return systemPath, nil
+}
+
+func resolveIdentityDir(dirFlag, configPath string, isRelay bool) (string, int, error) {
+	targetDir, err := expandCLIPath(dirFlag)
+	if err != nil {
+		return "", 2, fmt.Errorf("invalid --dir path: %w", err)
+	}
+	if targetDir != "" {
+		return targetDir, 0, nil
+	}
+
+	envName := envNodeConfigPath
+	if isRelay {
+		envName = envRelayConfigPath
+	}
+	explicitConfig := strings.TrimSpace(configPath) != "" || strings.TrimSpace(os.Getenv(envName)) != ""
+
+	resolvedCfg, err := resolveConfigPath(configPath, isRelay)
+	if err != nil {
+		return "", 2, fmt.Errorf("resolve config path: %w", err)
+	}
+
+	if !explicitConfig {
+		_, statErr := os.Stat(resolvedCfg)
+		if errors.Is(statErr, os.ErrNotExist) {
+			if isRelay {
+				dir, defErr := config.DefaultRelayKeysDir()
+				if defErr != nil {
+					return "", 1, fmt.Errorf("resolve default relay keys_dir: %w", defErr)
+				}
+				return dir, 0, nil
+			}
+			dir, defErr := config.DefaultIdentityDir()
+			if defErr != nil {
+				return "", 1, fmt.Errorf("resolve default identity dir: %w", defErr)
+			}
+			return dir, 0, nil
+		}
+		if statErr != nil {
+			return "", 1, fmt.Errorf("stat config %q: %w", resolvedCfg, statErr)
+		}
+	}
+
+	if isRelay {
+		cfg, err := config.LoadRelay(resolvedCfg)
+		if err != nil {
+			return "", 1, fmt.Errorf("load relay config: %w", err)
+		}
+		return cfg.KeysDir, 0, nil
+	}
+	cfg, err := config.Load(resolvedCfg)
+	if err != nil {
+		return "", 1, fmt.Errorf("load config: %w", err)
+	}
+	return cfg.Identity, 0, nil
 }
 
 func pathExists(path string) bool {

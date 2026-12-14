@@ -259,6 +259,9 @@ func Parse(raw []byte) (Config, error) {
 	if err := expandNodePaths(&cfg); err != nil {
 		return Config{}, err
 	}
+	if err := populateDefaultNodeStateDirs(&cfg); err != nil {
+		return Config{}, err
+	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -282,6 +285,9 @@ func ParseRelay(raw []byte) (RelayConfig, error) {
 	}
 	applyRelayDefaults(&cfg)
 	if err := expandRelayPaths(&cfg); err != nil {
+		return RelayConfig{}, err
+	}
+	if err := populateDefaultRelayKeysDir(&cfg); err != nil {
 		return RelayConfig{}, err
 	}
 	if err := cfg.Validate(); err != nil {
@@ -474,6 +480,119 @@ func expandFieldPath(field, raw string) (string, error) {
 		return "", fmt.Errorf("%s: %w", field, err)
 	}
 	return expanded, nil
+}
+
+// DefaultIdentityDir returns the default persistent identity directory for a node.
+func DefaultIdentityDir() (string, error) {
+	base, err := defaultNodeStateDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, "identity"), nil
+}
+
+// DefaultDataDir returns the default persistent Syncthing data directory for a node.
+func DefaultDataDir() (string, error) {
+	base, err := defaultNodeStateDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, "data"), nil
+}
+
+// DefaultRelayKeysDir returns the default persistent keys directory for a private relay.
+func DefaultRelayKeysDir() (string, error) {
+	userCfgDir, _ := os.UserConfigDir()
+	homeDir, _ := os.UserHomeDir()
+	return resolveRelayKeysDir(
+		os.Getenv("STATE_DIRECTORY"),
+		os.Getenv("XDG_DATA_HOME"),
+		userCfgDir,
+		homeDir,
+		runtime.GOOS,
+		os.Geteuid() == 0,
+	)
+}
+
+func defaultNodeStateDir() (string, error) {
+	userCfgDir, _ := os.UserConfigDir()
+	homeDir, _ := os.UserHomeDir()
+	return resolveNodeStateDir(
+		os.Getenv("STATE_DIRECTORY"),
+		os.Getenv("XDG_DATA_HOME"),
+		userCfgDir,
+		homeDir,
+		runtime.GOOS,
+		os.Geteuid() == 0,
+	)
+}
+
+func populateDefaultNodeStateDirs(cfg *Config) error {
+	if cfg.Identity == "" {
+		dir, err := DefaultIdentityDir()
+		if err != nil {
+			return fmt.Errorf("identity: %w", err)
+		}
+		cfg.Identity = dir
+	}
+	if cfg.DataDir == "" {
+		dir, err := DefaultDataDir()
+		if err != nil {
+			return fmt.Errorf("data_dir: %w", err)
+		}
+		cfg.DataDir = dir
+	}
+	return nil
+}
+
+func populateDefaultRelayKeysDir(cfg *RelayConfig) error {
+	if cfg.KeysDir == "" {
+		dir, err := DefaultRelayKeysDir()
+		if err != nil {
+			return fmt.Errorf("keys_dir: %w", err)
+		}
+		cfg.KeysDir = dir
+	}
+	return nil
+}
+
+func resolveNodeStateDir(systemdStateDir, xdgDataHome, userConfigDir, homeDir, goos string, isRoot bool) (string, error) {
+	for _, entry := range filepath.SplitList(systemdStateDir) {
+		if trimmed := strings.TrimSpace(entry); trimmed != "" && filepath.IsAbs(trimmed) {
+			return filepath.Clean(trimmed), nil
+		}
+	}
+	if goos == "linux" && isRoot {
+		return filepath.Join("/var/lib", AppName), nil
+	}
+	if goos == "darwin" {
+		if trimmed := strings.TrimSpace(userConfigDir); trimmed != "" && filepath.IsAbs(trimmed) {
+			return filepath.Join(filepath.Clean(trimmed), AppName), nil
+		}
+	}
+	if trimmed := strings.TrimSpace(xdgDataHome); trimmed != "" && filepath.IsAbs(trimmed) {
+		return filepath.Join(filepath.Clean(trimmed), AppName), nil
+	}
+	if trimmed := strings.TrimSpace(homeDir); trimmed != "" && filepath.IsAbs(trimmed) {
+		return filepath.Join(filepath.Clean(trimmed), ".local", "share", AppName), nil
+	}
+	return "", errors.New("cannot determine default state directory; set path explicitly or configure HOME")
+}
+
+func resolveRelayKeysDir(systemdStateDir, xdgDataHome, userConfigDir, homeDir, goos string, isRoot bool) (string, error) {
+	for _, entry := range filepath.SplitList(systemdStateDir) {
+		if trimmed := strings.TrimSpace(entry); trimmed != "" && filepath.IsAbs(trimmed) {
+			return filepath.Join(filepath.Clean(trimmed), "keys"), nil
+		}
+	}
+	if goos == "linux" && isRoot {
+		return filepath.Join("/var/lib", AppName+"-relay", "keys"), nil
+	}
+	base, err := resolveNodeStateDir("", xdgDataHome, userConfigDir, homeDir, goos, isRoot)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, "relay-keys"), nil
 }
 
 // Validate checks all structural, addressing, reference, and security invariants of Config.

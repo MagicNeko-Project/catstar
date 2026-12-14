@@ -871,3 +871,164 @@ folders:
 		t.Fatalf("expected missing HOME error for tilde path, got %v", err)
 	}
 }
+
+func TestDefaultStateDirsResolution(t *testing.T) {
+	nodeCases := []struct {
+		name      string
+		systemd   string
+		xdgData   string
+		userCfg   string
+		home      string
+		goos      string
+		isRoot    bool
+		want      string
+		wantError bool
+	}{
+		{
+			name:    "systemd_state_directory_single",
+			systemd: "/var/lib/syncd/work",
+			home:    "/home/alice",
+			goos:    "linux",
+			want:    "/var/lib/syncd/work",
+		},
+		{
+			name:    "systemd_state_directory_colon_separated",
+			systemd: "relative:/var/lib/syncd/work:/var/lib/syncd/extra",
+			goos:    "linux",
+			want:    "/var/lib/syncd/work",
+		},
+		{
+			name:   "linux_root_uses_var_lib",
+			home:   "/root",
+			goos:   "linux",
+			isRoot: true,
+			want:   "/var/lib/syncd",
+		},
+		{
+			name:    "macos_user_uses_application_support",
+			userCfg: "/Users/alice/Library/Application Support",
+			home:    "/Users/alice",
+			goos:    "darwin",
+			want:    "/Users/alice/Library/Application Support/syncd",
+		},
+		{
+			name:    "macos_root_uses_user_config_dir",
+			userCfg: "/var/root/Library/Application Support",
+			home:    "/var/root",
+			goos:    "darwin",
+			isRoot:  true,
+			want:    "/var/root/Library/Application Support/syncd",
+		},
+		{
+			name:    "linux_user_prefers_xdg_data_home",
+			xdgData: "/home/alice/.xdg-data",
+			home:    "/home/alice",
+			goos:    "linux",
+			want:    "/home/alice/.xdg-data/syncd",
+		},
+		{
+			name:    "linux_user_ignores_relative_xdg_falls_back_to_home",
+			xdgData: "relative/data",
+			home:    "/home/alice",
+			goos:    "linux",
+			want:    "/home/alice/.local/share/syncd",
+		},
+		{
+			name:      "non_root_missing_all_returns_error",
+			goos:      "linux",
+			wantError: true,
+		},
+	}
+
+	for _, tc := range nodeCases {
+		t.Run("node_"+tc.name, func(t *testing.T) {
+			got, err := resolveNodeStateDir(tc.systemd, tc.xdgData, tc.userCfg, tc.home, tc.goos, tc.isRoot)
+			if tc.wantError {
+				if err == nil {
+					t.Fatalf("expected error, got %q", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("resolveNodeStateDir() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	relayCases := []struct {
+		name    string
+		systemd string
+		xdgData string
+		userCfg string
+		home    string
+		goos    string
+		isRoot  bool
+		want    string
+	}{
+		{
+			name:    "systemd_relay_state_dir",
+			systemd: "/var/lib/syncd-relay/primary",
+			goos:    "linux",
+			want:    "/var/lib/syncd-relay/primary/keys",
+		},
+		{
+			name:   "linux_root_relay_keys",
+			goos:   "linux",
+			isRoot: true,
+			want:   "/var/lib/syncd-relay/keys",
+		},
+		{
+			name: "linux_user_relay_keys_disjoint",
+			home: "/home/alice",
+			goos: "linux",
+			want: "/home/alice/.local/share/syncd/relay-keys",
+		},
+		{
+			name:    "macos_user_relay_keys",
+			userCfg: "/Users/alice/Library/Application Support",
+			home:    "/Users/alice",
+			goos:    "darwin",
+			want:    "/Users/alice/Library/Application Support/syncd/relay-keys",
+		},
+	}
+
+	for _, tc := range relayCases {
+		t.Run("relay_"+tc.name, func(t *testing.T) {
+			got, err := resolveRelayKeysDir(tc.systemd, tc.xdgData, tc.userCfg, tc.home, tc.goos, tc.isRoot)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("resolveRelayKeysDir() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	// Minimal YAML omitting identity/data_dir and keys_dir populates defaults cleanly.
+	stateRoot := filepath.Join(t.TempDir(), "state")
+	t.Setenv("STATE_DIRECTORY", stateRoot)
+
+	cfg, err := Parse([]byte("name: laptop\n"))
+	if err != nil {
+		t.Fatalf("Parse minimal YAML with defaults failed: %v", err)
+	}
+	if cfg.Identity != filepath.Join(stateRoot, "identity") || cfg.DataDir != filepath.Join(stateRoot, "data") {
+		t.Fatalf("unexpected default node dirs: identity=%q data_dir=%q", cfg.Identity, cfg.DataDir)
+	}
+
+	// Explicit identity colliding with defaulted data_dir is still caught.
+	if _, err := Parse([]byte("identity: " + filepath.Join(stateRoot, "data") + "\n")); err == nil || !strings.Contains(err.Error(), "distinct directories") {
+		t.Fatalf("expected identity/default data_dir collision error, got %v", err)
+	}
+
+	relayCfg, err := ParseRelay([]byte("listen: :22067\n"))
+	if err != nil {
+		t.Fatalf("ParseRelay minimal YAML with defaults failed: %v", err)
+	}
+	if relayCfg.KeysDir != filepath.Join(stateRoot, "keys") {
+		t.Fatalf("unexpected default relay keys_dir: %q", relayCfg.KeysDir)
+	}
+}

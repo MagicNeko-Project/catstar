@@ -52,6 +52,8 @@ All config-reading subcommands accept `-c` / `--config` and fall back to `$SYNCD
 
 Runtime directory precedence: `runtime_dir` in YAML > `$RUNTIME_DIRECTORY/runtime` > `$XDG_RUNTIME_DIR/syncd/runtime` > `/run/syncd/runtime` (Linux root) > `os.UserCacheDir()/syncd/runtime` (macOS and non-root fallback) > `/run/syncd/runtime`. When running `syncd run` directly outside systemd on macOS or without a tmpfs runtime directory, `0600` files in `runtime_dir` remain on disk after `syncthing` exits.
 
+State directory defaults when `identity`, `data_dir`, or `keys_dir` are omitted (also used by zero-flag `syncd init`, `syncd id`, and `syncd relay-id` before a config file exists): `$STATE_DIRECTORY` > `/var/lib/syncd` (Linux root; `/var/lib/syncd-relay/keys` for relays) > `~/Library/Application Support/syncd` (macOS) > `$XDG_DATA_HOME/syncd` or `~/.local/share/syncd` (Linux user), storing node state in `identity/` and `data/` and non-root relay keys in `relay-keys/` (`keys/` under `$STATE_DIRECTORY`). Multi-instance systemd template configs (`syncd@<instance>.service`) should continue setting `identity`, `data_dir`, and `keys_dir` explicitly so administrative commands run outside systemd resolve the same directories.
+
 ## Deployment (systemd)
 
 ```bash

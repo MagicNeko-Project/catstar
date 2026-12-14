@@ -734,3 +734,107 @@ func TestRunDryRunAndDuplicateRunPreserveLiveDaemonFiles(t *testing.T) {
 		t.Fatalf("syncd run after SIGKILL lock release failed: %v\n%s", err, string(out))
 	}
 }
+
+func TestZeroConfigInitAndIDBootstrap(t *testing.T) {
+	home := t.TempDir()
+	stateRoot := filepath.Join(home, "state")
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
+	t.Setenv("STATE_DIRECTORY", stateRoot)
+	t.Setenv(envNodeConfigPath, "")
+	t.Setenv(envRelayConfigPath, "")
+
+	// Zero-flag node init -> id works before any YAML exists (skip live no-config test only if host /etc/syncd/config.yaml exists).
+	if _, err := os.Stat(defaultNodeConfigPath); os.IsNotExist(err) {
+		var stdout, stderr bytes.Buffer
+		if code := runCLI([]string{"init"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("zero-flag init failed (code %d): %s", code, stderr.String())
+		}
+		nodeID := strings.TrimSpace(stdout.String())
+		if _, err := identity.ParseDeviceID(nodeID); err != nil {
+			t.Fatalf("invalid device ID from zero-flag init: %v", err)
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI([]string{"id"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("zero-flag id failed (code %d): %s", code, stderr.String())
+		}
+		if got := strings.TrimSpace(stdout.String()); got != nodeID {
+			t.Fatalf("zero-flag id = %q, want %q", got, nodeID)
+		}
+
+		// Writing a minimal YAML omitting identity/data_dir uses the same bootstrapped identity.
+		minimalCfg := filepath.Join(home, "minimal.yaml")
+		if err := os.WriteFile(minimalCfg, []byte("name: laptop\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI([]string{"render", "-c", minimalCfg}, &stdout, &stderr); code != 0 {
+			t.Fatalf("render minimal YAML failed (code %d): %s", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), nodeID) {
+			t.Fatalf("rendered XML missing bootstrapped Device ID %s:\n%s", nodeID, stdout.String())
+		}
+	}
+
+	// Zero-flag relay init --relay -> relay-id works before any relay YAML exists.
+	if _, err := os.Stat(defaultRelayConfigPath); os.IsNotExist(err) {
+		var stdout, stderr bytes.Buffer
+		if code := runCLI([]string{"init", "--relay"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("zero-flag init --relay failed (code %d): %s", code, stderr.String())
+		}
+		relayID := strings.TrimSpace(stdout.String())
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI([]string{"relay-id"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("zero-flag relay-id failed (code %d): %s", code, stderr.String())
+		}
+		if got := strings.TrimSpace(stdout.String()); got != relayID {
+			t.Fatalf("zero-flag relay-id = %q, want %q", got, relayID)
+		}
+	}
+
+	// Corrupt auto-discovered user YAML must fail loudly on zero-flag init/id rather than falling back silently.
+	if os.Geteuid() != 0 {
+		userCfgDir, err := os.UserConfigDir()
+		if err != nil {
+			t.Fatalf("UserConfigDir: %v", err)
+		}
+		corruptCfg := filepath.Join(userCfgDir, "syncd", "config.yaml")
+		if err := os.MkdirAll(filepath.Dir(corruptCfg), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(corruptCfg, []byte("unknown_key: true\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		if code := runCLI([]string{"init"}, &stdout, &stderr); code != 1 {
+			t.Fatalf("zero-flag init with corrupt auto-discovered YAML got code %d, want 1", code)
+		}
+		_ = os.Remove(corruptCfg)
+	}
+
+	// Explicit nonexistent -c or SYNCD_CONFIG / SYNCD_RELAY_CONFIG must still fail loudly instead of falling back.
+	var stdout, stderr bytes.Buffer
+	if code := runCLI([]string{"init", "-c", filepath.Join(home, "missing.yaml")}, &stdout, &stderr); code != 1 {
+		t.Fatalf("init with explicit missing -c got code %d, want 1", code)
+	}
+	if code := runCLI([]string{"init", "--relay", "-c", filepath.Join(home, "missing-relay.yaml")}, &stdout, &stderr); code != 1 {
+		t.Fatalf("init --relay with explicit missing -c got code %d, want 1", code)
+	}
+	t.Setenv(envNodeConfigPath, filepath.Join(home, "missing-env.yaml"))
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"init"}, &stdout, &stderr); code != 1 {
+		t.Fatalf("init with explicit missing SYNCD_CONFIG got code %d, want 1", code)
+	}
+	t.Setenv(envRelayConfigPath, filepath.Join(home, "missing-relay-env.yaml"))
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"relay-id"}, &stdout, &stderr); code != 1 {
+		t.Fatalf("relay-id with explicit missing SYNCD_RELAY_CONFIG got code %d, want 1", code)
+	}
+}
