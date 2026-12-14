@@ -4,7 +4,7 @@ Stateless declarative compiler and `execve` launcher for hardened, private Synct
 
 ## Architecture
 
-Every YAML configuration is a single-service document tagged with a required top-level discriminator: `kind: node` or `kind: relay`. Core commands (`init`, `id`, `validate`, `run`) dispatch automatically from `kind:`, while node-only commands (`render`, `init-folders`, `status`, `peers`, `conflicts`, `rescan`) fail fast on `kind: relay` files.
+Every YAML configuration is a single-service document tagged with a required top-level discriminator: `kind: node` or `kind: relay`. Core commands (`init`, `id`, `validate`, `run`) dispatch automatically from `kind:`, while node-only commands (`render`, `init-folders`, `status`, `peers`, `inspect`, `conflicts`, `rescan`) fail fast on `kind: relay` files.
 
 - **Hardened Syncthing node (`kind: node`):**
   - Treats Syncthing's `config.xml` strictly as an ephemeral build artifact. At startup `syncd run` validates the read-only YAML, derives the local Device ID from persistent `identity/cert.pem`, resolves secret files (`token_file`, `password_file`), compiles a locked-down `config.xml` into tmpfs (`runtime_dir`), reconciles managed `.stignore` files on mounted folders, and replaces itself with `syncthing serve` via `execve(2)`.
@@ -46,6 +46,7 @@ All config-reading subcommands accept `-c` / `--config` and fall back to `$SYNCD
 | `syncd init-folders [-c <yaml>]` | Explicitly create missing folder directories and `.stfolder` markers (`kind: node`) |
 | `syncd status [-c <yaml> \| --socket <path>] [--watch] [--interval 2s] [--json]` | Inspect live node and folder sync status (`kind: node`) |
 | `syncd peers [-c <yaml> \| --socket <path>] [--json]` | Inspect live peer connection and sync completion status (`kind: node`) |
+| `syncd inspect [-c <yaml> \| --socket <path>] [--folder <id>] [--limit 50] [--json]` | Inspect needed files, per-file errors, and receive-only local changes (`kind: node`) |
 | `syncd conflicts [-c <yaml> \| --socket <path>] [--json]` | Scan mounted folders for `*.sync-conflict-*` files (`kind: node`) |
 | `syncd rescan [-c <yaml> \| --socket <path>] [--folder <id>] [sub...]` | Trigger folder rescan via control socket (`kind: node`) |
 | `syncd version` | Print version and build metadata |

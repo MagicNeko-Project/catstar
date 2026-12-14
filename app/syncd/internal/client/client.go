@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,7 @@ const (
 	defaultHTTPTimeout           = 15 * time.Second
 	conflictMarker               = ".sync-conflict-"
 	maxPeerCompletionConcurrency = 8
+	DefaultInspectLimit          = 50
 )
 
 // Client queries a running Syncthing instance over its local Unix control socket.
@@ -230,6 +232,62 @@ type ConflictReport struct {
 	Skipped   []SkippedFolder `json:"skipped,omitempty"`
 }
 
+// NeedItem describes one needed or locally changed file entry returned by Syncthing's DB API.
+type NeedItem struct {
+	Name    string `json:"name"`
+	Type    string `json:"type"`
+	Size    int64  `json:"size"`
+	Deleted bool   `json:"deleted"`
+}
+
+// FolderFileError describes a per-file sync failure from /rest/folder/errors.
+type FolderFileError struct {
+	Path  string `json:"path"`
+	Error string `json:"error"`
+}
+
+// FolderInspect holds live diagnostic details for a single folder.
+type FolderInspect struct {
+	ID                      string            `json:"id"`
+	Label                   string            `json:"label,omitempty"`
+	Path                    string            `json:"path,omitempty"`
+	Mode                    string            `json:"mode,omitempty"`
+	State                   string            `json:"state"`
+	Paused                  bool              `json:"paused,omitempty"`
+	Error                   string            `json:"error,omitempty"`
+	NeedTotalItems          int64             `json:"need_total_items"`
+	NeedBytes               int64             `json:"need_bytes"`
+	Errors                  int64             `json:"errors"`
+	ReceiveOnlyTotalItems   int64             `json:"receive_only_total_items,omitempty"`
+	ReceiveOnlyChangedBytes int64             `json:"receive_only_changed_bytes,omitempty"`
+	Progress                []NeedItem        `json:"progress,omitempty"`
+	Queued                  []NeedItem        `json:"queued,omitempty"`
+	Rest                    []NeedItem        `json:"rest,omitempty"`
+	FileErrors              []FolderFileError `json:"file_errors,omitempty"`
+	LocalChanged            []NeedItem        `json:"local_changed,omitempty"`
+}
+
+// InspectReport aggregates per-folder diagnostic details bounded by Limit.
+type InspectReport struct {
+	Limit   int             `json:"limit"`
+	Folders []FolderInspect `json:"folders"`
+}
+
+type dbNeedResponse struct {
+	Progress []NeedItem `json:"progress"`
+	Queued   []NeedItem `json:"queued"`
+	Rest     []NeedItem `json:"rest"`
+}
+
+type folderErrorsResponse struct {
+	Folder string            `json:"folder"`
+	Errors []FolderFileError `json:"errors"`
+}
+
+type dbLocalChangedResponse struct {
+	Files []NeedItem `json:"files"`
+}
+
 // Status fetches system status, version, connection totals, and per-folder DB status.
 func (c *Client) Status(ctx context.Context) (StatusReport, error) {
 	var sys SystemStatus
@@ -410,6 +468,116 @@ func (c *Client) FolderTargets(ctx context.Context) ([]FolderTarget, error) {
 		return strings.Compare(a.ID, b.ID)
 	})
 	return targets, nil
+}
+
+// Inspect queries folder status and selectively fetches needed files, per-file errors,
+// and receive-only local changes only for folders with non-zero counts.
+func (c *Client) Inspect(ctx context.Context, folderID string, limit int) (InspectReport, error) {
+	if limit <= 0 {
+		return InspectReport{}, errors.New("inspect limit must be greater than zero")
+	}
+	folderID = strings.TrimSpace(folderID)
+
+	var cfgFolders []FolderConfigSummary
+	if err := c.getJSON(ctx, "/rest/config/folders", &cfgFolders); err != nil {
+		return InspectReport{}, err
+	}
+	slices.SortFunc(cfgFolders, func(a, b FolderConfigSummary) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+
+	selected := cfgFolders
+	if folderID != "" {
+		selected = nil
+		for _, f := range cfgFolders {
+			if f.ID == folderID {
+				selected = []FolderConfigSummary{f}
+				break
+			}
+		}
+		if len(selected) == 0 {
+			return InspectReport{}, fmt.Errorf("folder %q not found", folderID)
+		}
+	}
+
+	report := InspectReport{
+		Limit:   limit,
+		Folders: make([]FolderInspect, 0, len(selected)),
+	}
+
+	for _, f := range selected {
+		entry := FolderInspect{
+			ID:     f.ID,
+			Label:  f.Label,
+			Path:   f.Path,
+			Mode:   NormalizeFolderMode(f.Type),
+			Paused: f.Paused,
+		}
+		if f.Paused {
+			entry.State = "paused"
+			report.Folders = append(report.Folders, entry)
+			continue
+		}
+
+		var dbStatus FolderDBStatus
+		statusQuery := url.Values{}
+		statusQuery.Set("folder", f.ID)
+		if err := c.getJSON(ctx, "/rest/db/status?"+statusQuery.Encode(), &dbStatus); err != nil {
+			if ctx.Err() != nil {
+				return InspectReport{}, ctx.Err()
+			}
+			entry.State = "error"
+			entry.Error = err.Error()
+			report.Folders = append(report.Folders, entry)
+			continue
+		}
+
+		needItems := max(dbStatus.NeedTotalItems, dbStatus.NeedFiles)
+		errCount := max(dbStatus.Errors, dbStatus.PullErrors)
+		entry.State = dbStatus.State
+		entry.Error = dbStatus.Error
+		entry.NeedTotalItems = needItems
+		entry.NeedBytes = dbStatus.NeedBytes
+		entry.Errors = errCount
+		entry.ReceiveOnlyTotalItems = dbStatus.ReceiveOnlyTotalItems
+		entry.ReceiveOnlyChangedBytes = dbStatus.ReceiveOnlyChangedBytes
+
+		pageQuery := url.Values{}
+		pageQuery.Set("folder", f.ID)
+		pageQuery.Set("page", "1")
+		pageQuery.Set("perpage", strconv.Itoa(limit))
+		encodedPageQuery := pageQuery.Encode()
+
+		if needItems > 0 {
+			var needResp dbNeedResponse
+			if err := c.getJSON(ctx, "/rest/db/need?"+encodedPageQuery, &needResp); err != nil {
+				return InspectReport{}, err
+			}
+			entry.Progress = needResp.Progress
+			entry.Queued = needResp.Queued
+			entry.Rest = needResp.Rest
+		}
+
+		if errCount > 0 {
+			var errResp folderErrorsResponse
+			if err := c.getJSON(ctx, "/rest/folder/errors?"+encodedPageQuery, &errResp); err != nil {
+				return InspectReport{}, err
+			}
+			entry.FileErrors = errResp.Errors
+		}
+
+		if dbStatus.ReceiveOnlyTotalItems > 0 {
+			var changedResp dbLocalChangedResponse
+			if err := c.getJSON(ctx, "/rest/db/localchanged?"+encodedPageQuery, &changedResp); err != nil {
+				return InspectReport{}, err
+			}
+			entry.LocalChanged = changedResp.Files
+		}
+
+		report.Folders = append(report.Folders, entry)
+	}
+
+	return report, nil
 }
 
 // Rescan triggers a scan on one folder (optionally scoped to subpaths) or all folders

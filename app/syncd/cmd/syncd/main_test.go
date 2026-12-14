@@ -265,6 +265,7 @@ binary: ` + fakeRelay + `
 		{"init-folders", "-c", relayCfgPath},
 		{"status", "-c", relayCfgPath},
 		{"peers", "-c", relayCfgPath},
+		{"inspect", "-c", relayCfgPath},
 		{"conflicts", "-c", relayCfgPath},
 		{"rescan", "-c", relayCfgPath},
 	} {
@@ -1353,5 +1354,127 @@ func TestFormatPeerSyncAndPeersCLIOutput(t *testing.T) {
 	}
 	if len(gotPeers) != 2 || gotPeers[0].Name != "backup" || gotPeers[0].NeedDeletes != 1 || gotPeers[1].Completion != 100 {
 		t.Fatalf("unexpected peers json: %+v", gotPeers)
+	}
+}
+
+func TestCLIInspectSubcommand(t *testing.T) {
+	socketPath := shortSocketPath(t)
+	const apiKey = "inspect-cli-key"
+	if err := os.WriteFile(config.APIKeyPath(socketPath), []byte(apiKey+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/rest/config/folders", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]client.FolderConfigSummary{
+			{ID: "clean", Path: "/srv/clean", Type: "sendreceive"},
+			{ID: "mirror", Path: "/srv/mirror", Type: "receiveonly"},
+		})
+	})
+	mux.HandleFunc("/rest/db/status", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("folder") == "clean" {
+			_ = json.NewEncoder(w).Encode(client.FolderDBStatus{State: "idle"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(client.FolderDBStatus{
+			State:                   "syncing",
+			NeedTotalItems:          4,
+			NeedBytes:               4096,
+			Errors:                  2,
+			ReceiveOnlyTotalItems:   3,
+			ReceiveOnlyChangedBytes: 512,
+		})
+	})
+	mux.HandleFunc("/rest/db/need", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"progress": []client.NeedItem{{Name: "video.mp4", Type: "FILE", Size: 2048}},
+			"queued":   []client.NeedItem{{Name: "subdir", Type: "DIRECTORY"}},
+			"rest":     []client.NeedItem{{Name: "gone.txt", Type: "FILE", Deleted: true}},
+		})
+	})
+	mux.HandleFunc("/rest/folder/errors", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"folder": "mirror",
+			"errors": []client.FolderFileError{{Path: "ro.dat", Error: "read-only file system"}},
+		})
+	})
+	mux.HandleFunc("/rest/db/localchanged", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"files": []client.NeedItem{
+				{Name: "drift.txt", Type: "FILE", Size: 512},
+				{Name: "deleted.txt", Type: "FILE", Deleted: true},
+			},
+		})
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = ln.Close()
+	})
+
+	// 1. Default text output shows findings and truncation notices.
+	var stdout, stderr bytes.Buffer
+	if code := runCLI([]string{"inspect", "--socket", socketPath, "--limit", "10"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("inspect failed (code %d): %s", code, stderr.String())
+	}
+	out := stdout.String()
+	for _, want := range []string{
+		"Folder mirror (receive, syncing)",
+		"[syncing]", "video.mp4",
+		"[queued]", "subdir",
+		"[pending]", "delete", "gone.txt",
+		"... and 1 more (use --limit to show more)",
+		"ro.dat: read-only file system",
+		"[changed]", "drift.txt",
+		"[deleted]", "deleted.txt",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("inspect output missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "Folder clean") {
+		t.Fatalf("default inspect should omit healthy folders:\n%s", out)
+	}
+
+	// 2. Scoped --folder clean shows clean folder summary.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"inspect", "--socket", socketPath, "--folder", "clean"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("inspect --folder clean failed (code %d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Folder clean (sync, idle)") || !strings.Contains(stdout.String(), "No needed items, errors, or local changes.") {
+		t.Fatalf("unexpected inspect --folder clean output:\n%s", stdout.String())
+	}
+
+	// 3. JSON output contains full structured report.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"inspect", "--socket", socketPath, "--json"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("inspect --json failed (code %d): %s", code, stderr.String())
+	}
+	var report client.InspectReport
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatalf("decode inspect json: %v", err)
+	}
+	if report.Limit != client.DefaultInspectLimit || len(report.Folders) != 2 || len(report.Folders[1].FileErrors) != 1 {
+		t.Fatalf("unexpected inspect json report: %+v", report)
+	}
+
+	// 4. Invalid --limit and unexpected positional args return exit 2.
+	for _, bad := range [][]string{
+		{"inspect", "--socket", socketPath, "--limit", "0"},
+		{"inspect", "--socket", socketPath, "--limit", "-5"},
+		{"inspect", "--socket", socketPath, "extra-arg"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI(bad, &stdout, &stderr); code != 2 {
+			t.Fatalf("inspect %v got code %d, want 2 (stderr=%q)", bad, code, stderr.String())
+		}
 	}
 }

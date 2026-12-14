@@ -98,6 +98,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return cmdStatus(args[1:], stdout, stderr)
 	case "peers":
 		return cmdPeers(args[1:], stdout, stderr)
+	case "inspect":
+		return cmdInspect(args[1:], stdout, stderr)
 	case "conflicts":
 		return cmdConflicts(args[1:], stdout, stderr)
 	case "rescan":
@@ -129,7 +131,8 @@ Node Commands (kind: node):
   render         Compile and print hardened Syncthing config.xml (secrets redacted by default)
   init-folders   Explicitly create missing folder directories and .stfolder markers
   status         Inspect live node and folder status via control socket
-  peers          Inspect peer connection status via control socket
+  peers          Inspect peer connection and sync status via control socket
+  inspect        Inspect needed files, sync errors, and local receive-only changes
   conflicts      Scan mounted folders for Syncthing conflict copies
   rescan         Trigger a folder rescan via control socket
 
@@ -798,6 +801,174 @@ func cmdPeers(args []string, stdout, stderr io.Writer) int {
 	}
 	_ = tw.Flush()
 	return 0
+}
+
+func cmdInspect(args []string, stdout, stderr io.Writer) int {
+	var (
+		configPath string
+		socketFlag string
+		folderID   string
+		limit      int
+		asJSON     bool
+	)
+	fs := pflag.NewFlagSet("inspect", pflag.ContinueOnError)
+	fs.StringVarP(&configPath, "config", "c", "", "Path to node YAML configuration file")
+	fs.StringVar(&socketFlag, "socket", "", "Control Unix socket path (overrides --config)")
+	fs.StringVar(&folderID, "folder", "", "Folder ID to inspect (omit to inspect all folders)")
+	fs.IntVar(&limit, "limit", client.DefaultInspectLimit, "Maximum items to display per diagnostic section")
+	fs.BoolVar(&asJSON, "json", false, "Output inspection report as JSON")
+	if code, ok := parseSubcommandFlags(fs, args, stdout, stderr); !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected positional arguments: %v\n", fs.Args())
+		return 2
+	}
+	if limit <= 0 {
+		fmt.Fprintf(stderr, "invalid --limit %d: must be greater than zero\n", limit)
+		return 2
+	}
+
+	c, errCode, err := openControlClient(configPath, socketFlag, "inspect")
+	if err != nil {
+		fmt.Fprintf(stderr, "control client: %v\n", err)
+		return errCode
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	report, err := c.Inspect(ctx, folderID, limit)
+	if err != nil {
+		fmt.Fprintf(stderr, "inspect failed: %v\n", err)
+		return 1
+	}
+
+	if asJSON {
+		return writeJSON(stdout, stderr, report)
+	}
+
+	renderInspectText(stdout, report, strings.TrimSpace(folderID) != "")
+	return 0
+}
+
+func renderInspectText(w io.Writer, report client.InspectReport, singleFolder bool) {
+	if len(report.Folders) == 0 {
+		fmt.Fprintln(w, "No folders configured.")
+		return
+	}
+
+	printed := 0
+	for _, f := range report.Folders {
+		hasFindings := folderInspectHasFindings(f)
+		if !singleFolder && !hasFindings {
+			continue
+		}
+		if printed > 0 {
+			fmt.Fprintln(w)
+		}
+		printed++
+
+		mode := f.Mode
+		if mode == "" {
+			mode = "-"
+		}
+		fmt.Fprintf(w, "Folder %s (%s, %s)\n", f.ID, mode, f.State)
+		if !hasFindings {
+			if f.Paused {
+				fmt.Fprintln(w, "  Folder is paused.")
+			} else {
+				fmt.Fprintln(w, "  No needed items, errors, or local changes.")
+			}
+			continue
+		}
+
+		if f.Error != "" {
+			fmt.Fprintf(w, "  Folder error: %s\n", f.Error)
+		}
+
+		needShown := len(f.Progress) + len(f.Queued) + len(f.Rest)
+		if f.NeedTotalItems > 0 || needShown > 0 {
+			fmt.Fprintf(w, "  Needed (%s):\n", formatItemsWithBytes(f.NeedTotalItems, f.NeedBytes))
+			tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+			for _, item := range f.Progress {
+				fmt.Fprintf(tw, "    [syncing]\t%s\t%s\n", formatNeedItemDetail(item), item.Name)
+			}
+			for _, item := range f.Queued {
+				fmt.Fprintf(tw, "    [queued]\t%s\t%s\n", formatNeedItemDetail(item), item.Name)
+			}
+			for _, item := range f.Rest {
+				fmt.Fprintf(tw, "    [pending]\t%s\t%s\n", formatNeedItemDetail(item), item.Name)
+			}
+			_ = tw.Flush()
+			if f.NeedTotalItems > int64(needShown) {
+				fmt.Fprintf(w, "    ... and %d more (use --limit to show more)\n", f.NeedTotalItems-int64(needShown))
+			}
+		}
+
+		if f.Errors > 0 || len(f.FileErrors) > 0 {
+			fmt.Fprintf(w, "  Errors (%d):\n", max(f.Errors, int64(len(f.FileErrors))))
+			for _, fe := range f.FileErrors {
+				fmt.Fprintf(w, "    %s: %s\n", fe.Path, fe.Error)
+			}
+			if f.Errors > int64(len(f.FileErrors)) {
+				fmt.Fprintf(w, "    ... and %d more (use --limit to show more)\n", f.Errors-int64(len(f.FileErrors)))
+			}
+		}
+
+		if f.ReceiveOnlyTotalItems > 0 || len(f.LocalChanged) > 0 {
+			fmt.Fprintf(w, "  Local changes (%s):\n", formatItemsWithBytes(f.ReceiveOnlyTotalItems, f.ReceiveOnlyChangedBytes))
+			tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+			for _, item := range f.LocalChanged {
+				tag := "[changed]"
+				if item.Deleted {
+					tag = "[deleted]"
+				}
+				fmt.Fprintf(tw, "    %s\t%s\t%s\n", tag, formatNeedItemDetail(item), item.Name)
+			}
+			_ = tw.Flush()
+			if f.ReceiveOnlyTotalItems > int64(len(f.LocalChanged)) {
+				fmt.Fprintf(w, "    ... and %d more (use --limit to show more)\n", f.ReceiveOnlyTotalItems-int64(len(f.LocalChanged)))
+			}
+		}
+	}
+
+	if printed == 0 {
+		fmt.Fprintln(w, "All folders healthy (no needed items, errors, or local changes).")
+	}
+}
+
+func folderInspectHasFindings(f client.FolderInspect) bool {
+	return f.Error != "" ||
+		f.NeedTotalItems > 0 ||
+		f.Errors > 0 ||
+		f.ReceiveOnlyTotalItems > 0 ||
+		len(f.Progress) > 0 ||
+		len(f.Queued) > 0 ||
+		len(f.Rest) > 0 ||
+		len(f.FileErrors) > 0 ||
+		len(f.LocalChanged) > 0
+}
+
+func formatItemsWithBytes(items, nBytes int64) string {
+	if nBytes > 0 {
+		return fmt.Sprintf("%s, %s", formatItemCount(items), formatBytes(nBytes))
+	}
+	return formatItemCount(items)
+}
+
+func formatNeedItemDetail(item client.NeedItem) string {
+	if item.Deleted {
+		return "delete"
+	}
+	switch item.Type {
+	case "DIRECTORY":
+		return "dir"
+	case "SYMLINK", "SYMLINK_FILE", "SYMLINK_DIRECTORY", "SYMLINK_UNKNOWN":
+		return "symlink"
+	default:
+		return formatBytes(item.Size)
+	}
 }
 
 func cmdConflicts(args []string, stdout, stderr io.Writer) int {

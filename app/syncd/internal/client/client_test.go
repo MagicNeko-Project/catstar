@@ -344,3 +344,111 @@ func TestClientPeersConcurrentCompletion(t *testing.T) {
 		t.Fatalf("unexpected paused peer: %+v", peers[2])
 	}
 }
+
+func TestClientInspectSelectiveDetailQueriesAndPagination(t *testing.T) {
+	const apiKey = "inspect-test-key"
+
+	var needQueries []string
+	var errQueries []string
+	var localChangedQueries []string
+	var statusFolders []string
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/rest/config/folders", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]FolderConfigSummary{
+			{ID: "healthy", Path: "/srv/healthy", Type: "sendreceive"},
+			{ID: "paused", Path: "/srv/paused", Type: "sendreceive", Paused: true},
+			{ID: "troubled", Path: "/srv/troubled", Type: "receiveonly"},
+		})
+	})
+	mux.HandleFunc("/rest/db/status", func(w http.ResponseWriter, r *http.Request) {
+		folder := r.URL.Query().Get("folder")
+		statusFolders = append(statusFolders, folder)
+		switch folder {
+		case "healthy":
+			_ = json.NewEncoder(w).Encode(FolderDBStatus{
+				State:            "idle",
+				GlobalFiles:      5,
+				GlobalTotalItems: 5,
+				InSyncFiles:      5,
+			})
+		case "troubled":
+			_ = json.NewEncoder(w).Encode(FolderDBStatus{
+				State:                   "syncing",
+				GlobalTotalItems:        10,
+				NeedTotalItems:          4,
+				NeedBytes:               4096,
+				Errors:                  2,
+				PullErrors:              2,
+				ReceiveOnlyTotalItems:   3,
+				ReceiveOnlyChangedBytes: 1024,
+			})
+		default:
+			http.Error(w, "folder not active", http.StatusNotFound)
+		}
+	})
+	mux.HandleFunc("/rest/db/need", func(w http.ResponseWriter, r *http.Request) {
+		needQueries = append(needQueries, r.URL.RawQuery)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"progress": []NeedItem{{Name: "active.bin", Type: "FILE", Size: 2048}},
+			"queued":   []NeedItem{{Name: "next.bin", Type: "FILE", Size: 2048}},
+			"rest":     []NeedItem{{Name: "old.txt", Type: "FILE", Deleted: true}},
+		})
+	})
+	mux.HandleFunc("/rest/folder/errors", func(w http.ResponseWriter, r *http.Request) {
+		errQueries = append(errQueries, r.URL.RawQuery)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"folder": "troubled",
+			"errors": []FolderFileError{{Path: "locked.db", Error: "permission denied"}},
+		})
+	})
+	mux.HandleFunc("/rest/db/localchanged", func(w http.ResponseWriter, r *http.Request) {
+		localChangedQueries = append(localChangedQueries, r.URL.RawQuery)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"files": []NeedItem{
+				{Name: "local.txt", Type: "FILE", Size: 1024},
+				{Name: "removed.txt", Type: "FILE", Deleted: true},
+			},
+		})
+	})
+
+	socketPath := startMockSyncthingUnixAPI(t, apiKey, mux)
+	c, err := New(socketPath, "")
+	if err != nil {
+		t.Fatalf("New client: %v", err)
+	}
+
+	ctx := context.Background()
+	report, err := c.Inspect(ctx, "", 25)
+	if err != nil {
+		t.Fatalf("Inspect failed: %v", err)
+	}
+	if report.Limit != 25 || len(report.Folders) != 3 {
+		t.Fatalf("unexpected inspect report: %+v", report)
+	}
+	if !slices.Equal(statusFolders, []string{"healthy", "troubled"}) {
+		t.Fatalf("expected /rest/db/status only for unpaused folders, got %v", statusFolders)
+	}
+	wantQuery := "folder=troubled&page=1&perpage=25"
+	if !slices.Equal(needQueries, []string{wantQuery}) {
+		t.Fatalf("unexpected /rest/db/need queries: %v", needQueries)
+	}
+	if !slices.Equal(errQueries, []string{wantQuery}) {
+		t.Fatalf("unexpected /rest/folder/errors queries: %v", errQueries)
+	}
+	if !slices.Equal(localChangedQueries, []string{wantQuery}) {
+		t.Fatalf("unexpected /rest/db/localchanged queries: %v", localChangedQueries)
+	}
+
+	troubled := report.Folders[2]
+	if troubled.Mode != config.FolderModeReceive || len(troubled.Progress) != 1 || len(troubled.FileErrors) != 1 || len(troubled.LocalChanged) != 2 {
+		t.Fatalf("unexpected troubled folder inspect data: %+v", troubled)
+	}
+
+	if _, err := c.Inspect(ctx, "missing-folder", 10); err == nil {
+		t.Fatal("expected error for unknown folder ID")
+	}
+	if _, err := c.Inspect(ctx, "", 0); err == nil {
+		t.Fatal("expected error for non-positive limit")
+	}
+}
