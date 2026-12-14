@@ -216,4 +216,17 @@ func TestScanConflictsFindsConflictsAndSkipsUnmounted(t *testing.T) {
 	if len(report.Skipped) != 1 || report.Skipped[0].FolderID != "archive" {
 		t.Fatalf("unexpected skipped folders: %+v", report.Skipped)
 	}
+
+	// Symlinked folder root (e.g. /srv/sync/notes -> /mnt/tank/notes) must still be traversed.
+	symlinkRoot := filepath.Join(base, "notes-link")
+	if err := os.Symlink(mounted, symlinkRoot); err != nil {
+		t.Fatalf("create folder symlink: %v", err)
+	}
+	symReport, err := ScanConflicts([]FolderTarget{{ID: "notes-link", Path: symlinkRoot}})
+	if err != nil {
+		t.Fatalf("ScanConflicts on symlinked root failed: %v", err)
+	}
+	if len(symReport.Conflicts) != 1 || symReport.Conflicts[0].RelPath != "sub/doc.sync-conflict-20261213-120000-ABCDEFG.md" {
+		t.Fatalf("expected conflict inside symlinked root, got %+v", symReport)
+	}
 }

@@ -291,6 +291,7 @@ func TestCLIControlSocketSubcommands(t *testing.T) {
 		{"status", "--socket", socketPath, "--json"},
 		{"peers", "--socket", socketPath},
 		{"peers", "--socket", socketPath, "--json"},
+		{"conflicts", "-c", "/nonexistent/ignored.yaml", "--socket", socketPath, "--json"},
 		{"rescan", "--socket", socketPath},
 		{"rescan", "subdir/file.txt", "--folder", "notes", "--socket", socketPath},
 		{"version"},

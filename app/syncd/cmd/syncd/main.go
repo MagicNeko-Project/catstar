@@ -677,7 +677,7 @@ func cmdConflicts(args []string, stdout, stderr io.Writer) int {
 	)
 	fs := pflag.NewFlagSet("conflicts", pflag.ContinueOnError)
 	fs.StringVarP(&configPath, "config", "c", "", "Path to node YAML configuration file")
-	fs.StringVar(&socketFlag, "socket", "", "Control Unix socket path (used when --config is omitted)")
+	fs.StringVar(&socketFlag, "socket", "", "Control Unix socket path (overrides --config)")
 	fs.BoolVar(&asJSON, "json", false, "Output conflict report as JSON")
 	if code, ok := parseSubcommandFlags(fs, args, stdout, stderr); !ok {
 		return code
@@ -694,7 +694,7 @@ func cmdConflicts(args []string, stdout, stderr io.Writer) int {
 	}
 
 	var targets []client.FolderTarget
-	if expandedSocket != "" && strings.TrimSpace(configPath) == "" {
+	if expandedSocket != "" {
 		c, err := client.New(expandedSocket, os.Getenv("STGUIAPIKEY"))
 		if err != nil {
 			fmt.Fprintf(stderr, "control client: %v\n", err)

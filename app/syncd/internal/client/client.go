@@ -402,16 +402,21 @@ func ScanConflicts(targets []FolderTarget) (ConflictReport, error) {
 			return ConflictReport{}, fmt.Errorf("stat .stfolder in %q (%s): %w", target.ID, target.Path, err)
 		}
 
-		err = filepath.WalkDir(target.Path, func(path string, d fs.DirEntry, walkErr error) error {
+		walkRoot, err := filepath.EvalSymlinks(target.Path)
+		if err != nil {
+			return ConflictReport{}, fmt.Errorf("resolve folder %q (%s): %w", target.ID, target.Path, err)
+		}
+
+		err = filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
-				if path != target.Path && errors.Is(walkErr, os.ErrNotExist) {
+				if path != walkRoot && errors.Is(walkErr, os.ErrNotExist) {
 					return nil
 				}
 				return walkErr
 			}
 			if d.IsDir() {
 				name := d.Name()
-				if path != target.Path && (name == ".stfolder" || name == ".stversions") {
+				if path != walkRoot && (name == ".stfolder" || name == ".stversions") {
 					return filepath.SkipDir
 				}
 				return nil
@@ -430,7 +435,7 @@ func ScanConflicts(targets []FolderTarget) (ConflictReport, error) {
 				}
 				return err
 			}
-			rel, err := filepath.Rel(target.Path, path)
+			rel, err := filepath.Rel(walkRoot, path)
 			if err != nil {
 				return err
 			}
