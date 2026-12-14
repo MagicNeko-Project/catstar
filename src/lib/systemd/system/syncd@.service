@@ -12,6 +12,7 @@ RuntimeDirectoryMode=0700
 StateDirectory=syncd/%i
 StateDirectoryMode=0750
 ConfigurationDirectory=syncd
+ConfigurationDirectoryMode=0750
 Restart=on-failure
 RestartSec=5s
 SuccessExitStatus=3 4

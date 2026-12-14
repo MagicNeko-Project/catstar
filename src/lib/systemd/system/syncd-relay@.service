@@ -10,6 +10,7 @@ ExecStart=/usr/local/bin/syncd relay -c /etc/syncd/relay-%i.yaml
 StateDirectory=syncd-relay/%i
 StateDirectoryMode=0700
 ConfigurationDirectory=syncd
+ConfigurationDirectoryMode=0750
 Restart=on-failure
 RestartSec=5s
 LimitNOFILE=65536
