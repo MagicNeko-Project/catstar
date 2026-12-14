@@ -1,0 +1,17 @@
+# Private strelaysrv configuration for `syncd relay`.
+# Always enforces -pools="", -status-srv="", and -nat=false.
+
+keys_dir: /var/lib/syncd-relay/default/keys
+listen: :22067
+# ext_address: relay.example.com:22067
+protocol: tcp # tcp | tcp4 | tcp6
+token_file: /etc/syncd/relay.token
+
+# Optional bandwidth caps (converted to bytes/s for strelaysrv).
+# per_session_rate: 10MB/s
+# global_rate: 100MB/s
+
+network_timeout: 2m
+ping_interval: 1m
+message_timeout: 1m
+debug: false

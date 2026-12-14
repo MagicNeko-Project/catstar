@@ -1,0 +1,850 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime/debug"
+	"slices"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"github.com/MagicNeko-Project/syncd/internal/client"
+	"github.com/MagicNeko-Project/syncd/internal/compiler"
+	"github.com/MagicNeko-Project/syncd/internal/config"
+	"github.com/MagicNeko-Project/syncd/internal/identity"
+	"github.com/MagicNeko-Project/syncd/internal/runtime"
+)
+
+const (
+	defaultNodeConfigPath  = "/etc/syncd/config.yaml"
+	defaultRelayConfigPath = "/etc/syncd/relay.yaml"
+)
+
+var (
+	version   = "dev"
+	gitCommit = ""
+	buildDate = ""
+)
+
+func resolveVersionInfo() (resolvedVersion, resolvedCommit, resolvedDate string) {
+	resolvedVersion, resolvedCommit, resolvedDate = version, gitCommit, buildDate
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		if resolvedVersion == "dev" && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+			resolvedVersion = bi.Main.Version
+		}
+		for _, s := range bi.Settings {
+			switch s.Key {
+			case "vcs.revision":
+				if resolvedCommit == "" {
+					resolvedCommit = s.Value
+				}
+			case "vcs.time":
+				if resolvedDate == "" {
+					resolvedDate = s.Value
+				}
+			}
+		}
+	}
+	if resolvedVersion == "" {
+		resolvedVersion = "dev"
+	}
+	if resolvedCommit == "" {
+		resolvedCommit = "none"
+	}
+	if resolvedDate == "" {
+		resolvedDate = "unknown"
+	}
+	return resolvedVersion, resolvedCommit, resolvedDate
+}
+
+func main() {
+	os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func runCLI(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		printUsage(stderr)
+		return 2
+	}
+
+	switch args[0] {
+	case "init":
+		return cmdInit(args[1:], stdout, stderr)
+	case "id":
+		return cmdID(args[1:], false, stdout, stderr)
+	case "relay-id":
+		return cmdID(args[1:], true, stdout, stderr)
+	case "validate":
+		return cmdValidate(args[1:], stdout, stderr)
+	case "render":
+		return cmdRender(args[1:], stdout, stderr)
+	case "init-folders":
+		return cmdInitFolders(args[1:], stdout, stderr)
+	case "run":
+		return cmdRun(args[1:], stdout, stderr)
+	case "relay":
+		return cmdRelay(args[1:], stdout, stderr)
+	case "status":
+		return cmdStatus(args[1:], stdout, stderr)
+	case "peers":
+		return cmdPeers(args[1:], stdout, stderr)
+	case "conflicts":
+		return cmdConflicts(args[1:], stdout, stderr)
+	case "rescan":
+		return cmdRescan(args[1:], stdout, stderr)
+	case "version", "--version", "-version":
+		v, c, d := resolveVersionInfo()
+		fmt.Fprintf(stdout, "%s %s (commit: %s, built: %s)\n", filepath.Base(os.Args[0]), v, c, d)
+		return 0
+	case "help", "-h", "--help":
+		printUsage(stdout)
+		return 0
+	default:
+		fmt.Fprintf(stderr, "unknown subcommand %q\n", args[0])
+		printUsage(stderr)
+		return 2
+	}
+}
+
+func printUsage(w io.Writer) {
+	fmt.Fprintln(w, `Usage: syncd <subcommand> [flags]
+
+Subcommands:
+  init           Generate persistent ECDSA P-384 cert.pem/key.pem (if absent) and print Device ID
+  id             Print local node Device ID from identity/cert.pem
+  relay-id       Print relay Device ID from relay keys_dir/cert.pem
+  validate       Strictly parse and validate a YAML configuration and its secret files
+  render         Compile and print hardened Syncthing config.xml (secrets redacted by default)
+  init-folders   Explicitly create missing folder directories and .stfolder markers
+  run            Compile ephemeral runtime config, sync .stignore, and exec syncthing serve
+  relay          Exec private strelaysrv with public pools, status server, and NAT disabled
+  status         Inspect live node and folder status via control_socket
+  peers          Inspect peer connection status via control_socket
+  conflicts      Scan mounted folders for Syncthing conflict copies
+  rescan         Trigger a folder rescan via control_socket
+  version        Print version and build metadata`)
+}
+
+func cmdInit(args []string, stdout, stderr io.Writer) int {
+	var (
+		configPath string
+		dirFlag    string
+		isRelay    bool
+	)
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&configPath, "c", "", "Path to YAML configuration file")
+	fs.StringVar(&dirFlag, "dir", "", "Identity directory path (overrides -c)")
+	fs.BoolVar(&isRelay, "relay", false, "Initialize a relay identity (CN=strelaysrv; reads relay YAML when -dir is unset)")
+	if code, ok := parseSubcommandFlags(fs, args); !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected positional arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	commonName := identity.DefaultNodeCommonName
+	if isRelay {
+		commonName = identity.RelayCommonName
+	}
+
+	targetDir := strings.TrimSpace(dirFlag)
+	if targetDir == "" {
+		if isRelay {
+			if configPath == "" {
+				configPath = defaultRelayConfigPath
+			}
+			cfg, err := config.LoadRelay(configPath)
+			if err != nil {
+				fmt.Fprintf(stderr, "load relay config: %v\n", err)
+				return 1
+			}
+			targetDir = cfg.KeysDir
+		} else {
+			if configPath == "" {
+				configPath = defaultNodeConfigPath
+			}
+			cfg, err := config.Load(configPath)
+			if err != nil {
+				fmt.Fprintf(stderr, "load config: %v\n", err)
+				return 1
+			}
+			targetDir = cfg.Identity
+		}
+	}
+
+	id, created, err := identity.EnsureIdentity(targetDir, commonName)
+	if err != nil {
+		fmt.Fprintf(stderr, "initialize identity: %v\n", err)
+		return 1
+	}
+	if created {
+		fmt.Fprintf(stderr, "generated identity in %s\n", targetDir)
+	} else {
+		fmt.Fprintf(stderr, "using existing identity in %s\n", targetDir)
+	}
+	fmt.Fprintln(stdout, id.String())
+	return 0
+}
+
+func cmdID(args []string, isRelay bool, stdout, stderr io.Writer) int {
+	name := "id"
+	if isRelay {
+		name = "relay-id"
+	}
+	var (
+		configPath string
+		dirFlag    string
+	)
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&configPath, "c", "", "Path to YAML configuration file")
+	fs.StringVar(&dirFlag, "dir", "", "Identity directory path (overrides -c)")
+	if code, ok := parseSubcommandFlags(fs, args); !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected positional arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	targetDir := strings.TrimSpace(dirFlag)
+	if targetDir == "" {
+		if isRelay {
+			if configPath == "" {
+				configPath = defaultRelayConfigPath
+			}
+			cfg, err := config.LoadRelay(configPath)
+			if err != nil {
+				fmt.Fprintf(stderr, "load relay config: %v\n", err)
+				return 1
+			}
+			targetDir = cfg.KeysDir
+		} else {
+			if configPath == "" {
+				configPath = defaultNodeConfigPath
+			}
+			cfg, err := config.Load(configPath)
+			if err != nil {
+				fmt.Fprintf(stderr, "load config: %v\n", err)
+				return 1
+			}
+			targetDir = cfg.Identity
+		}
+	}
+
+	id, err := identity.LoadDeviceIDFromCert(filepath.Join(targetDir, identity.CertFilename))
+	if err != nil {
+		fmt.Fprintf(stderr, "read device ID: %v\n", err)
+		return 1
+	}
+	fmt.Fprintln(stdout, id.String())
+	return 0
+}
+
+func cmdValidate(args []string, stdout, stderr io.Writer) int {
+	var (
+		configPath  string
+		isRelay     bool
+		skipSecrets bool
+	)
+	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&configPath, "c", "", "Path to YAML configuration file")
+	fs.BoolVar(&isRelay, "relay", false, "Validate a relay YAML configuration")
+	fs.BoolVar(&skipSecrets, "skip-secrets", false, "Skip checking secret file readability on disk")
+	if code, ok := parseSubcommandFlags(fs, args); !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected positional arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	if isRelay {
+		if configPath == "" {
+			configPath = defaultRelayConfigPath
+		}
+		cfg, err := config.LoadRelay(configPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "relay configuration invalid: %v\n", err)
+			return 1
+		}
+		if !skipSecrets && cfg.TokenFile != "" {
+			if _, err := config.ReadSecretFile(cfg.TokenFile); err != nil {
+				fmt.Fprintf(stderr, "relay configuration invalid: token_file: %v\n", err)
+				return 1
+			}
+		}
+		fmt.Fprintf(stdout, "Relay configuration valid: listen=%s protocol=%s keys=%s\n", cfg.Listen, cfg.Protocol, cfg.KeysDir)
+		return 0
+	}
+
+	if configPath == "" {
+		configPath = defaultNodeConfigPath
+	}
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "configuration invalid: %v\n", err)
+		return 1
+	}
+	if !skipSecrets {
+		if _, err := cfg.LoadSecrets(); err != nil {
+			fmt.Fprintf(stderr, "configuration invalid: %v\n", err)
+			return 1
+		}
+	}
+
+	// If local cert.pem already exists, verify it is valid and no peer duplicates local identity.
+	certPath := filepath.Join(cfg.Identity, identity.CertFilename)
+	localID, certErr := identity.LoadDeviceIDFromCert(certPath)
+	if certErr != nil && !errors.Is(certErr, os.ErrNotExist) {
+		fmt.Fprintf(stderr, "configuration invalid: local identity certificate: %v\n", certErr)
+		return 1
+	}
+	if certErr == nil {
+		for name, peer := range cfg.Peers {
+			if peerID, pErr := identity.ParseDeviceID(peer.ID); pErr == nil && peerID == localID {
+				fmt.Fprintf(stderr, "configuration invalid: peers.%s.id matches local identity (%s)\n", name, localID)
+				return 1
+			}
+		}
+	}
+
+	fmt.Fprintf(stdout, "Configuration valid: %d listener(s), %d relay(s), %d peer(s), %d folder(s)\n",
+		len(cfg.Transport.Listen), len(cfg.Transport.Relays), len(cfg.Peers), len(cfg.Folders))
+	return 0
+}
+
+func cmdRender(args []string, stdout, stderr io.Writer) int {
+	var (
+		configPath  string
+		showSecrets bool
+	)
+	fs := flag.NewFlagSet("render", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&configPath, "c", defaultNodeConfigPath, "Path to node YAML configuration file")
+	fs.BoolVar(&showSecrets, "show-secrets", false, "Emit unredacted relay tokens and folder encryption passwords")
+	if code, ok := parseSubcommandFlags(fs, args); !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected positional arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "load config: %v\n", err)
+		return 1
+	}
+
+	localID, err := identity.LoadDeviceIDFromCert(filepath.Join(cfg.Identity, identity.CertFilename))
+	if err != nil {
+		fmt.Fprintf(stderr, "load local identity (run `syncd init -c %s` first): %v\n", configPath, err)
+		return 1
+	}
+
+	var secrets config.Secrets
+	if showSecrets {
+		secrets, err = cfg.LoadSecrets()
+		if err != nil {
+			fmt.Fprintf(stderr, "load secrets: %v\n", err)
+			return 1
+		}
+	} else {
+		// Validate that referenced secret files exist and are valid even when redacting output.
+		if _, err := cfg.LoadSecrets(); err != nil {
+			fmt.Fprintf(stderr, "validate secrets: %v\n", err)
+			return 1
+		}
+	}
+
+	rendered, err := compiler.Render(cfg, compiler.Options{
+		LocalDeviceID: localID,
+		Secrets:       secrets,
+		RedactSecrets: !showSecrets,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "render config.xml: %v\n", err)
+		return 1
+	}
+
+	_, _ = stdout.Write(rendered)
+	return 0
+}
+
+func cmdInitFolders(args []string, stdout, stderr io.Writer) int {
+	var configPath string
+	fs := flag.NewFlagSet("init-folders", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&configPath, "c", defaultNodeConfigPath, "Path to node YAML configuration file")
+	if code, ok := parseSubcommandFlags(fs, args); !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected positional arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "load config: %v\n", err)
+		return 1
+	}
+
+	results, err := runtime.InitFolders(cfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "initialize folders: %v\n", err)
+		return 1
+	}
+
+	if len(results) == 0 {
+		fmt.Fprintln(stdout, "No folders configured.")
+		return 0
+	}
+	for _, r := range results {
+		var actions []string
+		if r.CreatedDir {
+			actions = append(actions, "created-dir")
+		}
+		if r.CreatedMarker {
+			actions = append(actions, "created-stfolder")
+		}
+		if r.UpdatedIgnore {
+			actions = append(actions, "updated-stignore")
+		}
+		if len(actions) == 0 {
+			actions = append(actions, "ok")
+		}
+		fmt.Fprintf(stdout, "%s\t%s\t(%s)\n", r.FolderID, r.Path, strings.Join(actions, ", "))
+	}
+	return 0
+}
+
+func cmdRun(args []string, stdout, stderr io.Writer) int {
+	var (
+		configPath string
+		dryRun     bool
+	)
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&configPath, "c", defaultNodeConfigPath, "Path to node YAML configuration file")
+	fs.BoolVar(&dryRun, "dry-run", false, "Prepare runtime files and print exec command without starting syncthing")
+	if code, ok := parseSubcommandFlags(fs, args); !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected positional arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "load config: %v\n", err)
+		return 1
+	}
+
+	runtimeDir := config.ResolveRuntimeDir(cfg.RuntimeDir, os.Getenv("RUNTIME_DIRECTORY"))
+	prepared, err := runtime.PrepareRuntime(cfg, runtimeDir, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "prepare runtime: %v\n", err)
+		return 1
+	}
+
+	spec, err := runtime.BuildSyncthingExec(cfg, prepared, os.Environ())
+	if err != nil {
+		fmt.Fprintf(stderr, "build syncthing command: %v\n", err)
+		return 1
+	}
+
+	if dryRun {
+		fmt.Fprintf(stdout, "Device ID:   %s\n", prepared.LocalDeviceID)
+		fmt.Fprintf(stdout, "Runtime Dir: %s\n", prepared.RuntimeDir)
+		fmt.Fprintf(stdout, "Config XML:  %s\n", prepared.ConfigXMLPath)
+		if prepared.APIKeyPath != "" {
+			fmt.Fprintf(stdout, "API Key:     %s\n", prepared.APIKeyPath)
+		}
+		fmt.Fprintf(stdout, "Exec:        %s %s\n", spec.Binary, strings.Join(spec.Argv[1:], " "))
+		return 0
+	}
+
+	if err := runtime.Exec(spec); err != nil {
+		fmt.Fprintf(stderr, "exec syncthing: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func cmdRelay(args []string, stdout, stderr io.Writer) int {
+	var (
+		configPath string
+		dryRun     bool
+	)
+	fs := flag.NewFlagSet("relay", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&configPath, "c", defaultRelayConfigPath, "Path to relay YAML configuration file")
+	fs.BoolVar(&dryRun, "dry-run", false, "Verify relay keys and print redacted exec command without starting strelaysrv")
+	if code, ok := parseSubcommandFlags(fs, args); !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected positional arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	cfg, err := config.LoadRelay(configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "load relay config: %v\n", err)
+		return 1
+	}
+
+	spec, err := runtime.BuildRelayExec(cfg, os.Environ())
+	if err != nil {
+		fmt.Fprintf(stderr, "build relay command: %v\n", err)
+		return 1
+	}
+
+	if dryRun {
+		redacted := runtime.RedactedArgv(spec.Argv)
+		fmt.Fprintf(stdout, "Exec: %s %s\n", spec.Binary, strings.Join(redacted[1:], " "))
+		return 0
+	}
+
+	if err := runtime.Exec(spec); err != nil {
+		fmt.Fprintf(stderr, "exec strelaysrv: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func cmdStatus(args []string, stdout, stderr io.Writer) int {
+	var (
+		configPath string
+		socketFlag string
+		asJSON     bool
+	)
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&configPath, "c", "", "Path to node YAML configuration file")
+	fs.StringVar(&socketFlag, "socket", "", "Control Unix socket path (overrides -c)")
+	fs.BoolVar(&asJSON, "json", false, "Output status as JSON")
+	if code, ok := parseSubcommandFlags(fs, args); !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected positional arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	c, err := openControlClient(configPath, socketFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "control client: %v\n", err)
+		return 1
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	report, err := c.Status(ctx)
+	if err != nil {
+		fmt.Fprintf(stderr, "query status: %v\n", err)
+		return 1
+	}
+
+	if asJSON {
+		return writeJSON(stdout, report)
+	}
+
+	fmt.Fprintf(stdout, "Device ID: %s\n", report.DeviceID)
+	fmt.Fprintf(stdout, "Version:   %s\n", report.Version)
+	fmt.Fprintf(stdout, "Uptime:    %s\n", (time.Duration(report.UptimeSeconds) * time.Second).String())
+	fmt.Fprintf(stdout, "Peers:     %d/%d connected\n", report.ConnectedPeers, report.TotalPeers)
+	fmt.Fprintf(stdout, "Transfer:  rx=%s tx=%s\n", formatBytes(report.InBytesTotal), formatBytes(report.OutBytesTotal))
+	if len(report.Folders) > 0 {
+		fmt.Fprintln(stdout)
+		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "FOLDER\tSTATE\tIN-SYNC\tNEED\tERRORS")
+		for _, f := range report.Folders {
+			errCol := fmt.Sprintf("%d", max(f.Errors, f.PullErrors))
+			if f.Error != "" {
+				errCol = f.Error
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%d/%d (%s)\t%d (%s)\t%s\n",
+				f.ID, f.State, f.InSyncFiles, f.GlobalFiles, formatBytes(f.InSyncBytes),
+				f.NeedFiles, formatBytes(f.NeedBytes), errCol)
+		}
+		_ = tw.Flush()
+	}
+	return 0
+}
+
+func cmdPeers(args []string, stdout, stderr io.Writer) int {
+	var (
+		configPath string
+		socketFlag string
+		asJSON     bool
+	)
+	fs := flag.NewFlagSet("peers", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&configPath, "c", "", "Path to node YAML configuration file")
+	fs.StringVar(&socketFlag, "socket", "", "Control Unix socket path (overrides -c)")
+	fs.BoolVar(&asJSON, "json", false, "Output peers as JSON")
+	if code, ok := parseSubcommandFlags(fs, args); !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected positional arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	c, err := openControlClient(configPath, socketFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "control client: %v\n", err)
+		return 1
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	peers, err := c.Peers(ctx)
+	if err != nil {
+		fmt.Fprintf(stderr, "query peers: %v\n", err)
+		return 1
+	}
+
+	if asJSON {
+		return writeJSON(stdout, peers)
+	}
+
+	if len(peers) == 0 {
+		fmt.Fprintln(stdout, "No remote peers configured.")
+		return 0
+	}
+
+	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "NAME\tSTATE\tTYPE\tADDRESS\tRX\tTX\tID")
+	for _, p := range peers {
+		state := "offline"
+		switch {
+		case p.Paused:
+			state = "paused"
+		case p.Connected:
+			state = "online"
+		}
+		if p.Untrusted {
+			state += " (untrusted)"
+		}
+		addr := p.Address
+		if addr == "" {
+			addr = "-"
+		}
+		connType := p.Type
+		if connType == "" {
+			connType = "-"
+		}
+		shortID := p.DeviceID
+		if len(shortID) > 7 {
+			shortID = shortID[:7]
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			p.Name, state, connType, addr,
+			formatBytes(p.InBytesTotal), formatBytes(p.OutBytesTotal), shortID)
+	}
+	_ = tw.Flush()
+	return 0
+}
+
+func cmdConflicts(args []string, stdout, stderr io.Writer) int {
+	var (
+		configPath string
+		socketFlag string
+		asJSON     bool
+	)
+	fs := flag.NewFlagSet("conflicts", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&configPath, "c", "", "Path to node YAML configuration file")
+	fs.StringVar(&socketFlag, "socket", "", "Control Unix socket path (used when -c is omitted)")
+	fs.BoolVar(&asJSON, "json", false, "Output conflict report as JSON")
+	if code, ok := parseSubcommandFlags(fs, args); !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected positional arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	var targets []client.FolderTarget
+	if socketFlag != "" && configPath == "" {
+		c, err := client.New(socketFlag, os.Getenv("STGUIAPIKEY"))
+		if err != nil {
+			fmt.Fprintf(stderr, "control client: %v\n", err)
+			return 1
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		var qErr error
+		targets, qErr = c.FolderTargets(ctx)
+		if qErr != nil {
+			fmt.Fprintf(stderr, "list folders from control socket: %v\n", qErr)
+			return 1
+		}
+	} else {
+		if configPath == "" {
+			configPath = defaultNodeConfigPath
+		}
+		cfg, err := config.Load(configPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "load config: %v\n", err)
+			return 1
+		}
+		ids := make([]string, 0, len(cfg.Folders))
+		for id := range cfg.Folders {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		for _, id := range ids {
+			targets = append(targets, client.FolderTarget{
+				ID:   id,
+				Path: cfg.Folders[id].Path,
+			})
+		}
+	}
+
+	report, err := client.ScanConflicts(targets)
+	if err != nil {
+		fmt.Fprintf(stderr, "scan conflicts: %v\n", err)
+		return 1
+	}
+
+	if asJSON {
+		return writeJSON(stdout, report)
+	}
+
+	for _, s := range report.Skipped {
+		fmt.Fprintf(stderr, "warning: skipped folder %q (%s): %s\n", s.FolderID, s.Path, s.Reason)
+	}
+	if len(report.Conflicts) == 0 {
+		fmt.Fprintln(stdout, "No conflict files found.")
+		return 0
+	}
+
+	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "FOLDER\tSIZE\tMODIFIED\tPATH")
+	for _, cf := range report.Conflicts {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n",
+			cf.FolderID, formatBytes(cf.Size), cf.ModTime.Format(time.RFC3339), cf.RelPath)
+	}
+	_ = tw.Flush()
+	return 0
+}
+
+func cmdRescan(args []string, stdout, stderr io.Writer) int {
+	var (
+		configPath string
+		socketFlag string
+		folderID   string
+	)
+	fs := flag.NewFlagSet("rescan", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&configPath, "c", "", "Path to node YAML configuration file")
+	fs.StringVar(&socketFlag, "socket", "", "Control Unix socket path (overrides -c)")
+	fs.StringVar(&folderID, "folder", "", "Folder ID to rescan (omit to rescan all folders)")
+	if code, ok := parseSubcommandFlags(fs, args); !ok {
+		return code
+	}
+
+	subpaths := fs.Args()
+	if folderID == "" && len(subpaths) > 0 {
+		fmt.Fprintln(stderr, "subpaths require --folder <id>")
+		return 2
+	}
+
+	c, err := openControlClient(configPath, socketFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "control client: %v\n", err)
+		return 1
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := c.Rescan(ctx, folderID, subpaths); err != nil {
+		fmt.Fprintf(stderr, "rescan failed: %v\n", err)
+		return 1
+	}
+	if folderID == "" {
+		fmt.Fprintln(stdout, "Triggered rescan for all folders.")
+	} else if len(subpaths) == 0 {
+		fmt.Fprintf(stdout, "Triggered rescan for folder %q.\n", folderID)
+	} else {
+		fmt.Fprintf(stdout, "Triggered rescan for folder %q (%s).\n", folderID, strings.Join(subpaths, ", "))
+	}
+	return 0
+}
+
+func parseSubcommandFlags(fs *flag.FlagSet, args []string) (int, bool) {
+	err := fs.Parse(args)
+	if err == nil {
+		return 0, true
+	}
+	if errors.Is(err, flag.ErrHelp) {
+		return 0, false
+	}
+	return 2, false
+}
+
+func openControlClient(configPath, socketFlag string) (*client.Client, error) {
+	socketPath := strings.TrimSpace(socketFlag)
+	if socketPath == "" {
+		if configPath == "" {
+			configPath = defaultNodeConfigPath
+		}
+		cfg, err := config.Load(configPath)
+		if err != nil {
+			return nil, fmt.Errorf("load config %q: %w", configPath, err)
+		}
+		if cfg.ControlSocket == "" {
+			return nil, errors.New("control_socket is not configured in YAML (GUI/API is disabled)")
+		}
+		socketPath = cfg.ControlSocket
+	}
+	return client.New(socketPath, os.Getenv("STGUIAPIKEY"))
+}
+
+func writeJSON(w io.Writer, v any) int {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return 1
+	}
+	return 0
+}
+
+func formatBytes(n int64) string {
+	const (
+		kib = 1024
+		mib = 1024 * kib
+		gib = 1024 * mib
+	)
+	switch {
+	case n >= gib:
+		return fmt.Sprintf("%.1f GiB", float64(n)/float64(gib))
+	case n >= mib:
+		return fmt.Sprintf("%.1f MiB", float64(n)/float64(mib))
+	case n >= kib:
+		return fmt.Sprintf("%.1f KiB", float64(n)/float64(kib))
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}

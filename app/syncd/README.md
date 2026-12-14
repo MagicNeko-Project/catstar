@@ -1,0 +1,70 @@
+# syncd
+
+Stateless declarative compiler and `execve` launcher for hardened, private Syncthing nodes and private `strelaysrv` relays, built as a static Go binary (`CGO_ENABLED=0`).
+
+## Architecture
+
+`syncd` treats Syncthing's `config.xml` strictly as an ephemeral build artifact. At service startup it validates the read-only YAML specification, derives the local Device ID from persistent `identity/cert.pem`, resolves secret files (`token_file`, `password_file`), compiles a locked-down `config.xml` into tmpfs (`runtime_dir`), reconciles managed `.stignore` files on mounted folders, and replaces itself with `syncthing serve` via `execve(2)`—leaving zero resident wrapper overhead.
+
+- **Traffic lockdown enforced on every render:**
+  - Global discovery disabled (`globalAnnounceEnabled=false`, explicit empty `<globalAnnounceServer>`).
+  - Local LAN discovery disabled by default (`localAnnounceEnabled=false`; opt-in via `transport.local_discovery: true`).
+  - UPnP/NAT-PMP disabled (`natEnabled=false`).
+  - STUN disabled (`stunKeepaliveStartS=0`, `stunKeepaliveMinS=0`, explicit empty `<stunServer>`).
+  - Public relay pool impossible: `<relaysEnabled>` is enabled only when explicit private `transport.relays` are configured, and `"default"`/`dynamic+...` addresses are rejected during YAML validation.
+  - Outbound-only nodes (`listen: []`, `relays: []`) emit explicit empty `<listenAddress></listenAddress>` so Syncthing's default listeners are cleanly suppressed.
+  - Usage reporting (`urAccepted=-1`), crash reporting (`crashReportingEnabled=false`), auto-upgrades (`autoUpgradeIntervalH=0` + `--no-upgrade` + `STNOUPGRADE=1`), browser auto-launch (`--no-browser`), port probing (`--no-port-probing`), remote device name overwrites, `introducer`, and `autoAcceptFolders` are all disabled.
+  - Emits `<configuration version="37">` for compatibility with both Syncthing v1.23+ distro packages and Syncthing v2.x.
+- **Mount safety and `.stignore`:**
+  - `run` never creates missing folder paths or `.stfolder` markers; managed `.stignore` files (using Syncthing's `//` comment header) are reconciled only when both the folder directory and `.stfolder` already exist, and written only when bytes change.
+  - First-time folder creation is explicit via `syncd init-folders`.
+- **Optional zero-daemon control socket:**
+  - Omit `control_socket` to emit `<gui enabled="false">` and disable Syncthing's HTTP stack completely.
+  - Set `control_socket` (e.g. `/run/syncd/default/api.sock`) to bind a `0600` Unix socket with an ephemeral 32-byte random API key written to `/run/syncd/default/api.key` (`0600`) and injected via `STGUIAPIKEY` (never stored in `config.xml`).
+- **Private relay launcher (`syncd relay`):**
+  - Verifies relay keys, reads `token_file`, and replaces itself with `strelaysrv` enforcing `-pools=`, `-status-srv=`, and `-nat=false`.
+
+## Build
+
+```bash
+CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/syncd ./cmd/syncd
+```
+
+## Subcommands
+
+| Command | Purpose |
+| --- | --- |
+| `syncd init [-c <yaml>] [--dir <path>] [--relay]` | Generate persistent ECDSA P-384 `cert.pem`/`key.pem` if absent and print Device ID |
+| `syncd id [-c <yaml>] [--dir <path>]` | Print local node Device ID from `cert.pem` |
+| `syncd relay-id [-c <relay.yaml>] [--dir <path>]` | Print relay Device ID from relay `cert.pem` |
+| `syncd validate [-c <yaml>] [--relay] [--skip-secrets]` | Strictly validate YAML schema, Device ID checksums, references, and secret files |
+| `syncd render [-c <yaml>] [--show-secrets]` | Compile and print hardened `config.xml` (secrets redacted by default) |
+| `syncd init-folders [-c <yaml>]` | Explicitly create missing folder directories and `.stfolder` markers |
+| `syncd run [-c <yaml>] [--dry-run]` | Prepare ephemeral runtime dir, sync `.stignore`, and `execve` `syncthing serve` |
+| `syncd relay [-c <relay.yaml>] [--dry-run]` | Verify relay keys and `execve` private `strelaysrv` |
+| `syncd status [-c <yaml> \| --socket <path>] [--json]` | Inspect live node and folder sync status |
+| `syncd peers [-c <yaml> \| --socket <path>] [--json]` | Inspect live peer connection status |
+| `syncd conflicts [-c <yaml> \| --socket <path>] [--json]` | Scan mounted folders for `*.sync-conflict-*` files |
+| `syncd rescan [-c <yaml> \| --socket <path>] [--folder <id>] [sub...]` | Trigger folder rescan via control socket |
+| `syncd version` | Print version and build metadata |
+
+## Deployment (systemd)
+
+```bash
+sudo install -d -m 0750 /etc/syncd
+sudo cp syncd.example.yaml /etc/syncd/default.yaml
+sudo syncd init -c /etc/syncd/default.yaml
+sudo syncd validate -c /etc/syncd/default.yaml
+sudo syncd init-folders -c /etc/syncd/default.yaml
+sudo systemctl enable --now syncd@default.service
+```
+
+For a private relay host:
+
+```bash
+sudo install -d -m 0750 /etc/syncd
+sudo cp relay.example.yaml /etc/syncd/relay-default.yaml
+sudo syncd init --relay -c /etc/syncd/relay-default.yaml
+sudo syncd validate --relay -c /etc/syncd/relay-default.yaml
+sudo systemctl enable --now syncd-relay@default.service
+```

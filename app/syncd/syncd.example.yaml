@@ -1,0 +1,66 @@
+# Declarative node configuration for syncd.
+# Keep this file read-only (0640) in /etc/syncd/<instance>.yaml.
+
+name: workstation
+identity: /var/lib/syncd/default/identity
+data_dir: /var/lib/syncd/default/data
+
+# Optional local-only control socket for CLI inspection (status/peers/rescan).
+# Omit to disable Syncthing's HTTP/GUI stack completely (<gui enabled="false">).
+control_socket: /run/syncd/default/api.sock
+
+transport:
+  # Direct listeners for this node. Omit completely for an outbound-only client behind NAT.
+  listen:
+    - tcp://0.0.0.0:22000
+    # - quic://0.0.0.0:22000
+
+  # LAN multicast discovery is disabled by default; opt in explicitly if desired.
+  local_discovery: false
+
+  # Private strelaysrv instances (zero public relay pool).
+  # Automatically wired into both local listeners and referenced peer fallbacks.
+  relays:
+    primary:
+      address: relay.example.com:22067
+      id: P56IOI7-MZJNU2Y-IQGDREY-DM2MGTI-MGL3BXN-PQ6W5BM-TBBZ4TJ-XZWICQ2
+      token_file: /etc/syncd/relay.token
+
+  # Optional bandwidth caps using plain human-readable units.
+  # limits:
+  #   send: 20MB/s
+  #   recv: 50MB/s
+  #   lan: true # default when limits are set; set false to leave LAN uncapped
+
+peers:
+  nas:
+    id: GYRZZQB-IRNPV4Z-T7TC52W-EQYJ3TT-FDQW6MW-DFLMU42-SSSU6EM-FBK2VAY
+    endpoints:
+      - tcp://10.10.0.2:22000
+    relays: [primary]
+
+  vps-hub:
+    id: LGFPDIT-7SKNNJL-VJZA4FC-7QNCRKA-CE753K7-2BW5QDK-2FOZ7FR-FEP57QJ
+    endpoints:
+      - tcp://vps.example.com:22000
+    untrusted: true
+
+folders:
+  notes:
+    path: /srv/sync/notes
+    mode: sync # sync | send | receive | receive_encrypted
+    peers:
+      - nas
+      - peer: vps-hub
+        password_file: /etc/syncd/notes-e2e.pass
+    ignore:
+      - ".DS_Store"
+      - "*.tmp"
+    conflicts: 10
+    preserve:
+      permissions: true
+      ownership: false
+      xattrs: false
+    rescan_interval: 1h
+    fs_watcher: true
+    min_disk_free: 1%
