@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math"
 	"net"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -1753,5 +1755,160 @@ func TestCLIRevertAndOverrideSubcommands(t *testing.T) {
 	wantPosted := []string{"revert:recv-dirty", "override:send-only"}
 	if strings.Join(posted, ",") != strings.Join(wantPosted, ",") {
 		t.Fatalf("posted mutations = %v, want %v", posted, wantPosted)
+	}
+}
+
+func TestHelperInitSubprocess(t *testing.T) {
+	dir := os.Getenv("SYNCD_TEST_INIT_DIR")
+	if dir == "" {
+		return
+	}
+	os.Exit(runCLI([]string{"init", "--dir", dir}, os.Stdout, os.Stderr))
+}
+
+func TestCLIConcurrentInitSubprocessesAgree(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("cross-process flock test requires Unix")
+	}
+
+	const (
+		rounds = 4
+		procs  = 4
+	)
+
+	for round := range rounds {
+		dir := filepath.Join(t.TempDir(), "identity")
+		start := make(chan struct{})
+
+		type procResult struct {
+			id     string
+			stderr string
+			err    error
+		}
+		results := make([]procResult, procs)
+
+		var wg sync.WaitGroup
+		wg.Add(procs)
+		for i := range procs {
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				cmd := exec.Command(os.Args[0], "-test.run=^TestHelperInitSubprocess$")
+				cmd.Env = append(os.Environ(), "SYNCD_TEST_INIT_DIR="+dir)
+				var stdout, stderr bytes.Buffer
+				cmd.Stdout = &stdout
+				cmd.Stderr = &stderr
+				err := cmd.Run()
+				results[idx] = procResult{
+					id:     strings.TrimSpace(stdout.String()),
+					stderr: stderr.String(),
+					err:    err,
+				}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		onDiskID, err := identity.LoadKeyPairDeviceID(dir)
+		if err != nil {
+			t.Fatalf("round %d: on-disk keypair invalid after concurrent subprocess init: %v", round, err)
+		}
+
+		createdMsgs := 0
+		for i, res := range results {
+			if res.err != nil {
+				t.Fatalf("round %d proc %d failed: %v (stderr=%q)", round, i, res.err, res.stderr)
+			}
+			if res.id != onDiskID.String() {
+				t.Fatalf("round %d proc %d returned %q, want on-disk ID %q", round, i, res.id, onDiskID.String())
+			}
+			if strings.Contains(res.stderr, "generated node identity") {
+				createdMsgs++
+			}
+		}
+		if createdMsgs != 1 {
+			t.Fatalf("round %d: expected exactly 1 subprocess to report identity generation, got %d", round, createdMsgs)
+		}
+	}
+}
+
+func TestCLIConflictsUnreadableSubdirAndTruncatedSkipped(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 000 conflict scan test requires non-root Unix")
+	}
+
+	base := t.TempDir()
+	identDir := filepath.Join(base, "identity")
+	dataDir := filepath.Join(base, "data")
+	folderRoot := filepath.Join(base, "mixed")
+	readableSubdir := filepath.Join(folderRoot, "z-readable")
+	if err := os.MkdirAll(filepath.Join(folderRoot, ".stfolder"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(readableSubdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	conflictFile := filepath.Join(readableSubdir, "doc.sync-conflict-20261214-120000-ABCDEFG.txt")
+	if err := os.WriteFile(conflictFile, []byte("conflict"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	const lockedCount = client.MaxSkippedEntries + 3
+	lockedDirs := make([]string, 0, lockedCount)
+	for i := range lockedCount {
+		d := filepath.Join(folderRoot, fmt.Sprintf("a-locked-%03d", i))
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(d, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		lockedDirs = append(lockedDirs, d)
+	}
+	t.Cleanup(func() {
+		for _, d := range lockedDirs {
+			_ = os.Chmod(d, 0o755)
+		}
+	})
+
+	cfgPath := filepath.Join(base, "config.yaml")
+	cfgYAML := "kind: node\nidentity: " + identDir + "\ndata_dir: " + dataDir + "\nfolders:\n  mixed:\n    path: " + folderRoot + "\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Text mode: exits 0, prints discovered conflict to stdout, prints bounded skipped warnings
+	// and truncation notice to stderr.
+	var stdout, stderr bytes.Buffer
+	if code := runCLI([]string{"conflicts", "-c", cfgPath}, &stdout, &stderr); code != 0 {
+		t.Fatalf("conflicts text mode failed (code %d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "z-readable/doc.sync-conflict-20261214-120000-ABCDEFG.txt") {
+		t.Fatalf("stdout missing discovered conflict: %q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "warning: skipped \"mixed\"") {
+		t.Fatalf("stderr missing skipped warning: %q", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "warning: 3 additional skipped path(s) omitted") {
+		t.Fatalf("stderr missing truncation warning: %q", stderr.String())
+	}
+
+	// JSON mode: includes discovered conflict, capped skipped slice, and skipped_truncated count.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"conflicts", "-c", cfgPath, "--json"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("conflicts --json failed (code %d): %s", code, stderr.String())
+	}
+	var report client.ConflictReport
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatalf("decode conflicts --json: %v (raw=%q)", err, stdout.String())
+	}
+	if len(report.Conflicts) != 1 || report.Conflicts[0].RelPath != "z-readable/doc.sync-conflict-20261214-120000-ABCDEFG.txt" {
+		t.Fatalf("JSON conflicts got %+v", report.Conflicts)
+	}
+	if len(report.Skipped) != client.MaxSkippedEntries || report.SkippedTruncated != 3 {
+		t.Fatalf("JSON skipped got len=%d truncated=%d, want len=%d truncated=3",
+			len(report.Skipped), report.SkippedTruncated, client.MaxSkippedEntries)
 	}
 }
