@@ -967,7 +967,9 @@ func formatNeedItemDetail(item client.NeedItem) string {
 	if item.Deleted {
 		return "delete"
 	}
-	switch item.Type {
+	// Syncthing v1 emits "DIRECTORY"/"SYMLINK*"; v2 protobuf enums emit "FILE_INFO_TYPE_*".
+	normalized := strings.TrimPrefix(item.Type, "FILE_INFO_TYPE_")
+	switch normalized {
 	case "DIRECTORY":
 		return "dir"
 	case "SYMLINK", "SYMLINK_FILE", "SYMLINK_DIRECTORY", "SYMLINK_UNKNOWN":

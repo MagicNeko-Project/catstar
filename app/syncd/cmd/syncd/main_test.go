@@ -1393,8 +1393,8 @@ func TestCLIInspectSubcommand(t *testing.T) {
 	})
 	mux.HandleFunc("/rest/db/need", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"progress": []client.NeedItem{{Name: "video.mp4", Type: "FILE", Size: 2048}},
-			"queued":   []client.NeedItem{{Name: "subdir", Type: "DIRECTORY"}},
+			"progress": []client.NeedItem{{Name: "video.mp4", Type: "FILE_INFO_TYPE_FILE", Size: 2048}},
+			"queued":   []client.NeedItem{{Name: "subdir", Type: "FILE_INFO_TYPE_DIRECTORY"}},
 			"rest":     []client.NeedItem{{Name: "gone.txt", Type: "FILE", Deleted: true}},
 		})
 	})
@@ -1408,6 +1408,7 @@ func TestCLIInspectSubcommand(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"files": []client.NeedItem{
 				{Name: "drift.txt", Type: "FILE", Size: 512},
+				{Name: "link", Type: "FILE_INFO_TYPE_SYMLINK"},
 				{Name: "deleted.txt", Type: "FILE", Deleted: true},
 			},
 		})
@@ -1428,11 +1429,11 @@ func TestCLIInspectSubcommand(t *testing.T) {
 	for _, want := range []string{
 		"Folder mirror (receive, syncing)",
 		"[syncing]", "video.mp4",
-		"[queued]", "subdir",
+		"[queued]", "dir", "subdir",
 		"[pending]", "delete", "gone.txt",
 		"... and 1 more (use --limit to show more)",
 		"ro.dat: read-only file system",
-		"[changed]", "drift.txt",
+		"[changed]", "drift.txt", "symlink", "link",
 		"[deleted]", "deleted.txt",
 	} {
 		if !strings.Contains(out, want) {
