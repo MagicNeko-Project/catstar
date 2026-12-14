@@ -65,7 +65,8 @@ func TestPrepareRuntimeMountSafetyAndIdempotentStignore(t *testing.T) {
 identity: ` + identDir + `
 data_dir: ` + dataDir + `
 runtime_dir: ` + runtimeDir + `
-control_socket: ` + socketPath + `
+control:
+  socket: ` + socketPath + `
 folders:
   mounted:
     path: ` + mountedFolder + `
@@ -418,7 +419,8 @@ func TestPlanRuntimeHasZeroSideEffects(t *testing.T) {
 identity: ` + identDir + `
 data_dir: ` + dataDir + `
 runtime_dir: ` + runtimeDir + `
-control_socket: ` + socketPath + `
+control:
+  socket: ` + socketPath + `
 folders:
   notes:
     path: ` + folderPath + `

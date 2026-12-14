@@ -19,8 +19,8 @@ Stateless declarative compiler and `execve` launcher for hardened, private Synct
   - `run` never creates missing folder paths or `.stfolder` markers; managed `.stignore` files (using Syncthing's `//` comment header) are reconciled only when both the folder directory and `.stfolder` already exist, and written only when bytes change. On a fresh database (`seq == 0`), Syncthing itself still creates missing folder roots on startup unless prevented by OS/systemd mount controls (e.g. `RequiresMountsFor=` or immutable mountpoints).
   - First-time folder creation is explicit via `syncd init-folders`.
 - **Optional local control socket:**
-  - Omit `control_socket` to emit `<gui enabled="false">` and disable Syncthing's HTTP stack completely.
-  - Set `control_socket` (e.g. `/run/syncd/default/api.sock`) to bind a `0600` Unix socket with an ephemeral 32-byte random API key written to `/run/syncd/default/api.key` (`0600`) and injected via `STGUIAPIKEY` (never stored in `config.xml`).
+  - Omit `control` (or set `control: { enabled: false }`) to emit `<gui enabled="false">` and disable Syncthing's HTTP stack completely.
+  - Enable `control` (`control: { enabled: true }` or `control: {}` to use the OS-native default socket—`/run/syncd/api.sock` on Linux root, `$XDG_RUNTIME_DIR/syncd/api.sock` on Linux user, `~/Library/Caches/syncd/api.sock` on macOS—or `control: { socket: /run/syncd/default/api.sock }` for multi-instance systemd templates) to bind a `0600` Unix socket with an ephemeral 32-byte random API key written next to the socket (`api.key`, `0600`) and injected via `STGUIAPIKEY` (never stored in `config.xml`).
 - **Private relay launcher (`syncd relay`):**
   - Verifies relay keys, reads `token_file`, and replaces itself with `strelaysrv` enforcing `-pools=`, `-status-srv=`, and `-nat=false`.
 

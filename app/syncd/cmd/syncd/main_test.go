@@ -66,7 +66,8 @@ name: test-node
 identity: ` + identDir + `
 data_dir: ` + dataDir + `
 runtime_dir: ` + runtimeDir + `
-control_socket: ` + socketPath + `
+control:
+  socket: ` + socketPath + `
 syncthing_bin: ` + fakeSyncthing + `
 transport:
   listen:
@@ -409,7 +410,8 @@ printf 'STAUDIT=%s\n' "${STAUDIT:-}"
 		"identity: " + identDir,
 		"data_dir: " + dataDir,
 		"runtime_dir: " + runtimeDir,
-		"control_socket: " + socketPath,
+		"control:",
+		"  socket: " + socketPath,
 		"syncthing_bin: " + stubBin,
 	}, "\n") + "\n"
 	if err := os.WriteFile(nodeCfgPath, []byte(nodeYAML), 0o644); err != nil {
@@ -610,7 +612,8 @@ func TestRunDryRunAndDuplicateRunPreserveLiveDaemonFiles(t *testing.T) {
 		"identity: " + identDir,
 		"data_dir: " + dataDir,
 		"runtime_dir: " + runtimeDir,
-		"control_socket: " + socketPath,
+		"control:",
+		"  socket: " + socketPath,
 		"syncthing_bin: " + stubBin,
 		"folders:",
 		"  notes:",

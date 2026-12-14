@@ -80,7 +80,7 @@ func Render(cfg config.Config, opts Options) ([]byte, error) {
 		Version: SchemaVersion,
 		Folders: folders,
 		Devices: devices,
-		GUI:     buildGUI(cfg.ControlSocket),
+		GUI:     buildGUI(cfg.ControlSocketPath()),
 		Options: xmlOpts,
 	}
 

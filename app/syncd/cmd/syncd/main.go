@@ -130,10 +130,10 @@ Subcommands:
   init-folders   Explicitly create missing folder directories and .stfolder markers
   run            Compile ephemeral runtime config, sync .stignore, and exec syncthing serve
   relay          Exec private strelaysrv with public pools, status server, and NAT disabled
-  status         Inspect live node and folder status via control_socket
-  peers          Inspect peer connection status via control_socket
+  status         Inspect live node and folder status via control socket
+  peers          Inspect peer connection status via control socket
   conflicts      Scan mounted folders for Syncthing conflict copies
-  rescan         Trigger a folder rescan via control_socket
+  rescan         Trigger a folder rescan via control socket
   version        Print version and build metadata
 `, config.AppName)
 }
@@ -961,10 +961,10 @@ func openControlClient(configPath, socketFlag string) (*client.Client, int, erro
 		if err != nil {
 			return nil, 1, fmt.Errorf("load config %q: %w", resolvedCfg, err)
 		}
-		if cfg.ControlSocket == "" {
-			return nil, 1, errors.New("control_socket is not configured in YAML (GUI/API is disabled)")
+		socketPath = cfg.ControlSocketPath()
+		if socketPath == "" {
+			return nil, 1, errors.New("control is not enabled in YAML (GUI/API is disabled)")
 		}
-		socketPath = cfg.ControlSocket
 	}
 	c, err := client.New(socketPath, os.Getenv("STGUIAPIKEY"))
 	if err != nil {

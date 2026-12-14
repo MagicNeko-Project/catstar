@@ -45,15 +45,42 @@ const (
 
 // Config is the declarative per-host node configuration.
 type Config struct {
-	Name          string                  `yaml:"name"`
-	Identity      string                  `yaml:"identity"`
-	DataDir       string                  `yaml:"data_dir"`
-	RuntimeDir    string                  `yaml:"runtime_dir"`
-	ControlSocket string                  `yaml:"control_socket"`
-	SyncthingBin  string                  `yaml:"syncthing_bin"`
-	Transport     TransportConfig         `yaml:"transport"`
-	Peers         map[string]PeerConfig   `yaml:"peers"`
-	Folders       map[string]FolderConfig `yaml:"folders"`
+	Name         string                  `yaml:"name"`
+	Identity     string                  `yaml:"identity"`
+	DataDir      string                  `yaml:"data_dir"`
+	RuntimeDir   string                  `yaml:"runtime_dir"`
+	Control      *ControlConfig          `yaml:"control"`
+	SyncthingBin string                  `yaml:"syncthing_bin"`
+	Transport    TransportConfig         `yaml:"transport"`
+	Peers        map[string]PeerConfig   `yaml:"peers"`
+	Folders      map[string]FolderConfig `yaml:"folders"`
+}
+
+// ControlConfig configures Syncthing's local Unix-socket control API.
+// Omitting control (or setting enabled: false) disables Syncthing's HTTP/GUI stack.
+// When enabled with socket omitted/null, an OS-native default socket path is used.
+type ControlConfig struct {
+	Enabled *bool  `yaml:"enabled"`
+	Socket  string `yaml:"socket"`
+}
+
+// IsEnabled reports whether the local control socket is enabled.
+func (c *ControlConfig) IsEnabled() bool {
+	if c == nil {
+		return false
+	}
+	if c.Enabled != nil {
+		return *c.Enabled
+	}
+	return true
+}
+
+// ControlSocketPath returns the resolved control Unix socket path, or "" when control is disabled.
+func (cfg Config) ControlSocketPath() string {
+	if !cfg.Control.IsEnabled() {
+		return ""
+	}
+	return cfg.Control.Socket
 }
 
 // TransportConfig controls local listeners, private relays, and bandwidth limits.
@@ -320,7 +347,9 @@ func applyNodeDefaults(cfg *Config) {
 	cfg.Identity = strings.TrimSpace(cfg.Identity)
 	cfg.DataDir = strings.TrimSpace(cfg.DataDir)
 	cfg.RuntimeDir = strings.TrimSpace(cfg.RuntimeDir)
-	cfg.ControlSocket = strings.TrimSpace(cfg.ControlSocket)
+	if cfg.Control != nil {
+		cfg.Control.Socket = strings.TrimSpace(cfg.Control.Socket)
+	}
 	cfg.SyncthingBin = strings.TrimSpace(cfg.SyncthingBin)
 	if cfg.SyncthingBin == "" {
 		cfg.SyncthingBin = DefaultSyncthingBin
@@ -431,8 +460,10 @@ func expandNodePaths(cfg *Config) error {
 	if cfg.RuntimeDir, err = expandFieldPath("runtime_dir", cfg.RuntimeDir); err != nil {
 		return err
 	}
-	if cfg.ControlSocket, err = expandFieldPath("control_socket", cfg.ControlSocket); err != nil {
-		return err
+	if cfg.Control != nil {
+		if cfg.Control.Socket, err = expandFieldPath("control.socket", cfg.Control.Socket); err != nil {
+			return err
+		}
 	}
 	if cfg.SyncthingBin, err = expandFieldPath("syncthing_bin", cfg.SyncthingBin); err != nil {
 		return err
@@ -527,6 +558,32 @@ func defaultNodeStateDir() (string, error) {
 	)
 }
 
+// DefaultControlSocketPath resolves the OS-native control socket path used when
+// control is enabled with socket omitted/null. It intentionally ignores $RUNTIME_DIRECTORY
+// so daemon and out-of-band CLI invocations agree on the same IPC rendezvous path.
+func DefaultControlSocketPath() (string, error) {
+	cacheDir, _ := os.UserCacheDir()
+	return resolveDefaultControlSocket(
+		os.Getenv("XDG_RUNTIME_DIR"),
+		cacheDir,
+		runtime.GOOS,
+		os.Geteuid() == 0,
+	)
+}
+
+func resolveDefaultControlSocket(xdgRuntimeDir, userCacheDir, goos string, isRoot bool) (string, error) {
+	if goos == "linux" && isRoot {
+		return filepath.Join("/run", AppName, "api.sock"), nil
+	}
+	if trimmed := strings.TrimSpace(xdgRuntimeDir); trimmed != "" && filepath.IsAbs(trimmed) {
+		return filepath.Join(filepath.Clean(trimmed), AppName, "api.sock"), nil
+	}
+	if trimmed := strings.TrimSpace(userCacheDir); trimmed != "" && filepath.IsAbs(trimmed) {
+		return filepath.Join(filepath.Clean(trimmed), AppName, "api.sock"), nil
+	}
+	return "", errors.New("cannot determine default control.socket path; set an explicit absolute path")
+}
+
 func populateDefaultNodeStateDirs(cfg *Config) error {
 	if cfg.Identity == "" {
 		dir, err := DefaultIdentityDir()
@@ -541,6 +598,13 @@ func populateDefaultNodeStateDirs(cfg *Config) error {
 			return fmt.Errorf("data_dir: %w", err)
 		}
 		cfg.DataDir = dir
+	}
+	if cfg.Control.IsEnabled() && cfg.Control.Socket == "" {
+		sock, err := DefaultControlSocketPath()
+		if err != nil {
+			return fmt.Errorf("control.socket: %w", err)
+		}
+		cfg.Control.Socket = sock
 	}
 	return nil
 }
@@ -620,15 +684,22 @@ func (cfg Config) Validate() error {
 			return fmt.Errorf("runtime_dir %q must not equal data_dir %q", cfg.RuntimeDir, cfg.DataDir)
 		}
 	}
-	if cfg.ControlSocket != "" {
-		if err := validateAbsPath("control_socket", cfg.ControlSocket); err != nil {
-			return err
-		}
-		if strings.HasSuffix(cfg.ControlSocket, "/") || strings.HasSuffix(cfg.ControlSocket, "/.") || strings.HasSuffix(cfg.ControlSocket, "/..") || filepath.Clean(cfg.ControlSocket) == "/" {
-			return fmt.Errorf("control_socket %q must be a socket file path, not a directory", cfg.ControlSocket)
-		}
-		if maxLen := maxUnixSocketPathLen(runtime.GOOS); maxLen > 0 && len(cfg.ControlSocket) > maxLen {
-			return fmt.Errorf("control_socket %q exceeds %s Unix socket path limit (%d bytes > %d); use a shorter path", cfg.ControlSocket, runtime.GOOS, len(cfg.ControlSocket), maxLen)
+	if cfg.Control != nil {
+		if !cfg.Control.IsEnabled() {
+			if cfg.Control.Socket != "" {
+				return errors.New("control.socket must not be set when control.enabled is false")
+			}
+		} else {
+			sock := cfg.Control.Socket
+			if err := validateAbsPath("control.socket", sock); err != nil {
+				return err
+			}
+			if strings.HasSuffix(sock, "/") || strings.HasSuffix(sock, "/.") || strings.HasSuffix(sock, "/..") || filepath.Clean(sock) == "/" {
+				return fmt.Errorf("control.socket %q must be a socket file path, not a directory", sock)
+			}
+			if maxLen := maxUnixSocketPathLen(runtime.GOOS); maxLen > 0 && len(sock) > maxLen {
+				return fmt.Errorf("control.socket %q exceeds %s Unix socket path limit (%d bytes > %d); use a shorter path", sock, runtime.GOOS, len(sock), maxLen)
+			}
 		}
 	}
 
@@ -987,7 +1058,7 @@ func maxUnixSocketPathLen(goos string) int {
 	}
 }
 
-// APIKeyPath derives the ephemeral API key file path from control_socket.
+// APIKeyPath derives the ephemeral API key file path from a control Unix socket path.
 func APIKeyPath(controlSocket string) string {
 	cleaned := filepath.Clean(controlSocket)
 	return strings.TrimSuffix(cleaned, ".sock") + ".key"

@@ -24,7 +24,8 @@ func TestParseValidFullNodeConfig(t *testing.T) {
 name: workstation
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
-control_socket: /run/syncd/api.sock
+control:
+  socket: /run/syncd/api.sock
 transport:
   listen:
     - tcp://0.0.0.0:22000
@@ -355,7 +356,8 @@ runtime_dir: /var/lib/syncd/data
 			yaml: `
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
-control_socket: /run/syncd/.
+control:
+  socket: /run/syncd/.
 `,
 			wantErr: "not a directory",
 		},
@@ -753,7 +755,8 @@ func TestHomePathExpansionAndValidation(t *testing.T) {
 identity: ~/.local/share/syncd/identity
 data_dir: ~/.local/share/syncd/data
 runtime_dir: ~/.cache/syncd/runtime
-control_socket: /tmp/syncd-test.sock
+control:
+  socket: /tmp/syncd-test.sock
 syncthing_bin: ~/bin/syncthing
 transport:
   relays:
@@ -833,9 +836,9 @@ folders:
 
 	t.Setenv("HOME", home)
 
-	// Trailing slash on expanded control_socket is still rejected as directory.
-	if _, err := Parse([]byte("identity: ~/id\ndata_dir: ~/data\ncontrol_socket: ~/run/\n")); err == nil || !strings.Contains(err.Error(), "not a directory") {
-		t.Fatalf("expected control_socket directory rejection, got %v", err)
+	// Trailing slash on expanded control.socket is still rejected as directory.
+	if _, err := Parse([]byte("identity: ~/id\ndata_dir: ~/data\ncontrol:\n  socket: ~/run/\n")); err == nil || !strings.Contains(err.Error(), "not a directory") {
+		t.Fatalf("expected control.socket directory rejection, got %v", err)
 	}
 
 	// Tilde path colliding with explicit absolute path is caught by collision validation.
@@ -854,10 +857,10 @@ folders:
 	if maxLen := maxUnixSocketPathLen(runtime.GOOS); maxLen > 0 {
 		exactSock := "/" + strings.Repeat("a", maxLen-1)
 		overSock := "/" + strings.Repeat("a", maxLen)
-		if _, err := Parse([]byte("identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol_socket: " + exactSock + "\n")); err != nil {
+		if _, err := Parse([]byte("identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol:\n  socket: " + exactSock + "\n")); err != nil {
 			t.Fatalf("expected socket at boundary (len=%d) to pass, got %v", len(exactSock), err)
 		}
-		if _, err := Parse([]byte("identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol_socket: " + overSock + "\n")); err == nil || !strings.Contains(err.Error(), "Unix socket path limit") {
+		if _, err := Parse([]byte("identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol:\n  socket: " + overSock + "\n")); err == nil || !strings.Contains(err.Error(), "Unix socket path limit") {
 			t.Fatalf("expected Unix socket path limit error for len=%d, got %v", len(overSock), err)
 		}
 	}
@@ -1030,5 +1033,128 @@ func TestDefaultStateDirsResolution(t *testing.T) {
 	}
 	if relayCfg.KeysDir != filepath.Join(stateRoot, "keys") {
 		t.Fatalf("unexpected default relay keys_dir: %q", relayCfg.KeysDir)
+	}
+}
+
+func TestControlConfigResolution(t *testing.T) {
+	cases := []struct {
+		name      string
+		xdg       string
+		cacheDir  string
+		goos      string
+		isRoot    bool
+		want      string
+		wantError bool
+	}{
+		{
+			name:     "linux_user_xdg_runtime_dir",
+			xdg:      "/run/user/1000",
+			cacheDir: "/home/alice/.cache",
+			goos:     "linux",
+			want:     "/run/user/1000/syncd/api.sock",
+		},
+		{
+			name:     "relative_xdg_falls_back_to_cache",
+			xdg:      "relative/xdg",
+			cacheDir: "/home/alice/.cache",
+			goos:     "linux",
+			want:     "/home/alice/.cache/syncd/api.sock",
+		},
+		{
+			name:     "linux_root_uses_run_even_with_pam_xdg_runtime_dir",
+			xdg:      "/run/user/0",
+			cacheDir: "/root/.cache",
+			goos:     "linux",
+			isRoot:   true,
+			want:     "/run/syncd/api.sock",
+		},
+		{
+			name:     "macos_user_uses_caches",
+			cacheDir: "/Users/alice/Library/Caches",
+			goos:     "darwin",
+			want:     "/Users/alice/Library/Caches/syncd/api.sock",
+		},
+		{
+			name:     "macos_root_uses_caches",
+			cacheDir: "/var/root/Library/Caches",
+			goos:     "darwin",
+			isRoot:   true,
+			want:     "/var/root/Library/Caches/syncd/api.sock",
+		},
+		{
+			name:      "missing_all_returns_error",
+			goos:      "linux",
+			wantError: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveDefaultControlSocket(tc.xdg, tc.cacheDir, tc.goos, tc.isRoot)
+			if tc.wantError {
+				if err == nil {
+					t.Fatalf("expected error, got %q", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("resolveDefaultControlSocket() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	// Omitted, null, and enabled: false all disable the control socket without requiring HOME.
+	t.Setenv("HOME", "")
+	for _, disabledYAML := range []string{
+		"identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\n",
+		"identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol: null\n",
+		"identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol:\n  enabled: false\n",
+	} {
+		cfg, err := Parse([]byte(disabledYAML))
+		if err != nil {
+			t.Fatalf("disabled control YAML failed: %v\n%s", err, disabledYAML)
+		}
+		if cfg.ControlSocketPath() != "" {
+			t.Fatalf("expected empty ControlSocketPath for disabled control, got %q", cfg.ControlSocketPath())
+		}
+	}
+
+	// Enabled with socket omitted/null resolves OS default, ignores RUNTIME_DIRECTORY, and validates sun_path limit.
+	if os.Geteuid() != 0 {
+		t.Setenv("RUNTIME_DIRECTORY", "/run/syncd/ignored-instance")
+		t.Setenv("XDG_RUNTIME_DIR", "/run/user/5000")
+		for _, enabledDefaultYAML := range []string{
+			"identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol: {}\n",
+			"identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol:\n  enabled: true\n",
+			"identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol:\n  socket: null\n",
+		} {
+			cfg, err := Parse([]byte(enabledDefaultYAML))
+			if err != nil {
+				t.Fatalf("Parse default control socket failed: %v\n%s", err, enabledDefaultYAML)
+			}
+			if cfg.ControlSocketPath() != "/run/user/5000/syncd/api.sock" {
+				t.Fatalf("ControlSocketPath = %q, want /run/user/5000/syncd/api.sock", cfg.ControlSocketPath())
+			}
+		}
+
+		if maxUnixSocketPathLen(runtime.GOOS) > 0 {
+			t.Setenv("XDG_RUNTIME_DIR", "/"+strings.Repeat("x", 110))
+			if _, err := Parse([]byte("identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol:\n  enabled: true\n")); err == nil || !strings.Contains(err.Error(), "Unix socket path limit") {
+				t.Fatalf("expected Unix socket path limit error for overlong default socket, got %v", err)
+			}
+		}
+	}
+
+	// Contradictory enabled: false + socket, magic strings, and relative paths are rejected.
+	if _, err := Parse([]byte("identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol:\n  enabled: false\n  socket: /run/syncd/api.sock\n")); err == nil || !strings.Contains(err.Error(), "must not be set when control.enabled is false") {
+		t.Fatalf("expected contradictory control.enabled=false + socket error, got %v", err)
+	}
+	for _, bad := range []string{"auto", "none", "relative.sock"} {
+		if _, err := Parse([]byte("identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol:\n  socket: " + bad + "\n")); err == nil {
+			t.Fatalf("expected error for control.socket: %s", bad)
+		}
 	}
 }

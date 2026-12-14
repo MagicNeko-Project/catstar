@@ -111,10 +111,10 @@ func PrepareRuntime(cfg config.Config, runtimeDir string, warn io.Writer) (Prepa
 	}
 
 	var apiKey string
-	if cfg.ControlSocket != "" {
-		socketDir := filepath.Dir(cfg.ControlSocket)
+	if controlSock := cfg.ControlSocketPath(); controlSock != "" {
+		socketDir := filepath.Dir(controlSock)
 		if err := os.MkdirAll(socketDir, 0o700); err != nil {
-			return PreparedRuntime{}, fmt.Errorf("create control_socket parent directory %q: %w", socketDir, err)
+			return PreparedRuntime{}, fmt.Errorf("create control.socket parent directory %q: %w", socketDir, err)
 		}
 		apiKey, err = generateRandomHex(32)
 		if err != nil {
@@ -191,8 +191,8 @@ func buildRuntimePlan(cfg config.Config, runtimeDir string, warn io.Writer) (run
 	}
 
 	var apiKeyPath string
-	if cfg.ControlSocket != "" {
-		apiKeyPath = config.APIKeyPath(cfg.ControlSocket)
+	if controlSock := cfg.ControlSocketPath(); controlSock != "" {
+		apiKeyPath = config.APIKeyPath(controlSock)
 	}
 
 	return runtimePlan{

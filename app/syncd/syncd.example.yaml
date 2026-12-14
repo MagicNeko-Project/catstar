@@ -6,8 +6,10 @@ identity: /var/lib/syncd/default/identity
 data_dir: /var/lib/syncd/default/data
 
 # Optional local-only control socket for CLI inspection (status/peers/rescan).
-# Omit to disable Syncthing's HTTP/GUI stack completely (<gui enabled="false">).
-control_socket: /run/syncd/default/api.sock
+# Omit (or set enabled: false) to disable Syncthing's HTTP/GUI stack (<gui enabled="false">).
+# Omit socket to use the OS-native default path, or set socket explicitly for systemd templates.
+control:
+  socket: /run/syncd/default/api.sock
 
 transport:
   # Direct listeners for this node. Omit completely for an outbound-only client behind NAT.

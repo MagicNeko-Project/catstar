@@ -90,7 +90,7 @@ folders:
 		t.Fatalf("version got %d, want %d", doc.Version, SchemaVersion)
 	}
 	if doc.GUI.Enabled {
-		t.Fatal("expected GUI disabled when control_socket is omitted")
+		t.Fatal("expected GUI disabled when control is omitted")
 	}
 	if doc.GUI.Address != "" {
 		t.Fatalf("expected empty GUI address, got %q", doc.GUI.Address)
@@ -155,7 +155,8 @@ func TestRenderPrivateRelaysUntrustedE2EAndRedaction(t *testing.T) {
 name: workstation
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
-control_socket: /run/syncd/api.sock
+control:
+  socket: /run/syncd/api.sock
 transport:
   listen:
     - tcp://0.0.0.0:22000
