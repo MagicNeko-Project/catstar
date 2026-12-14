@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -1037,15 +1038,20 @@ func validateHostPort(addr string, allowEmptyHost bool) error {
 	if strings.TrimSpace(host) != host {
 		return errors.New("host must not contain surrounding whitespace")
 	}
-	if host == "" {
+	if strings.HasPrefix(addr, "[") {
+		parsed, parseErr := netip.ParseAddr(host)
+		if parseErr != nil || !parsed.Is6() {
+			return fmt.Errorf("bracketed host %q must be a valid IPv6 literal", host)
+		}
+	} else if host == "" {
 		if !allowEmptyHost {
 			return errors.New("host must not be empty")
 		}
 	} else if net.ParseIP(host) == nil && !isValidHostname(host) {
 		return fmt.Errorf("invalid host %q", host)
 	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 1 || port > 65535 {
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || port < 1 {
 		return fmt.Errorf("port %q must be an integer between 1 and 65535", portStr)
 	}
 	return nil

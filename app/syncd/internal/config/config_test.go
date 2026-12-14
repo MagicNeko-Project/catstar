@@ -370,6 +370,67 @@ folders:
 `,
 			wantErr: "must not overlap",
 		},
+		{
+			name: "relay_signed_port_rejected",
+			yaml: `
+identity: /var/lib/syncd/id
+data_dir: /var/lib/syncd/data
+transport:
+  relays:
+    primary:
+      address: 10.0.0.1:+22067
+      id: ` + testDeviceID("relay-signed-port") + `
+`,
+			wantErr: "port",
+		},
+		{
+			name: "relay_bracketed_non_ip_rejected",
+			yaml: `
+identity: /var/lib/syncd/id
+data_dir: /var/lib/syncd/data
+transport:
+  relays:
+    primary:
+      address: "[not-an-ip]:22067"
+      id: ` + testDeviceID("relay-bracketed-host") + `
+`,
+			wantErr: "IPv6 literal",
+		},
+		{
+			name: "relay_bracketed_ipv4_rejected",
+			yaml: `
+identity: /var/lib/syncd/id
+data_dir: /var/lib/syncd/data
+transport:
+  relays:
+    primary:
+      address: "[10.0.0.1]:22067"
+      id: ` + testDeviceID("relay-bracketed-ipv4") + `
+`,
+			wantErr: "IPv6 literal",
+		},
+		{
+			name: "direct_signed_port_rejected",
+			yaml: `
+identity: /var/lib/syncd/id
+data_dir: /var/lib/syncd/data
+transport:
+  listen:
+    - "tcp://10.0.0.1:+22000"
+`,
+			wantErr: "invalid URL",
+		},
+		{
+			name: "direct_bracketed_non_ip_rejected",
+			yaml: `
+identity: /var/lib/syncd/id
+data_dir: /var/lib/syncd/data
+transport:
+  listen:
+    - "tcp://[not-an-ip]:22000"
+`,
+			wantErr: "invalid URL",
+		},
 	}
 
 	for _, tc := range tests {
@@ -410,6 +471,23 @@ message_timeout: 45s
 	_, err = ParseRelay([]byte("keys_dir: /var/lib/relay\nprotocol: udp\n"))
 	if err == nil || !strings.Contains(err.Error(), "protocol") {
 		t.Fatalf("expected protocol error, got %v", err)
+	}
+
+	// Invalid relay host:port cases (signed port, bracketed non-IPv6 host).
+	for _, badYAML := range []string{
+		"keys_dir: /var/lib/relay\nlisten: \"10.0.0.1:+22067\"\n",
+		"keys_dir: /var/lib/relay\nlisten: \"[not-an-ip]:22067\"\n",
+		"keys_dir: /var/lib/relay\nlisten: \"[10.0.0.1]:22067\"\n",
+		"keys_dir: /var/lib/relay\next_address: \"[not-an-ip]:22067\"\n",
+	} {
+		if _, err := ParseRelay([]byte(badYAML)); err == nil {
+			t.Fatalf("expected ParseRelay to reject %q", badYAML)
+		}
+	}
+
+	// Valid IPv6 bracketed relay listen address passes.
+	if _, err := ParseRelay([]byte("keys_dir: /var/lib/relay\nlisten: \"[::]:22067\"\n")); err != nil {
+		t.Fatalf("expected valid IPv6 listen address to pass, got %v", err)
 	}
 
 	// Rate exceeding strelaysrv int/2 limit rejected
