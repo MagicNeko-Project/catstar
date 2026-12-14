@@ -28,6 +28,28 @@ const (
 	defaultOrphanMinAge     = 24 * time.Hour
 )
 
+// CompactReadMode selects how Compactor reads retained objects from sparse source segments.
+type CompactReadMode string
+
+const (
+	// CompactReadRange fetches only retained objects using gap-coalesced GetRange requests.
+	CompactReadRange CompactReadMode = "range"
+	// CompactReadFullStream streams each candidate segment in full via GetStream.
+	CompactReadFullStream CompactReadMode = "stream"
+)
+
+// ParseCompactReadMode validates and normalizes a compaction read mode string.
+func ParseCompactReadMode(raw string) (CompactReadMode, error) {
+	switch CompactReadMode(strings.TrimSpace(raw)) {
+	case "", CompactReadRange:
+		return CompactReadRange, nil
+	case CompactReadFullStream:
+		return CompactReadFullStream, nil
+	default:
+		return "", fmt.Errorf("invalid compact read mode %q (expected %q or %q)", raw, CompactReadRange, CompactReadFullStream)
+	}
+}
+
 // CompactorConfig configures background segment compaction, grace enforcement, and orphan GC.
 type CompactorConfig struct {
 	Store            *store.Store
@@ -43,6 +65,8 @@ type CompactorConfig struct {
 	DrainDelay       time.Duration
 	OrphanMinAge     time.Duration
 	MinFreeDisk      int64
+	ReadMode         CompactReadMode
+	RangeMaxGap      int64
 	Logger           *slog.Logger
 }
 
@@ -61,6 +85,8 @@ type Compactor struct {
 	drainDelay       time.Duration
 	orphanMinAge     time.Duration
 	minFreeDisk      int64
+	readMode         CompactReadMode
+	rangeMaxGap      int64
 	logger           *slog.Logger
 
 	opMu sync.Mutex
@@ -112,6 +138,17 @@ func NewCompactor(cfg CompactorConfig) (*Compactor, error) {
 	if minFree == 0 {
 		minFree = minFreeDiskBytes
 	}
+	readMode, err := ParseCompactReadMode(string(cfg.ReadMode))
+	if err != nil {
+		return nil, err
+	}
+	if cfg.RangeMaxGap < 0 {
+		return nil, fmt.Errorf("RangeMaxGap must be non-negative, got %d", cfg.RangeMaxGap)
+	}
+	rangeMaxGap := cfg.RangeMaxGap
+	if rangeMaxGap == 0 {
+		rangeMaxGap = DefaultSegmentRangeMaxGap
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -130,6 +167,8 @@ func NewCompactor(cfg CompactorConfig) (*Compactor, error) {
 		drainDelay:       drain,
 		orphanMinAge:     orphanAge,
 		minFreeDisk:      minFree,
+		readMode:         readMode,
+		rangeMaxGap:      rangeMaxGap,
 		logger:           logger,
 	}, nil
 }
@@ -202,10 +241,11 @@ func (c *Compactor) CompactOnceReport(ctx context.Context) (CompactReport, error
 		newSegments  []store.SegmentRecord
 		moves        []store.CompactMove
 		sourceSegIDs []string
+		repackStats  compactRepackStats
 	)
 
 	if len(candidates) > 0 {
-		newSegments, moves, sourceSegIDs, err = c.repackCandidates(ctx, candidates, graceCutoff)
+		newSegments, moves, sourceSegIDs, repackStats, err = c.repackCandidates(ctx, candidates, graceCutoff)
 		if err != nil {
 			return report, err
 		}
@@ -271,8 +311,11 @@ func (c *Compactor) CompactOnceReport(ctx context.Context) (CompactReport, error
 
 	c.logger.Info(
 		"compaction sweep complete",
+		"read_mode", c.readMode,
 		"candidates", report.CandidatesFound,
 		"repacked", report.SegmentsRepacked,
+		"range_requests", repackStats.rangeRequests,
+		"bytes_downloaded", repackStats.bytesDownloaded,
 		"draining_deleted", report.DrainingDeleted,
 		"orphans_deleted", report.OrphansDeleted,
 		"skipped_min_age", report.SkippedMinSegmentAge,
@@ -290,11 +333,17 @@ type compactOutSegment struct {
 	size     int64
 }
 
-func (c *Compactor) repackCandidates(ctx context.Context, candidates []store.CompactCandidate, graceCutoff int64) ([]store.SegmentRecord, []store.CompactMove, []string, error) {
+type compactRepackStats struct {
+	rangeRequests   int
+	bytesDownloaded int64
+}
+
+func (c *Compactor) repackCandidates(ctx context.Context, candidates []store.CompactCandidate, graceCutoff int64) ([]store.SegmentRecord, []store.CompactMove, []string, compactRepackStats, error) {
 	var (
 		newSegments  []store.SegmentRecord
 		moves        []store.CompactMove
 		sourceSegIDs []string
+		stats        compactRepackStats
 		currOut      *compactOutSegment
 	)
 
@@ -374,10 +423,56 @@ func (c *Compactor) repackCandidates(ctx context.Context, candidates []store.Com
 		return nil
 	}
 
+	writeRetained := func(oldSegID string, hdr format.RSEGHeader, name string, payload io.Reader) error {
+		hdrBytes, err := hdr.EncodeBytes()
+		if err != nil {
+			return err
+		}
+		if hdr.PayloadLen > math.MaxInt64-uint64(len(hdrBytes)) {
+			return fmt.Errorf("retained record %s/%s in %s exceeds int64 length", hdr.Type, name, oldSegID)
+		}
+		recTotal := int64(len(hdrBytes)) + int64(hdr.PayloadLen)
+		if currOut != nil && currOut.size > 0 && currOut.size+recTotal > c.segmentMaxSize {
+			if err := flushCurrOut(); err != nil {
+				return err
+			}
+		}
+		if currOut == nil {
+			if err := openNextOut(); err != nil {
+				return err
+			}
+		}
+
+		if _, err := currOut.file.Write(hdrBytes); err != nil {
+			return err
+		}
+		payloadOffset := currOut.size + int64(len(hdrBytes))
+		bufPtr := getIOBuf()
+		copied, copyErr := io.CopyBuffer(currOut.file, payload, *bufPtr)
+		putIOBuf(bufPtr)
+		if copyErr != nil {
+			return fmt.Errorf("copy/verify retained payload %s in %s: %w", store.ObjectKey(hdr.Repo, hdr.Type, name), oldSegID, copyErr)
+		}
+		if uint64(copied) != hdr.PayloadLen {
+			return fmt.Errorf("short retained payload %s in %s: got %d bytes, want %d", store.ObjectKey(hdr.Repo, hdr.Type, name), oldSegID, copied, hdr.PayloadLen)
+		}
+		currOut.size += recTotal
+
+		moves = append(moves, store.CompactMove{
+			Repo:             hdr.Repo,
+			Type:             hdr.Type,
+			Name:             name,
+			OldSegID:         oldSegID,
+			NewSegID:         currOut.segID,
+			NewPayloadOffset: payloadOffset,
+		})
+		return nil
+	}
+
 	for _, cand := range candidates {
 		retained, err := c.store.SegmentRetainedObjects(ctx, cand.SegID, graceCutoff)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, stats, err
 		}
 		if len(retained) == 0 {
 			sourceSegIDs = append(sourceSegIDs, cand.SegID)
@@ -385,81 +480,106 @@ func (c *Compactor) repackCandidates(ctx context.Context, candidates []store.Com
 		}
 		if currOut == nil {
 			if err := checkScratchHeadroom(); err != nil {
-				return nil, nil, nil, err
+				return nil, nil, nil, stats, err
 			}
 		}
 
-		rc, _, err := c.dataRemote.GetStream(ctx, "/segments/"+cand.SegID+".seg")
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("stream candidate segment %s: %w", cand.SegID, err)
-		}
-
-		streamErr := func() error {
-			defer func() { _ = rc.Close() }()
-			for {
-				hdr, err := format.ReadRSEGHeader(rc)
-				if errors.Is(err, io.EOF) {
-					return nil
-				}
-				if err != nil {
-					return fmt.Errorf("read RSEG header in %s: %w", cand.SegID, err)
-				}
-				name := format.ObjectNameFromDigest(hdr.Type, hdr.SHA256)
-				key := store.ObjectKey(hdr.Repo, hdr.Type, name)
-				_, keep := retained[key]
-
-				if !keep {
-					if err := skipAndVerifyPayload(rc, hdr.PayloadLen, hdr.SHA256); err != nil {
-						return fmt.Errorf("verify skipped payload %s in %s: %w", key, cand.SegID, err)
-					}
-					continue
-				}
-
-				hdrBytes, err := hdr.EncodeBytes()
-				if err != nil {
-					return err
-				}
-				recTotal := int64(len(hdrBytes)) + int64(hdr.PayloadLen)
-				if currOut != nil && currOut.size > 0 && currOut.size+recTotal > c.segmentMaxSize {
-					if err := flushCurrOut(); err != nil {
-						return err
-					}
-				}
-				if currOut == nil {
-					if err := openNextOut(); err != nil {
-						return err
-					}
-				}
-
-				if _, err := currOut.file.Write(hdrBytes); err != nil {
-					return err
-				}
-				payloadOffset := currOut.size + int64(len(hdrBytes))
-				if err := copyAndVerifyPayload(currOut.file, rc, hdr.PayloadLen, hdr.SHA256); err != nil {
-					return fmt.Errorf("copy/verify retained payload %s in %s: %w", key, cand.SegID, err)
-				}
-				currOut.size += recTotal
-
-				moves = append(moves, store.CompactMove{
-					Repo:             hdr.Repo,
-					Type:             hdr.Type,
-					Name:             name,
-					OldSegID:         cand.SegID,
-					NewSegID:         currOut.segID,
-					NewPayloadOffset: payloadOffset,
-				})
+		if c.readMode == CompactReadFullStream {
+			if err := c.repackCandidateFullStream(ctx, cand, retained, &stats, writeRetained); err != nil {
+				return nil, nil, nil, stats, err
 			}
-		}()
-		if streamErr != nil {
-			return nil, nil, nil, streamErr
+		} else {
+			if err := c.repackCandidateRange(ctx, cand, retained, &stats, writeRetained); err != nil {
+				return nil, nil, nil, stats, err
+			}
 		}
 		sourceSegIDs = append(sourceSegIDs, cand.SegID)
 	}
 
 	if err := flushCurrOut(); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, stats, err
 	}
-	return newSegments, moves, sourceSegIDs, nil
+	return newSegments, moves, sourceSegIDs, stats, nil
+}
+
+func (c *Compactor) repackCandidateRange(
+	ctx context.Context,
+	cand store.CompactCandidate,
+	retained map[string]store.ObjectRecord,
+	stats *compactRepackStats,
+	writeRetained func(oldSegID string, hdr format.RSEGHeader, name string, payload io.Reader) error,
+) error {
+	objects := make([]store.ObjectRecord, 0, len(retained))
+	for _, rec := range retained {
+		objects = append(objects, rec)
+	}
+	fetchStats, err := FetchSegmentObjects(ctx, c.dataRemote, cand.SegID, objects, SegmentFetchOptions{
+		MaxGapBytes: c.rangeMaxGap,
+	}, func(rec store.ObjectRecord, payload io.Reader) error {
+		hdr := format.RSEGHeader{
+			Type:       rec.Type,
+			Repo:       rec.Repo,
+			SHA256:     rec.SHA256,
+			PayloadLen: uint64(rec.Size),
+		}
+		return writeRetained(cand.SegID, hdr, rec.Name, payload)
+	})
+	stats.rangeRequests += fetchStats.RangeRequests
+	stats.bytesDownloaded += fetchStats.BytesRequested
+	if err != nil {
+		return fmt.Errorf("range-fetch candidate segment %s: %w", cand.SegID, err)
+	}
+	return nil
+}
+
+func (c *Compactor) repackCandidateFullStream(
+	ctx context.Context,
+	cand store.CompactCandidate,
+	retained map[string]store.ObjectRecord,
+	stats *compactRepackStats,
+	writeRetained func(oldSegID string, hdr format.RSEGHeader, name string, payload io.Reader) error,
+) error {
+	rc, contentLen, err := c.dataRemote.GetStream(ctx, "/segments/"+cand.SegID+".seg")
+	if err != nil {
+		return fmt.Errorf("stream candidate segment %s: %w", cand.SegID, err)
+	}
+	defer func() { _ = rc.Close() }()
+	if contentLen > 0 {
+		stats.bytesDownloaded += contentLen
+	} else {
+		stats.bytesDownloaded += cand.TotalBytes
+	}
+
+	for {
+		hdr, err := format.ReadRSEGHeader(rc)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read RSEG header in %s: %w", cand.SegID, err)
+		}
+		if hdr.PayloadLen > math.MaxInt64 {
+			return fmt.Errorf("record payload length %d overflows int64 in %s", hdr.PayloadLen, cand.SegID)
+		}
+		name := format.ObjectNameFromDigest(hdr.Type, hdr.SHA256)
+		key := store.ObjectKey(hdr.Repo, hdr.Type, name)
+		_, keep := retained[key]
+
+		if !keep {
+			if err := skipAndVerifyPayload(rc, hdr.PayloadLen, hdr.SHA256); err != nil {
+				return fmt.Errorf("verify skipped payload %s in %s: %w", key, cand.SegID, err)
+			}
+			continue
+		}
+
+		vpr := newVerifyingPayloadReader(rc, int64(hdr.PayloadLen), hdr.SHA256, false)
+		if err := writeRetained(cand.SegID, hdr, name, vpr); err != nil {
+			return err
+		}
+		if err := vpr.DrainAndVerify(); err != nil {
+			return fmt.Errorf("verify retained payload %s in %s: %w", key, cand.SegID, err)
+		}
+	}
 }
 
 func skipAndVerifyPayload(r io.Reader, length uint64, expected [32]byte) error {
@@ -478,7 +598,7 @@ func copyAndVerifyPayload(dst io.Writer, src io.Reader, length uint64, expected 
 		return io.ErrUnexpectedEOF
 	}
 	if !subtleEqualHash(hasher.Sum(nil), expected[:]) {
-		return errors.New("SHA-256 mismatch")
+		return ErrPayloadChecksumMismatch
 	}
 	return nil
 }

@@ -692,6 +692,8 @@ func TestNewCompactorRejectsInvalidConfig(t *testing.T) {
 		{Store: st, DataRemote: rem, Flusher: fl, Pins: pins, Staging: sb, CompactThreshold: math.Inf(1)},
 		{Store: st, DataRemote: rem, Flusher: fl, Pins: pins, Staging: sb, CompactThreshold: math.Inf(-1)},
 		{Store: st, DataRemote: rem, Flusher: fl, Pins: pins, Staging: sb, MinFreeDisk: -1},
+		{Store: st, DataRemote: rem, Flusher: fl, Pins: pins, Staging: sb, ReadMode: CompactReadMode("invalid")},
+		{Store: st, DataRemote: rem, Flusher: fl, Pins: pins, Staging: sb, RangeMaxGap: -1},
 	}
 	for i, cfg := range invalid {
 		if _, err := NewCompactor(cfg); err == nil {
@@ -2028,5 +2030,241 @@ func TestHydrateMidStreamDropDegradesWhileDigestMismatchFails(t *testing.T) {
 	_, _, err = HydrateMissingPinnedMetaBestEffort(ctx, st, corruptRem, logger)
 	if err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
 		t.Fatalf("digest mismatch err = %v, want fatal SHA-256 mismatch", err)
+	}
+}
+
+func TestCompactorRangeModeSkipsDeadBytesAndFullStreamFallback(t *testing.T) {
+	runMode := func(t *testing.T, mode CompactReadMode) (rangeCalls, streamCalls, rangeBytes, segBytes int64) {
+		t.Helper()
+		ctx := context.Background()
+		dir := t.TempDir()
+		st, err := store.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		rem := newCountingRangeRemote()
+		metaRem := newFullMemRemote()
+		sb := NewStagingBudget(64<<20, 0)
+		cm, _ := NewCacheManager(st, 64<<20, sb)
+		pins := NewReaderPins()
+		fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, MetaRemote: metaRem, Cache: cm, Staging: sb})
+
+		comp, err := NewCompactor(CompactorConfig{
+			Store:            st,
+			DataRemote:       rem,
+			Flusher:          fl,
+			Pins:             pins,
+			Staging:          sb,
+			SegmentMaxSize:   1 << 20,
+			TombstoneGrace:   10 * time.Second,
+			CompactThreshold: 0.35,
+			MinSegmentAge:    time.Millisecond,
+			DrainDelay:       time.Millisecond,
+			MinFreeDisk:      1024,
+			ReadMode:         mode,
+			RangeMaxGap:      4096,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := st.EnsureRepo(ctx, "team/app", time.Now().Unix()); err != nil {
+			t.Fatal(err)
+		}
+
+		keepA := bytes.Repeat([]byte("A"), 2048)
+		dead1 := bytes.Repeat([]byte("X"), 64*1024)
+		keepB := bytes.Repeat([]byte("B"), 2048)
+		dead2 := bytes.Repeat([]byte("Y"), 64*1024)
+		zeroData := []byte{}
+
+		stageInRepo := func(repo string, payload []byte) string {
+			t.Helper()
+			sum := sha256.Sum256(payload)
+			name := format.ObjectNameFromDigest(format.TypeData, sum)
+			sn := formatStagingFilename(repo, format.TypeData, name)
+			if err := os.WriteFile(st.StagingPath(sn), payload, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			sb.Reserve(ctx, int64(len(payload)), nil)
+			if _, err := st.UpsertStagedObject(ctx, repo, format.TypeData, name, int64(len(payload)), sum, sn, time.Now().Unix()); err != nil {
+				t.Fatal(err)
+			}
+			return name
+		}
+
+		keepAName := stageInRepo("", keepA)
+		dead1Name := stageInRepo("", dead1)
+		keepBName := stageInRepo("team/app", keepB)
+		dead2Name := stageInRepo("", dead2)
+		zeroName := stageInRepo("", zeroData)
+
+		if err := fl.FlushAndPublish(ctx); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(1100 * time.Millisecond)
+
+		segsBefore, err := st.ActiveSegments(ctx)
+		if err != nil || len(segsBefore) != 1 {
+			t.Fatalf("ActiveSegments before = %+v err=%v", segsBefore, err)
+		}
+		oldSegID := segsBefore[0].SegID
+		segBytes = segsBefore[0].TotalBytes
+
+		expiredAt := time.Now().Add(-60 * time.Second).Unix()
+		if _, err := st.DeleteObject(ctx, "", format.TypeData, dead1Name, expiredAt); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.DeleteObject(ctx, "", format.TypeData, dead2Name, expiredAt); err != nil {
+			t.Fatal(err)
+		}
+
+		rem.getRangeCalls.Store(0)
+		rem.getStreamCalls.Store(0)
+		rem.rangeBytes.Store(0)
+
+		if err := comp.CompactOnce(ctx); err != nil {
+			t.Fatalf("CompactOnce(%s) failed: %v", mode, err)
+		}
+
+		rangeCalls = rem.getRangeCalls.Load()
+		streamCalls = rem.getStreamCalls.Load()
+		rangeBytes = rem.rangeBytes.Load()
+
+		// Verify all retained objects moved to a new segment with valid RSEG headers and payloads.
+		for _, tc := range []struct {
+			repo string
+			name string
+			want []byte
+		}{
+			{"", keepAName, keepA},
+			{"team/app", keepBName, keepB},
+			{"", zeroName, zeroData},
+		} {
+			rec, ok, lerr := st.LookupActiveObject(ctx, tc.repo, format.TypeData, tc.name)
+			if lerr != nil || !ok || rec.SegID == oldSegID {
+				t.Fatalf("mode %s: object %s/%s not moved: rec=%+v ok=%v err=%v", mode, tc.repo, tc.name, rec, ok, lerr)
+			}
+			if len(tc.want) == 0 {
+				if rec.Size != 0 || rec.SHA256 != emptyPayloadSHA256 {
+					t.Fatalf("mode %s: zero-byte object mismatch: %+v", mode, rec)
+				}
+				continue
+			}
+			rc, gerr := rem.GetRange(ctx, "/segments/"+rec.SegID+".seg", rec.PayloadOffset, rec.PayloadOffset+rec.Size-1)
+			if gerr != nil {
+				t.Fatalf("mode %s: GetRange relocated %s: %v", mode, tc.name, gerr)
+			}
+			got, _ := io.ReadAll(rc)
+			_ = rc.Close()
+			if !bytes.Equal(got, tc.want) {
+				t.Fatalf("mode %s: relocated payload mismatch for %s", mode, tc.name)
+			}
+		}
+
+		return rangeCalls, streamCalls, rangeBytes, segBytes
+	}
+
+	t.Run("range mode skips dead bytes", func(t *testing.T) {
+		rangeCalls, streamCalls, rangeBytes, segBytes := runMode(t, CompactReadRange)
+		if streamCalls != 0 {
+			t.Fatalf("range mode made %d GetStream calls, want 0", streamCalls)
+		}
+		if rangeCalls == 0 {
+			t.Fatal("range mode made 0 GetRange calls, want >= 1")
+		}
+		if rangeBytes >= segBytes/4 {
+			t.Fatalf("range mode downloaded %d bytes out of %d-byte segment; expected large savings", rangeBytes, segBytes)
+		}
+	})
+
+	t.Run("stream mode uses full segment GetStream", func(t *testing.T) {
+		rangeCalls, streamCalls, _, _ := runMode(t, CompactReadFullStream)
+		if streamCalls != 1 {
+			t.Fatalf("stream mode made %d GetStream calls, want 1", streamCalls)
+		}
+		if rangeCalls != 0 {
+			t.Fatalf("stream mode made %d GetRange calls, want 0", rangeCalls)
+		}
+	})
+}
+
+func TestCompactorRangeModeAbortsOnCorruptRetainedPayload(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := newFullMemRemote()
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+	pins := NewReaderPins()
+	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+	comp, err := NewCompactor(CompactorConfig{
+		Store:            st,
+		DataRemote:       rem,
+		Flusher:          fl,
+		Pins:             pins,
+		Staging:          sb,
+		SegmentMaxSize:   1 << 20,
+		TombstoneGrace:   10 * time.Second,
+		CompactThreshold: 0.35,
+		MinSegmentAge:    time.Millisecond,
+		DrainDelay:       time.Millisecond,
+		MinFreeDisk:      1024,
+		ReadMode:         CompactReadRange,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	keepName := stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("K"), 1024))
+	deadName := stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("D"), 16*1024))
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1100 * time.Millisecond)
+
+	if _, err := st.DeleteObject(ctx, "", format.TypeData, deadName, time.Now().Add(-60*time.Second).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	rec, ok, err := st.LookupActiveObject(ctx, "", format.TypeData, keepName)
+	if err != nil || !ok {
+		t.Fatalf("LookupActiveObject keepName: ok=%v err=%v", ok, err)
+	}
+
+	// Corrupt 1 byte inside the retained payload in the remote segment.
+	rc, _, err := rem.GetStream(ctx, "/segments/"+rec.SegID+".seg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	raw[rec.PayloadOffset] ^= 0xff
+	if err := rem.Put(ctx, "/segments/"+rec.SegID+".seg", int64(len(raw)), func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(raw)), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := comp.CompactOnce(ctx); !errors.Is(err, ErrPayloadChecksumMismatch) {
+		t.Fatalf("CompactOnce on corrupt retained payload = %v, want ErrPayloadChecksumMismatch", err)
+	}
+
+	// Source segment must remain ACTIVE and tmp/ must have no leftover compact-*.seg files.
+	activeSegs, err := st.ActiveSegments(ctx)
+	if err != nil || len(activeSegs) != 1 || activeSegs[0].SegID != rec.SegID {
+		t.Fatalf("expected original segment still ACTIVE, got %+v err=%v", activeSegs, err)
+	}
+	tmpEntries, _ := os.ReadDir(st.TmpDir())
+	for _, ent := range tmpEntries {
+		if strings.HasPrefix(ent.Name(), "compact-") {
+			t.Fatalf("leftover temp compaction file %s after abort", ent.Name())
+		}
 	}
 }

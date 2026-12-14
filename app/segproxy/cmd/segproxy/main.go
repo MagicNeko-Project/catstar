@@ -134,6 +134,7 @@ type commonConfig struct {
 	compactInterval      time.Duration
 	compactMinSegmentAge time.Duration
 	compactDrainDelay    time.Duration
+	compactReadMode      string
 	listenAddr           string
 	tlsCertPath          string
 	tlsKeyPath           string
@@ -158,6 +159,7 @@ func defaultCommonConfig() commonConfig {
 		compactInterval:      24 * time.Hour,
 		compactMinSegmentAge: 24 * time.Hour,
 		compactDrainDelay:    1 * time.Hour,
+		compactReadMode:      string(proxy.CompactReadRange),
 	}
 }
 
@@ -187,6 +189,7 @@ func runServe(args []string) int {
 	fs.DurationVar(&cfg.compactInterval, "compact-interval", cfg.compactInterval, "Interval between compaction sweeps")
 	fs.DurationVar(&cfg.compactMinSegmentAge, "compact-min-segment-age", cfg.compactMinSegmentAge, "Minimum age of an ACTIVE segment before compaction considers repacking it")
 	fs.DurationVar(&cfg.compactDrainDelay, "compact-drain-delay", cfg.compactDrainDelay, "Delay after repacking before deleting DRAINING source segments remotely")
+	fs.StringVar(&cfg.compactReadMode, "compact-read-mode", cfg.compactReadMode, "How compaction reads retained objects from sparse segments (range or stream)")
 	fs.StringVar(&cfg.htpasswdPath, "htpasswd", cfg.htpasswdPath, "Optional htpasswd file for Basic Auth")
 	fs.BoolVar(&cfg.privateRepos, "private-repos", cfg.privateRepos, "Restrict each authenticated user to /<user> and /<user>/* repos (requires --htpasswd)")
 	fs.StringVar(&cfg.tlsCertPath, "tls-cert", cfg.tlsCertPath, "Optional PEM certificate file to enable HTTPS on --listen (auto-reloads on change)")
@@ -274,6 +277,11 @@ func runServe(args []string) int {
 	}
 	if cfg.compactDrainDelay <= 0 {
 		fmt.Fprintln(os.Stderr, "invalid --compact-drain-delay: must be positive")
+		return 2
+	}
+	compactReadMode, err := proxy.ParseCompactReadMode(cfg.compactReadMode)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid --compact-read-mode: %v\n", err)
 		return 2
 	}
 	if cfg.privateRepos && cfg.htpasswdPath == "" {
@@ -372,6 +380,7 @@ func runServe(args []string) int {
 		CompactInterval:  cfg.compactInterval,
 		MinSegmentAge:    cfg.compactMinSegmentAge,
 		DrainDelay:       cfg.compactDrainDelay,
+		ReadMode:         compactReadMode,
 		Logger:           logger,
 	})
 	if err != nil {

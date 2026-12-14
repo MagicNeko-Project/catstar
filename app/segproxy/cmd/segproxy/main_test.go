@@ -71,6 +71,7 @@ func TestRunServeRejectsInvalidFlags(t *testing.T) {
 		{"--data-remote", "http://127.0.0.1:8081", "--compact-interval", "0s"},
 		{"--data-remote", "http://127.0.0.1:8081", "--compact-min-segment-age", "0s"},
 		{"--data-remote", "http://127.0.0.1:8081", "--compact-drain-delay", "0s"},
+		{"--data-remote", "http://127.0.0.1:8081", "--compact-read-mode", "bogus"},
 		{"--data-remote", "http://127.0.0.1:8081", "--segment-size", "0"},
 		{"--data-remote", "http://127.0.0.1:8081", "--disk-cap", "0"},
 		{"--data-remote", "http://127.0.0.1:8081", "--staging-cap", "0"},
