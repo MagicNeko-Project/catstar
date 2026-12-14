@@ -214,6 +214,26 @@ func buildRuntimePlan(cfg config.NodeConfig, runtimeDir string, warn io.Writer) 
 // .stfolder markers, then reconciles managed .stignore files.
 func InitFolders(cfg config.NodeConfig) ([]FolderInitResult, error) {
 	ids := sortedFolderIDs(cfg.Folders)
+
+	// Preflight all existing folder paths before mutating disk so unmanaged .stignore
+	// files or non-directory paths fail closed without creating partial state.
+	for _, id := range ids {
+		folder := cfg.Folders[id]
+		folderPath := filepath.Clean(folder.Path)
+		info, err := os.Stat(folderPath)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			continue
+		case err != nil:
+			return nil, fmt.Errorf("stat folder %q directory %q: %w", id, folderPath, err)
+		case !info.IsDir():
+			return nil, fmt.Errorf("folder %q path %q exists and is not a directory", id, folderPath)
+		}
+		if _, _, err := readStignoreForReconcile(folderPath, folder.Ignore); err != nil {
+			return nil, fmt.Errorf("reconcile .stignore for folder %q: %w", id, err)
+		}
+	}
+
 	results := make([]FolderInitResult, 0, len(ids))
 
 	for _, id := range ids {
@@ -439,6 +459,19 @@ func checkFolderMounted(folderPath string) (mounted bool, reason string, err err
 
 func readStignoreForReconcile(folderPath string, patterns []string) (existing []byte, existed bool, err error) {
 	ignorePath := filepath.Join(folderPath, stignoreFilename)
+	info, err := os.Lstat(ignorePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		if len(patterns) > 0 {
+			return nil, true, fmt.Errorf("refusing to overwrite unmanaged symlink %s; merge its patterns into YAML ignore and remove the symlink", ignorePath)
+		}
+		return nil, true, nil
+	}
 	existing, err = os.ReadFile(ignorePath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

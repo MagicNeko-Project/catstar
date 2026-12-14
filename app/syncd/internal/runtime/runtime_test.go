@@ -582,3 +582,127 @@ folders:
 		t.Fatalf("adopted .stignore got %q, want %q", string(gotAdopted), wantAdopted)
 	}
 }
+
+func TestInitFoldersPreflightsUnmanagedStignoreWithoutPartialWrites(t *testing.T) {
+	base := t.TempDir()
+	identDir := filepath.Join(base, "identity")
+	dataDir := filepath.Join(base, "data")
+	alphaPath := filepath.Join(base, "alpha")
+	betaPath := filepath.Join(base, "beta")
+
+	if err := os.MkdirAll(betaPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	betaIgnore := filepath.Join(betaPath, stignoreFilename)
+	handAuthored := []byte("secrets/\n")
+	if err := os.WriteFile(betaIgnore, handAuthored, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.ParseNode([]byte(`
+kind: node
+identity: ` + identDir + `
+data_dir: ` + dataDir + `
+folders:
+  alpha:
+    path: ` + alphaPath + `
+    ignore:
+      - "*.tmp"
+  beta:
+    path: ` + betaPath + `
+    ignore:
+      - "*.bak"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := InitFolders(cfg); err == nil || !strings.Contains(err.Error(), "unmanaged") {
+		t.Fatalf("expected unmanaged .stignore error from InitFolders, got %v", err)
+	}
+	if _, err := os.Stat(alphaPath); !os.IsNotExist(err) {
+		t.Fatalf("InitFolders created earlier folder %q despite preflight failure", alphaPath)
+	}
+	if _, err := os.Stat(filepath.Join(betaPath, stfolderMarker)); !os.IsNotExist(err) {
+		t.Fatalf("InitFolders created .stfolder in %q despite unmanaged .stignore failure", betaPath)
+	}
+	got, err := os.ReadFile(betaIgnore)
+	if err != nil || !bytes.Equal(got, handAuthored) {
+		t.Fatalf("InitFolders modified unmanaged .stignore: got %q (err=%v)", string(got), err)
+	}
+}
+
+func TestSymlinkStignoreRefusedWhenPatternsSetAndPreservedWhenEmpty(t *testing.T) {
+	base := t.TempDir()
+	identDir := filepath.Join(base, "identity")
+	dataDir := filepath.Join(base, "data")
+	runtimeDir := filepath.Join(base, "runtime")
+	folderPath := filepath.Join(base, "notes")
+
+	if _, _, err := identity.EnsureIdentity(identDir, identity.DefaultNodeCommonName); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(folderPath, stfolderMarker), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ignorePath := filepath.Join(folderPath, stignoreFilename)
+	danglingTarget := filepath.Join(base, "unmounted-dotfiles-ignore")
+	if err := os.Symlink(danglingTarget, ignorePath); err != nil {
+		t.Fatalf("create dangling symlink: %v", err)
+	}
+
+	cfgWithPatterns, err := config.ParseNode([]byte(`
+kind: node
+identity: ` + identDir + `
+data_dir: ` + dataDir + `
+runtime_dir: ` + runtimeDir + `
+folders:
+  notes:
+    path: ` + folderPath + `
+    ignore:
+      - "*.tmp"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := PrepareRuntime(cfgWithPatterns, runtimeDir, nil); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("expected symlink refusal error, got %v", err)
+	}
+	if target, err := os.Readlink(ignorePath); err != nil || target != danglingTarget {
+		t.Fatalf("dangling .stignore symlink was altered: target=%q err=%v", target, err)
+	}
+
+	// Even when a symlink points to a file containing the managed header, empty YAML ignore
+	// must preserve the symlink rather than removing it.
+	managedTarget := filepath.Join(base, "external-managed-ignore")
+	if err := os.WriteFile(managedTarget, []byte(managedIgnoreHeader+"*.tmp\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(ignorePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(managedTarget, ignorePath); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgEmptyIgnore, err := config.ParseNode([]byte(`
+kind: node
+identity: ` + identDir + `
+data_dir: ` + dataDir + `
+runtime_dir: ` + runtimeDir + `
+folders:
+  notes:
+    path: ` + folderPath + `
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PrepareRuntime(cfgEmptyIgnore, runtimeDir, nil); err != nil {
+		t.Fatalf("PrepareRuntime failed with symlink .stignore and empty ignore: %v", err)
+	}
+	if target, err := os.Readlink(ignorePath); err != nil || target != managedTarget {
+		t.Fatalf("symlink .stignore was removed or modified when ignore was empty: target=%q err=%v", target, err)
+	}
+}
