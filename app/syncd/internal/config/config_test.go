@@ -2271,6 +2271,71 @@ folders:
 `,
 			wantErr: "filesystem root",
 		},
+		{
+			name: "control_api_key_overlaps_folder",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+control:
+  socket: /srv/notes.sock
+folders:
+  notes:
+    path: /srv/notes.key
+`,
+			wantErr: "control API key path",
+		},
+		{
+			name: "control_api_key_contains_runtime_dir",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+runtime_dir: /run/syncd/api.key
+control:
+  socket: /run/syncd/api.sock
+`,
+			wantErr: "control API key path",
+		},
+		{
+			name: "control_api_key_overlaps_identity",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/id.key
+data_dir: /var/lib/syncd/data
+control:
+  socket: /var/lib/syncd/id.sock
+`,
+			wantErr: "control API key path",
+		},
+		{
+			name: "control_api_key_overlaps_data_dir",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data.key
+control:
+  socket: /var/lib/syncd/data.sock
+`,
+			wantErr: "control API key path",
+		},
+		{
+			name: "control_api_key_overlaps_versioning_path",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+control:
+  socket: /srv/ver.sock
+folders:
+  notes:
+    path: /srv/notes
+    versioning:
+      type: simple
+      path: /srv/ver.key
+`,
+			wantErr: "control API key path",
+		},
 	}
 
 	for _, tc := range rejected {

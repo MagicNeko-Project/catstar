@@ -1029,6 +1029,13 @@ func (cfg NodeConfig) Validate() error {
 			if PathsOverlap(cleanSocket, cleanDataDir) {
 				return fmt.Errorf("control.socket %q must not overlap data_dir %q", sock, cfg.DataDir)
 			}
+			cleanAPIKey := APIKeyPath(cleanSocket)
+			if PathsOverlap(cleanAPIKey, cleanIdentity) {
+				return fmt.Errorf("control API key path %q (derived from control.socket %q) must not overlap identity directory %q", cleanAPIKey, sock, cfg.Identity)
+			}
+			if PathsOverlap(cleanAPIKey, cleanDataDir) {
+				return fmt.Errorf("control API key path %q (derived from control.socket %q) must not overlap data_dir %q", cleanAPIKey, sock, cfg.DataDir)
+			}
 		}
 	}
 
@@ -1074,6 +1081,10 @@ func (cfg NodeConfig) ValidateRuntimeDir(runtimeDir string) error {
 		cleanSock := filepath.Clean(sock)
 		if pathContains(cleanSock, cleanRuntime) {
 			return fmt.Errorf("control.socket %q must not equal or contain runtime_dir %q", sock, runtimeDir)
+		}
+		cleanAPIKey := APIKeyPath(cleanSock)
+		if pathContains(cleanAPIKey, cleanRuntime) {
+			return fmt.Errorf("control API key path %q (derived from control.socket %q) must not equal or contain runtime_dir %q", cleanAPIKey, sock, runtimeDir)
 		}
 	}
 	for _, id := range sortedKeys(cfg.Folders) {
@@ -1189,6 +1200,10 @@ func (cfg NodeConfig) validatePeers() error {
 func (cfg NodeConfig) validateFolders(cleanSocket string) error {
 	cleanIdentity := filepath.Clean(cfg.Identity)
 	cleanDataDir := filepath.Clean(cfg.DataDir)
+	var cleanAPIKey string
+	if cleanSocket != "" {
+		cleanAPIKey = APIKeyPath(cleanSocket)
+	}
 	type labeledPath struct {
 		id   string
 		path string
@@ -1217,8 +1232,13 @@ func (cfg NodeConfig) validateFolders(cleanSocket string) error {
 		if PathsOverlap(cleanPath, cleanIdentity) || PathsOverlap(cleanPath, cleanDataDir) {
 			return fmt.Errorf("folders.%s.path %q must not overlap identity, data_dir, or runtime_dir", id, cleanPath)
 		}
-		if cleanSocket != "" && PathsOverlap(cleanSocket, cleanPath) {
-			return fmt.Errorf("control.socket %q must not overlap folders.%s.path %q", cleanSocket, id, cleanPath)
+		if cleanSocket != "" {
+			if PathsOverlap(cleanSocket, cleanPath) {
+				return fmt.Errorf("control.socket %q must not overlap folders.%s.path %q", cleanSocket, id, cleanPath)
+			}
+			if PathsOverlap(cleanAPIKey, cleanPath) {
+				return fmt.Errorf("control API key path %q (derived from control.socket %q) must not overlap folders.%s.path %q", cleanAPIKey, cleanSocket, id, cleanPath)
+			}
 		}
 
 		switch folder.Mode {
@@ -1397,8 +1417,14 @@ func validateFolderVersioning(id string, folder FolderConfig, cleanFolderPath, c
 		if PathsOverlap(cleanVerPath, cleanIdentity) || PathsOverlap(cleanVerPath, cleanDataDir) {
 			return "", fmt.Errorf("folders.%s.versioning.path %q must not overlap identity, data_dir, or runtime_dir", id, cleanVerPath)
 		}
-		if cleanSocket != "" && PathsOverlap(cleanVerPath, cleanSocket) {
-			return "", fmt.Errorf("control.socket %q must not overlap folders.%s.versioning.path %q", cleanSocket, id, cleanVerPath)
+		if cleanSocket != "" {
+			if PathsOverlap(cleanVerPath, cleanSocket) {
+				return "", fmt.Errorf("control.socket %q must not overlap folders.%s.versioning.path %q", cleanSocket, id, cleanVerPath)
+			}
+			cleanAPIKey := APIKeyPath(cleanSocket)
+			if PathsOverlap(cleanVerPath, cleanAPIKey) {
+				return "", fmt.Errorf("control API key path %q (derived from control.socket %q) must not overlap folders.%s.versioning.path %q", cleanAPIKey, cleanSocket, id, cleanVerPath)
+			}
 		}
 		return cleanVerPath, nil
 	}
