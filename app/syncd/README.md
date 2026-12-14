@@ -13,10 +13,10 @@ Stateless declarative compiler and `execve` launcher for hardened, private Synct
   - STUN disabled (`stunKeepaliveStartS=0`, `stunKeepaliveMinS=0`, explicit empty `<stunServer>`).
   - Public relay pool impossible: `<relaysEnabled>` is enabled only when explicit private `transport.relays` are configured, and `"default"`/`dynamic+...` addresses are rejected during YAML validation.
   - Outbound-only nodes (`listen: []`, `relays: []`) emit explicit empty `<listenAddress></listenAddress>` so Syncthing's default listeners are cleanly suppressed.
-  - Usage reporting (`urAccepted=-1`), crash reporting (`crashReportingEnabled=false`), auto-upgrades (`autoUpgradeIntervalH=0` + `--no-upgrade` + `STNOUPGRADE=1`), browser auto-launch (`--no-browser`), port probing (`--no-port-probing`), remote device name overwrites, `introducer`, and `autoAcceptFolders` are all disabled.
+  - Usage reporting (`urAccepted=-1`), crash reporting (`crashReportingEnabled=false`), auto-upgrades (`autoUpgradeIntervalH=0` + `--no-upgrade` + `STNOUPGRADE=1`), browser auto-launch (`--no-browser`), port probing (`STNOPORTPROBING=1` and pre-compiled `config.xml`), remote device name overwrites, `introducer`, and `autoAcceptFolders` are all disabled.
   - Emits `<configuration version="37">` for compatibility with both Syncthing v1.23+ distro packages and Syncthing v2.x.
 - **Mount safety and `.stignore`:**
-  - `run` never creates missing folder paths or `.stfolder` markers; managed `.stignore` files (using Syncthing's `//` comment header) are reconciled only when both the folder directory and `.stfolder` already exist, and written only when bytes change.
+  - `run` never creates missing folder paths or `.stfolder` markers; managed `.stignore` files (using Syncthing's `//` comment header) are reconciled only when both the folder directory and `.stfolder` already exist, and written only when bytes change. On a fresh database (`seq == 0`), Syncthing itself still creates missing folder roots on startup unless prevented by OS/systemd mount controls (e.g. `RequiresMountsFor=` or immutable mountpoints).
   - First-time folder creation is explicit via `syncd init-folders`.
 - **Optional local control socket:**
   - Omit `control_socket` to emit `<gui enabled="false">` and disable Syncthing's HTTP stack completely.

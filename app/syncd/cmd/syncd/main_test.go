@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/MagicNeko-Project/syncd/internal/client"
 	"github.com/MagicNeko-Project/syncd/internal/config"
@@ -170,14 +172,20 @@ folders:
 		t.Fatalf("expected 1 conflict, got %+v", conflictReport)
 	}
 
-	// 8. run --dry-run
+	// 8. run --dry-run (must not create runtime_dir or api.key)
 	stdout.Reset()
 	stderr.Reset()
 	if code := runCLI([]string{"run", "-c", nodeCfgPath, "--dry-run"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("run --dry-run failed (code %d): %s", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "--no-port-probing") || !strings.Contains(stdout.String(), "--no-upgrade") {
+	if strings.Contains(stdout.String(), "--no-port-probing") || !strings.Contains(stdout.String(), "--no-upgrade") {
 		t.Fatalf("unexpected dry-run output:\n%s", stdout.String())
+	}
+	if _, err := os.Stat(runtimeDir); !os.IsNotExist(err) {
+		t.Fatalf("run --dry-run unexpectedly created runtime_dir %q", runtimeDir)
+	}
+	if _, err := os.Stat(config.APIKeyPath(socketPath)); !os.IsNotExist(err) {
+		t.Fatalf("run --dry-run unexpectedly created api.key %q", config.APIKeyPath(socketPath))
 	}
 
 	// 9. relay workflow: init --relay, relay-id, validate --relay, relay --dry-run
@@ -311,6 +319,14 @@ func TestCLIControlSocketSubcommands(t *testing.T) {
 				t.Fatalf("post-positional rescan query got %q, want folder=notes&sub=subdir%%2Ffile.txt", lastScanQuery)
 			}
 		}
+		if len(sub) == 2 && sub[1] == "--help" {
+			if !strings.Contains(stdout.String(), "--config") {
+				t.Fatalf("%v help missing from stdout (stdout=%q, stderr=%q)", sub, stdout.String(), stderr.String())
+			}
+			if stderr.Len() != 0 {
+				t.Fatalf("%v wrote unexpected help output to stderr: %q", sub, stderr.String())
+			}
+		}
 	}
 
 	// Unknown flags and invalid CLI paths must print diagnostics to stderr and exit 2.
@@ -323,6 +339,9 @@ func TestCLIControlSocketSubcommands(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		if code := runCLI(bad, &stdout, &stderr); code != 2 {
 			t.Fatalf("subcommand %v got exit code %d, want 2 (stderr=%q)", bad, code, stderr.String())
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("subcommand %v wrote unexpected stdout on error: %q", bad, stdout.String())
 		}
 		if strings.TrimSpace(stderr.String()) == "" {
 			t.Fatalf("subcommand %v exited 2 with empty stderr", bad)
@@ -367,9 +386,11 @@ func TestRealExecveHandoffNodeAndRelay(t *testing.T) {
 printf 'ARGV=%s\n' "$*"
 printf 'STNOUPGRADE=%s\n' "${STNOUPGRADE:-}"
 printf 'STLOGFILE=%s\n' "${STLOGFILE:-}"
+printf 'STNOPORTPROBING=%s\n' "${STNOPORTPROBING:-}"
 printf 'STGUIAPIKEY=%s\n' "${STGUIAPIKEY:-}"
 printf 'STCONFDIR=%s\n' "${STCONFDIR:-}"
 printf 'STPAUSED=%s\n' "${STPAUSED:-}"
+printf 'STAUDIT=%s\n' "${STAUDIT:-}"
 `
 	if err := os.WriteFile(stubBin, []byte(stubScript), 0o755); err != nil {
 		t.Fatal(err)
@@ -396,7 +417,7 @@ printf 'STPAUSED=%s\n' "${STPAUSED:-}"
 	}
 
 	cmd := exec.Command(binPath, "run", "-c", nodeCfgPath)
-	cmd.Env = append(os.Environ(), "STCONFDIR=/hijack", "STPAUSED=1", "STGUIAPIKEY=stale")
+	cmd.Env = append(os.Environ(), "STCONFDIR=/hijack", "STPAUSED=1", "STGUIAPIKEY=stale", "STAUDIT=1")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("real syncd run execve failed: %v\n%s", err, string(out))
@@ -408,14 +429,17 @@ printf 'STPAUSED=%s\n' "${STPAUSED:-}"
 		t.Fatalf("read generated api.key: %v", err)
 	}
 	wantAPIKey := strings.TrimSpace(string(apiKeyBytes))
-	if !strings.Contains(outStr, "ARGV=serve --config="+runtimeDir+" --data="+dataDir+" --no-browser --no-restart --no-upgrade --no-port-probing --logfile=-") {
+	if !strings.Contains(outStr, "ARGV=serve --config="+runtimeDir+" --data="+dataDir+" --no-browser --no-restart --no-upgrade --logfile=-") {
 		t.Fatalf("unexpected execve argv:\n%s", outStr)
 	}
-	if !strings.Contains(outStr, "STNOUPGRADE=1\n") || !strings.Contains(outStr, "STLOGFILE=-\n") || !strings.Contains(outStr, "STGUIAPIKEY="+wantAPIKey+"\n") {
+	if strings.Contains(outStr, "--no-port-probing") {
+		t.Fatalf("unexpected v2-only --no-port-probing in argv:\n%s", outStr)
+	}
+	if !strings.Contains(outStr, "STNOUPGRADE=1\n") || !strings.Contains(outStr, "STLOGFILE=-\n") || !strings.Contains(outStr, "STNOPORTPROBING=1\n") || !strings.Contains(outStr, "STGUIAPIKEY="+wantAPIKey+"\n") {
 		t.Fatalf("missing expected ST* env vars after execve:\n%s", outStr)
 	}
-	if !strings.Contains(outStr, "STCONFDIR=\n") || !strings.Contains(outStr, "STPAUSED=\n") {
-		t.Fatalf("ambient STCONFDIR/STPAUSED leaked across execve:\n%s", outStr)
+	if !strings.Contains(outStr, "STCONFDIR=\n") || !strings.Contains(outStr, "STPAUSED=\n") || !strings.Contains(outStr, "STAUDIT=\n") {
+		t.Fatalf("ambient STCONFDIR/STPAUSED/STAUDIT leaked across execve:\n%s", outStr)
 	}
 
 	// Real relay execve handoff
@@ -547,5 +571,166 @@ func TestConfigPathDiscoveryAndLongFlag(t *testing.T) {
 	got, err = resolveConfigPathWith("", "", "/root/.config", defaultNodeConfigPath, "config.yaml", true, exists)
 	if err != nil || got != "/root/.config/syncd/config.yaml" {
 		t.Fatalf("root falls back to user config when system missing = (%q, %v)", got, err)
+	}
+}
+
+func TestRunDryRunAndDuplicateRunPreserveLiveDaemonFiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("execve live-lock test requires Unix")
+	}
+
+	base := t.TempDir()
+	binPath := filepath.Join(base, "syncd-bin")
+	buildCmd := exec.Command("go", "build", "-o", binPath, ".")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build syncd binary: %v\n%s", err, string(out))
+	}
+
+	readyFile := filepath.Join(base, "daemon-ready")
+	stubBin := filepath.Join(base, "hold-daemon.sh")
+	stubScript := "#!/bin/sh\ntouch '" + strings.ReplaceAll(readyFile, "'", "'\\''") + "'\nexec sleep 30\n"
+	if err := os.WriteFile(stubBin, []byte(stubScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	identDir := filepath.Join(base, "identity")
+	dataDir := filepath.Join(base, "data")
+	runtimeDir := filepath.Join(base, "runtime")
+	socketPath := shortSocketPath(t)
+	folderPath := filepath.Join(base, "notes")
+	if _, _, err := identity.EnsureIdentity(identDir, identity.DefaultNodeCommonName); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(folderPath, ".stfolder"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	nodeCfgPath := filepath.Join(base, "node.yaml")
+	nodeYAML := strings.Join([]string{
+		"identity: " + identDir,
+		"data_dir: " + dataDir,
+		"runtime_dir: " + runtimeDir,
+		"control_socket: " + socketPath,
+		"syncthing_bin: " + stubBin,
+		"folders:",
+		"  notes:",
+		"    path: " + folderPath,
+		"    ignore:",
+		"      - \"*.tmp\"",
+	}, "\n") + "\n"
+	if err := os.WriteFile(nodeCfgPath, []byte(nodeYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	liveCmd := exec.Command(binPath, "run", "-c", nodeCfgPath)
+	if err := liveCmd.Start(); err != nil {
+		t.Fatalf("start live syncd run: %v", err)
+	}
+	liveDone := make(chan struct{})
+	go func() {
+		_ = liveCmd.Wait()
+		close(liveDone)
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-liveDone:
+		default:
+			_ = liveCmd.Process.Signal(syscall.SIGKILL)
+			<-liveDone
+		}
+	})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(readyFile); err == nil {
+			break
+		}
+		select {
+		case <-liveDone:
+			t.Fatalf("live stub daemon exited prematurely before readiness")
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	if _, err := os.Stat(readyFile); err != nil {
+		t.Fatalf("live stub daemon did not become ready: %v", err)
+	}
+
+	configXMLPath := filepath.Join(runtimeDir, "config.xml")
+	apiKeyPath := config.APIKeyPath(socketPath)
+	stignorePath := filepath.Join(folderPath, ".stignore")
+
+	snapshot := func(path string) ([]byte, time.Time) {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("stat %s: %v", path, err)
+		}
+		return data, fi.ModTime()
+	}
+
+	xmlBefore, xmlMtime := snapshot(configXMLPath)
+	keyBefore, keyMtime := snapshot(apiKeyPath)
+	ignBefore, ignMtime := snapshot(stignorePath)
+
+	// 1. `syncd run --dry-run` while live daemon is running must succeed without touching any file.
+	dryOut, err := exec.Command(binPath, "run", "-c", nodeCfgPath, "--dry-run").CombinedOutput()
+	if err != nil {
+		t.Fatalf("dry-run while live failed: %v\n%s", err, string(dryOut))
+	}
+	for _, check := range []struct {
+		path  string
+		want  []byte
+		mtime time.Time
+	}{
+		{configXMLPath, xmlBefore, xmlMtime},
+		{apiKeyPath, keyBefore, keyMtime},
+		{stignorePath, ignBefore, ignMtime},
+	} {
+		got, gotMtime := snapshot(check.path)
+		if !bytes.Equal(got, check.want) || !gotMtime.Equal(check.mtime) {
+			t.Fatalf("--dry-run mutated live file %s", check.path)
+		}
+	}
+
+	// 2. A second `syncd run` must fail on lock contention before mutating api.key/config.xml/.stignore.
+	dupOut, err := exec.Command(binPath, "run", "-c", nodeCfgPath).CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected duplicate syncd run to fail, got exit 0:\n%s", string(dupOut))
+	}
+	if !strings.Contains(string(dupOut), "already running") {
+		t.Fatalf("duplicate syncd run error missing 'already running':\n%s", string(dupOut))
+	}
+	for _, check := range []struct {
+		path  string
+		want  []byte
+		mtime time.Time
+	}{
+		{configXMLPath, xmlBefore, xmlMtime},
+		{apiKeyPath, keyBefore, keyMtime},
+		{stignorePath, ignBefore, ignMtime},
+	} {
+		got, gotMtime := snapshot(check.path)
+		if !bytes.Equal(got, check.want) || !gotMtime.Equal(check.mtime) {
+			t.Fatalf("duplicate run mutated live file %s", check.path)
+		}
+	}
+
+	// 3. After SIGKILL of live execve'd daemon, kernel releases .syncd.lock and a fresh run succeeds.
+	_ = liveCmd.Process.Signal(syscall.SIGKILL)
+	<-liveDone
+
+	quickBin := filepath.Join(base, "quick-exit.sh")
+	if err := os.WriteFile(quickBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nodeYAMLQuick := strings.Replace(nodeYAML, stubBin, quickBin, 1)
+	if err := os.WriteFile(nodeCfgPath, []byte(nodeYAMLQuick), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(binPath, "run", "-c", nodeCfgPath).CombinedOutput(); err != nil {
+		t.Fatalf("syncd run after SIGKILL lock release failed: %v\n%s", err, string(out))
 	}
 }

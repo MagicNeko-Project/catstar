@@ -53,66 +53,64 @@ type FolderInitResult struct {
 	UpdatedIgnore bool
 }
 
+type runtimePlan struct {
+	localID       identity.DeviceID
+	cleanRuntime  string
+	cleanIdentity string
+	cleanData     string
+	configXMLPath string
+	apiKeyPath    string
+	renderedXML   []byte
+	mounted       map[string]bool
+}
+
+// PlanRuntime validates identity, secrets, XML rendering, and folder mount status
+// completely in memory without creating directories or writing any files.
+func PlanRuntime(cfg config.Config, runtimeDir string, warn io.Writer) (PreparedRuntime, error) {
+	plan, err := buildRuntimePlan(cfg, runtimeDir, warn)
+	if err != nil {
+		return PreparedRuntime{}, err
+	}
+	return PreparedRuntime{
+		LocalDeviceID: plan.localID,
+		RuntimeDir:    plan.cleanRuntime,
+		ConfigXMLPath: plan.configXMLPath,
+		APIKeyPath:    plan.apiKeyPath,
+	}, nil
+}
+
 // PrepareRuntime validates identity and secrets, materializes the ephemeral
 // Syncthing --config directory (config.xml + identity symlinks + optional API key),
 // and reconciles managed .stignore files only on mounted folders with .stfolder.
 func PrepareRuntime(cfg config.Config, runtimeDir string, warn io.Writer) (PreparedRuntime, error) {
-	cleanRuntime := filepath.Clean(runtimeDir)
-	cleanIdentity := filepath.Clean(cfg.Identity)
-	cleanData := filepath.Clean(cfg.DataDir)
-	if cleanRuntime == cleanIdentity {
-		return PreparedRuntime{}, fmt.Errorf("runtime_dir %q must not equal identity directory %q", cleanRuntime, cleanIdentity)
-	}
-	if cleanRuntime == cleanData {
-		return PreparedRuntime{}, fmt.Errorf("runtime_dir %q must not equal data_dir %q", cleanRuntime, cleanData)
-	}
-	if cleanIdentity == cleanData {
-		return PreparedRuntime{}, fmt.Errorf("identity %q and data_dir %q must be distinct directories", cleanIdentity, cleanData)
-	}
-
-	localID, err := identity.LoadKeyPairDeviceID(cleanIdentity)
-	if err != nil {
-		return PreparedRuntime{}, fmt.Errorf("verify local identity (run `syncd init` first): %w", err)
-	}
-
-	secrets, err := cfg.LoadSecrets()
+	plan, err := buildRuntimePlan(cfg, runtimeDir, warn)
 	if err != nil {
 		return PreparedRuntime{}, err
 	}
 
-	renderedXML, err := compiler.Render(cfg, compiler.Options{
-		LocalDeviceID: localID,
-		Secrets:       secrets,
-		RedactSecrets: false,
-	})
-	if err != nil {
-		return PreparedRuntime{}, err
+	if err := os.MkdirAll(plan.cleanRuntime, 0o700); err != nil {
+		return PreparedRuntime{}, fmt.Errorf("create runtime directory %q: %w", plan.cleanRuntime, err)
 	}
-
-	if err := os.MkdirAll(cleanRuntime, 0o700); err != nil {
-		return PreparedRuntime{}, fmt.Errorf("create runtime directory %q: %w", cleanRuntime, err)
+	if err := os.Chmod(plan.cleanRuntime, 0o700); err != nil {
+		return PreparedRuntime{}, fmt.Errorf("harden runtime directory permissions %q: %w", plan.cleanRuntime, err)
 	}
-	if err := os.Chmod(cleanRuntime, 0o700); err != nil {
-		return PreparedRuntime{}, fmt.Errorf("harden runtime directory permissions %q: %w", cleanRuntime, err)
-	}
-	if err := os.MkdirAll(cleanData, 0o700); err != nil {
-		return PreparedRuntime{}, fmt.Errorf("create data directory %q: %w", cleanData, err)
+	if err := os.MkdirAll(plan.cleanData, 0o700); err != nil {
+		return PreparedRuntime{}, fmt.Errorf("create data directory %q: %w", plan.cleanData, err)
 	}
 
 	for _, name := range []string{identity.CertFilename, identity.KeyFilename} {
-		target := filepath.Join(cleanIdentity, name)
-		link := filepath.Join(cleanRuntime, name)
+		target := filepath.Join(plan.cleanIdentity, name)
+		link := filepath.Join(plan.cleanRuntime, name)
 		if err := ensureSymlink(target, link); err != nil {
 			return PreparedRuntime{}, fmt.Errorf("symlink %s into runtime directory: %w", name, err)
 		}
 	}
 
-	configXMLPath := filepath.Join(cleanRuntime, configXMLFilename)
-	if err := writeFileAtomic(configXMLPath, renderedXML, 0o600); err != nil {
-		return PreparedRuntime{}, fmt.Errorf("write %q: %w", configXMLPath, err)
+	if err := writeFileAtomic(plan.configXMLPath, plan.renderedXML, 0o600); err != nil {
+		return PreparedRuntime{}, fmt.Errorf("write %q: %w", plan.configXMLPath, err)
 	}
 
-	var apiKey, apiKeyPath string
+	var apiKey string
 	if cfg.ControlSocket != "" {
 		socketDir := filepath.Dir(cfg.ControlSocket)
 		if err := os.MkdirAll(socketDir, 0o700); err != nil {
@@ -122,35 +120,90 @@ func PrepareRuntime(cfg config.Config, runtimeDir string, warn io.Writer) (Prepa
 		if err != nil {
 			return PreparedRuntime{}, fmt.Errorf("generate ephemeral API key: %w", err)
 		}
-		apiKeyPath = config.APIKeyPath(cfg.ControlSocket)
-		if err := writeFileAtomic(apiKeyPath, []byte(apiKey+"\n"), 0o600); err != nil {
-			return PreparedRuntime{}, fmt.Errorf("write API key %q: %w", apiKeyPath, err)
+		if err := writeFileAtomic(plan.apiKeyPath, []byte(apiKey+"\n"), 0o600); err != nil {
+			return PreparedRuntime{}, fmt.Errorf("write API key %q: %w", plan.apiKeyPath, err)
 		}
 	}
 
 	for _, folderID := range sortedFolderIDs(cfg.Folders) {
-		folder := cfg.Folders[folderID]
-		mounted, reason, err := checkFolderMounted(folder.Path)
-		if err != nil {
-			return PreparedRuntime{}, fmt.Errorf("inspect folder %q (%s): %w", folderID, folder.Path, err)
-		}
-		if !mounted {
-			if warn != nil {
-				fmt.Fprintf(warn, "warning: skipping .stignore reconciliation for folder %q (%s): %s\n", folderID, folder.Path, reason)
-			}
+		if !plan.mounted[folderID] {
 			continue
 		}
+		folder := cfg.Folders[folderID]
 		if _, err := reconcileStignore(folder.Path, folder.Ignore); err != nil {
 			return PreparedRuntime{}, fmt.Errorf("reconcile .stignore for folder %q (%s): %w", folderID, folder.Path, err)
 		}
 	}
 
 	return PreparedRuntime{
-		LocalDeviceID: localID,
-		RuntimeDir:    cleanRuntime,
-		ConfigXMLPath: configXMLPath,
-		APIKeyPath:    apiKeyPath,
+		LocalDeviceID: plan.localID,
+		RuntimeDir:    plan.cleanRuntime,
+		ConfigXMLPath: plan.configXMLPath,
+		APIKeyPath:    plan.apiKeyPath,
 		APIKey:        apiKey,
+	}, nil
+}
+
+func buildRuntimePlan(cfg config.Config, runtimeDir string, warn io.Writer) (runtimePlan, error) {
+	cleanRuntime := filepath.Clean(runtimeDir)
+	cleanIdentity := filepath.Clean(cfg.Identity)
+	cleanData := filepath.Clean(cfg.DataDir)
+	if cleanRuntime == cleanIdentity {
+		return runtimePlan{}, fmt.Errorf("runtime_dir %q must not equal identity directory %q", cleanRuntime, cleanIdentity)
+	}
+	if cleanRuntime == cleanData {
+		return runtimePlan{}, fmt.Errorf("runtime_dir %q must not equal data_dir %q", cleanRuntime, cleanData)
+	}
+	if cleanIdentity == cleanData {
+		return runtimePlan{}, fmt.Errorf("identity %q and data_dir %q must be distinct directories", cleanIdentity, cleanData)
+	}
+
+	localID, err := identity.LoadKeyPairDeviceID(cleanIdentity)
+	if err != nil {
+		return runtimePlan{}, fmt.Errorf("verify local identity (run `syncd init` first): %w", err)
+	}
+
+	secrets, err := cfg.LoadSecrets()
+	if err != nil {
+		return runtimePlan{}, err
+	}
+
+	renderedXML, err := compiler.Render(cfg, compiler.Options{
+		LocalDeviceID: localID,
+		Secrets:       secrets,
+		RedactSecrets: false,
+	})
+	if err != nil {
+		return runtimePlan{}, err
+	}
+
+	mountedMap := make(map[string]bool, len(cfg.Folders))
+	for _, folderID := range sortedFolderIDs(cfg.Folders) {
+		folder := cfg.Folders[folderID]
+		mounted, reason, err := checkFolderMounted(folder.Path)
+		if err != nil {
+			return runtimePlan{}, fmt.Errorf("inspect folder %q (%s): %w", folderID, folder.Path, err)
+		}
+		mountedMap[folderID] = mounted
+		if !mounted && warn != nil {
+			fmt.Fprintf(warn, "warning: skipping .stignore reconciliation for folder %q (%s): %s\n", folderID, folder.Path, reason)
+		}
+	}
+
+	var apiKeyPath string
+	if cfg.ControlSocket != "" {
+		apiKeyPath = config.APIKeyPath(cfg.ControlSocket)
+	}
+
+	return runtimePlan{
+		localID:       localID,
+		cleanRuntime:  cleanRuntime,
+		cleanIdentity: cleanIdentity,
+		cleanData:     cleanData,
+		configXMLPath: filepath.Join(cleanRuntime, configXMLFilename),
+		apiKeyPath:    apiKeyPath,
+		renderedXML:   renderedXML,
+		mounted:       mountedMap,
 	}, nil
 }
 
@@ -217,12 +270,11 @@ func BuildSyncthingExec(cfg config.Config, prepared PreparedRuntime, baseEnv []s
 		"--no-browser",
 		"--no-restart",
 		"--no-upgrade",
-		"--no-port-probing",
 		"--logfile=-",
 	}
 
 	env := sanitizeSyncthingEnv(baseEnv)
-	env = append(env, "STNOUPGRADE=1", "STLOGFILE=-")
+	env = append(env, "STNOUPGRADE=1", "STLOGFILE=-", "STNOPORTPROBING=1")
 	if prepared.APIKey != "" {
 		env = append(env, "STGUIAPIKEY="+prepared.APIKey)
 	}
@@ -336,8 +388,11 @@ func sanitizeSyncthingEnv(baseEnv []string) []string {
 		"STMONITORED":        {},
 		"STRESTART":          {},
 		"STALLOWNEWERCONFIG": {},
+		"STAUDIT":            {},
+		"STAUDITFILE":        {},
+		"STGUIASSETS":        {},
 	}
-	out := make([]string, 0, len(baseEnv)+3)
+	out := make([]string, 0, len(baseEnv)+4)
 	for _, kv := range baseEnv {
 		key, _, hasEq := strings.Cut(kv, "=")
 		if hasEq {

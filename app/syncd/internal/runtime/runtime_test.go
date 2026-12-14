@@ -292,6 +292,9 @@ syncthing_bin: ` + fakeSyncthing + `
 		"STPAUSED=1",
 		"STPROFILER=0.0.0.0:6060",
 		"STMONITORED=yes",
+		"STAUDIT=1",
+		"STAUDITFILE=/tmp/audit.log",
+		"STGUIASSETS=/tmp/gui-assets",
 		"STTRACE=connections",
 	})
 	if err != nil {
@@ -305,19 +308,32 @@ syncthing_bin: ` + fakeSyncthing + `
 		"--no-browser",
 		"--no-restart",
 		"--no-upgrade",
-		"--no-port-probing",
 		"--logfile=-",
 	}
 	if !slices.Equal(spec.Argv, wantArgv) {
 		t.Fatalf("syncthing argv got %v, want %v", spec.Argv, wantArgv)
 	}
-	for _, stripped := range []string{"STCONFDIR=/hijack", "STGUIAPIKEY=stale", "STPAUSED=1", "STPROFILER=0.0.0.0:6060", "STMONITORED=yes"} {
+	if slices.Contains(spec.Argv, "--no-port-probing") {
+		t.Fatalf("v2-only --no-port-probing flag must not be in argv: %v", spec.Argv)
+	}
+	for _, stripped := range []string{
+		"STCONFDIR=/hijack",
+		"STGUIAPIKEY=stale",
+		"STPAUSED=1",
+		"STPROFILER=0.0.0.0:6060",
+		"STMONITORED=yes",
+		"STAUDIT=1",
+		"STAUDITFILE=/tmp/audit.log",
+		"STGUIASSETS=/tmp/gui-assets",
+	} {
 		if slices.Contains(spec.Env, stripped) {
 			t.Fatalf("ambient %s was not stripped: %v", stripped, spec.Env)
 		}
 	}
-	if !slices.Contains(spec.Env, "STNOUPGRADE=1") || !slices.Contains(spec.Env, "STGUIAPIKEY=deadbeef") || !slices.Contains(spec.Env, "STTRACE=connections") {
-		t.Fatalf("expected STNOUPGRADE=1, STGUIAPIKEY=deadbeef, and STTRACE=connections in env: %v", spec.Env)
+	for _, wantEnv := range []string{"STNOUPGRADE=1", "STLOGFILE=-", "STNOPORTPROBING=1", "STGUIAPIKEY=deadbeef", "STTRACE=connections"} {
+		if !slices.Contains(spec.Env, wantEnv) {
+			t.Fatalf("expected %s in env: %v", wantEnv, spec.Env)
+		}
 	}
 
 	// Missing relay keys error must recommend the real `--relay` flag (not nonexistent `--cn`).
@@ -375,5 +391,64 @@ strelaysrv_bin: ` + fakeRelay + `
 	redacted := RedactedArgv(relaySpec.Argv)
 	if slices.Contains(redacted, "-token=private-relay-secret") || !slices.Contains(redacted, "-token=REDACTED") {
 		t.Fatalf("RedactedArgv did not redact relay token: %v", redacted)
+	}
+}
+
+func TestPlanRuntimeHasZeroSideEffects(t *testing.T) {
+	base := t.TempDir()
+	identDir := filepath.Join(base, "identity")
+	dataDir := filepath.Join(base, "data")
+	runtimeDir := filepath.Join(base, "runtime")
+	sockDir, err := os.MkdirTemp("", "sd-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	socketPath := filepath.Join(sockDir, "a.sock")
+	folderPath := filepath.Join(base, "notes")
+
+	if _, _, err := identity.EnsureIdentity(identDir, identity.DefaultNodeCommonName); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(folderPath, stfolderMarker), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Parse([]byte(`
+identity: ` + identDir + `
+data_dir: ` + dataDir + `
+runtime_dir: ` + runtimeDir + `
+control_socket: ` + socketPath + `
+folders:
+  notes:
+    path: ` + folderPath + `
+    ignore:
+      - "*.tmp"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var warnBuf bytes.Buffer
+	planned, err := PlanRuntime(cfg, runtimeDir, &warnBuf)
+	if err != nil {
+		t.Fatalf("PlanRuntime failed: %v", err)
+	}
+	if planned.RuntimeDir != runtimeDir || planned.ConfigXMLPath != filepath.Join(runtimeDir, configXMLFilename) {
+		t.Fatalf("unexpected planned paths: %+v", planned)
+	}
+	if planned.APIKeyPath != config.APIKeyPath(socketPath) || planned.APIKey != "" {
+		t.Fatalf("unexpected planned API key state: %+v", planned)
+	}
+
+	for _, mustNotExist := range []string{
+		runtimeDir,
+		dataDir,
+		config.APIKeyPath(socketPath),
+		filepath.Join(folderPath, stignoreFilename),
+	} {
+		if _, err := os.Stat(mustNotExist); !os.IsNotExist(err) {
+			t.Fatalf("PlanRuntime unexpectedly created %q (stat err=%v)", mustNotExist, err)
+		}
 	}
 }

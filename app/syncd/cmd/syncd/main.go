@@ -144,11 +144,10 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 		isRelay    bool
 	)
 	fs := pflag.NewFlagSet("init", pflag.ContinueOnError)
-	fs.SetOutput(stderr)
 	fs.StringVarP(&configPath, "config", "c", "", "Path to YAML configuration file")
 	fs.StringVar(&dirFlag, "dir", "", "Identity directory path (overrides --config)")
 	fs.BoolVar(&isRelay, "relay", false, "Initialize a relay identity (CN=strelaysrv; reads relay YAML when --dir is unset)")
-	if code, ok := parseSubcommandFlags(fs, args); !ok {
+	if code, ok := parseSubcommandFlags(fs, args, stdout, stderr); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
@@ -213,10 +212,9 @@ func cmdID(args []string, isRelay bool, stdout, stderr io.Writer) int {
 		dirFlag    string
 	)
 	fs := pflag.NewFlagSet(name, pflag.ContinueOnError)
-	fs.SetOutput(stderr)
 	fs.StringVarP(&configPath, "config", "c", "", "Path to YAML configuration file")
 	fs.StringVar(&dirFlag, "dir", "", "Identity directory path (overrides --config)")
-	if code, ok := parseSubcommandFlags(fs, args); !ok {
+	if code, ok := parseSubcommandFlags(fs, args, stdout, stderr); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
@@ -268,11 +266,10 @@ func cmdValidate(args []string, stdout, stderr io.Writer) int {
 		skipSecrets bool
 	)
 	fs := pflag.NewFlagSet("validate", pflag.ContinueOnError)
-	fs.SetOutput(stderr)
 	fs.StringVarP(&configPath, "config", "c", "", "Path to YAML configuration file")
 	fs.BoolVar(&isRelay, "relay", false, "Validate a relay YAML configuration")
 	fs.BoolVar(&skipSecrets, "skip-secrets", false, "Skip checking secret file readability on disk")
-	if code, ok := parseSubcommandFlags(fs, args); !ok {
+	if code, ok := parseSubcommandFlags(fs, args, stdout, stderr); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
@@ -341,10 +338,9 @@ func cmdRender(args []string, stdout, stderr io.Writer) int {
 		showSecrets bool
 	)
 	fs := pflag.NewFlagSet("render", pflag.ContinueOnError)
-	fs.SetOutput(stderr)
 	fs.StringVarP(&configPath, "config", "c", "", "Path to node YAML configuration file")
 	fs.BoolVar(&showSecrets, "show-secrets", false, "Emit unredacted relay tokens and folder encryption passwords")
-	if code, ok := parseSubcommandFlags(fs, args); !ok {
+	if code, ok := parseSubcommandFlags(fs, args, stdout, stderr); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
@@ -402,9 +398,8 @@ func cmdRender(args []string, stdout, stderr io.Writer) int {
 func cmdInitFolders(args []string, stdout, stderr io.Writer) int {
 	var configPath string
 	fs := pflag.NewFlagSet("init-folders", pflag.ContinueOnError)
-	fs.SetOutput(stderr)
 	fs.StringVarP(&configPath, "config", "c", "", "Path to node YAML configuration file")
-	if code, ok := parseSubcommandFlags(fs, args); !ok {
+	if code, ok := parseSubcommandFlags(fs, args, stdout, stderr); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
@@ -459,10 +454,9 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		dryRun     bool
 	)
 	fs := pflag.NewFlagSet("run", pflag.ContinueOnError)
-	fs.SetOutput(stderr)
 	fs.StringVarP(&configPath, "config", "c", "", "Path to node YAML configuration file")
-	fs.BoolVar(&dryRun, "dry-run", false, "Prepare runtime files and print exec command without starting syncthing")
-	if code, ok := parseSubcommandFlags(fs, args); !ok {
+	fs.BoolVar(&dryRun, "dry-run", false, "Validate config and print exec command without writing files or starting syncthing")
+	if code, ok := parseSubcommandFlags(fs, args, stdout, stderr); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
@@ -483,6 +477,40 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	}
 
 	runtimeDir := config.ResolveRuntimeDir(cfg.RuntimeDir, os.Getenv("RUNTIME_DIRECTORY"))
+
+	if dryRun {
+		planned, err := runtime.PlanRuntime(cfg, runtimeDir, stderr)
+		if err != nil {
+			fmt.Fprintf(stderr, "validate runtime: %v\n", err)
+			return 1
+		}
+		spec, err := runtime.BuildSyncthingExec(cfg, planned, os.Environ())
+		if err != nil {
+			fmt.Fprintf(stderr, "build syncthing command: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "Device ID:   %s\n", planned.LocalDeviceID)
+		fmt.Fprintf(stdout, "Runtime Dir: %s\n", planned.RuntimeDir)
+		fmt.Fprintf(stdout, "Config XML:  %s\n", planned.ConfigXMLPath)
+		if planned.APIKeyPath != "" {
+			fmt.Fprintf(stdout, "API Key:     %s\n", planned.APIKeyPath)
+		}
+		fmt.Fprintf(stdout, "Exec:        %s %s\n", spec.Binary, strings.Join(spec.Argv[1:], " "))
+		return 0
+	}
+
+	if _, err := runtime.PlanRuntime(cfg, runtimeDir, nil); err != nil {
+		fmt.Fprintf(stderr, "validate runtime: %v\n", err)
+		return 1
+	}
+
+	runLock, err := runtime.AcquireRunLock(cfg.DataDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "acquire run lock: %v\n", err)
+		return 1
+	}
+	defer func() { _ = runLock.Close() }()
+
 	prepared, err := runtime.PrepareRuntime(cfg, runtimeDir, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "prepare runtime: %v\n", err)
@@ -493,17 +521,6 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "build syncthing command: %v\n", err)
 		return 1
-	}
-
-	if dryRun {
-		fmt.Fprintf(stdout, "Device ID:   %s\n", prepared.LocalDeviceID)
-		fmt.Fprintf(stdout, "Runtime Dir: %s\n", prepared.RuntimeDir)
-		fmt.Fprintf(stdout, "Config XML:  %s\n", prepared.ConfigXMLPath)
-		if prepared.APIKeyPath != "" {
-			fmt.Fprintf(stdout, "API Key:     %s\n", prepared.APIKeyPath)
-		}
-		fmt.Fprintf(stdout, "Exec:        %s %s\n", spec.Binary, strings.Join(spec.Argv[1:], " "))
-		return 0
 	}
 
 	if err := runtime.Exec(spec); err != nil {
@@ -519,10 +536,9 @@ func cmdRelay(args []string, stdout, stderr io.Writer) int {
 		dryRun     bool
 	)
 	fs := pflag.NewFlagSet("relay", pflag.ContinueOnError)
-	fs.SetOutput(stderr)
 	fs.StringVarP(&configPath, "config", "c", "", "Path to relay YAML configuration file")
 	fs.BoolVar(&dryRun, "dry-run", false, "Verify relay keys and print redacted exec command without starting strelaysrv")
-	if code, ok := parseSubcommandFlags(fs, args); !ok {
+	if code, ok := parseSubcommandFlags(fs, args, stdout, stderr); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
@@ -568,11 +584,10 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		asJSON     bool
 	)
 	fs := pflag.NewFlagSet("status", pflag.ContinueOnError)
-	fs.SetOutput(stderr)
 	fs.StringVarP(&configPath, "config", "c", "", "Path to node YAML configuration file")
 	fs.StringVar(&socketFlag, "socket", "", "Control Unix socket path (overrides --config)")
 	fs.BoolVar(&asJSON, "json", false, "Output status as JSON")
-	if code, ok := parseSubcommandFlags(fs, args); !ok {
+	if code, ok := parseSubcommandFlags(fs, args, stdout, stderr); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
@@ -629,11 +644,10 @@ func cmdPeers(args []string, stdout, stderr io.Writer) int {
 		asJSON     bool
 	)
 	fs := pflag.NewFlagSet("peers", pflag.ContinueOnError)
-	fs.SetOutput(stderr)
 	fs.StringVarP(&configPath, "config", "c", "", "Path to node YAML configuration file")
 	fs.StringVar(&socketFlag, "socket", "", "Control Unix socket path (overrides --config)")
 	fs.BoolVar(&asJSON, "json", false, "Output peers as JSON")
-	if code, ok := parseSubcommandFlags(fs, args); !ok {
+	if code, ok := parseSubcommandFlags(fs, args, stdout, stderr); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
@@ -705,11 +719,10 @@ func cmdConflicts(args []string, stdout, stderr io.Writer) int {
 		asJSON     bool
 	)
 	fs := pflag.NewFlagSet("conflicts", pflag.ContinueOnError)
-	fs.SetOutput(stderr)
 	fs.StringVarP(&configPath, "config", "c", "", "Path to node YAML configuration file")
 	fs.StringVar(&socketFlag, "socket", "", "Control Unix socket path (used when --config is omitted)")
 	fs.BoolVar(&asJSON, "json", false, "Output conflict report as JSON")
-	if code, ok := parseSubcommandFlags(fs, args); !ok {
+	if code, ok := parseSubcommandFlags(fs, args, stdout, stderr); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
@@ -797,11 +810,10 @@ func cmdRescan(args []string, stdout, stderr io.Writer) int {
 		folderID   string
 	)
 	fs := pflag.NewFlagSet("rescan", pflag.ContinueOnError)
-	fs.SetOutput(stderr)
 	fs.StringVarP(&configPath, "config", "c", "", "Path to node YAML configuration file")
 	fs.StringVar(&socketFlag, "socket", "", "Control Unix socket path (overrides --config)")
 	fs.StringVar(&folderID, "folder", "", "Folder ID to rescan (omit to rescan all folders)")
-	if code, ok := parseSubcommandFlags(fs, args); !ok {
+	if code, ok := parseSubcommandFlags(fs, args, stdout, stderr); !ok {
 		return code
 	}
 
@@ -834,7 +846,8 @@ func cmdRescan(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func parseSubcommandFlags(fs *pflag.FlagSet, args []string) (int, bool) {
+func parseSubcommandFlags(fs *pflag.FlagSet, args []string, stdout, stderr io.Writer) (int, bool) {
+	fs.SetOutput(stdout)
 	err := fs.Parse(args)
 	if err == nil {
 		return 0, true
@@ -842,12 +855,12 @@ func parseSubcommandFlags(fs *pflag.FlagSet, args []string) (int, bool) {
 	if errors.Is(err, pflag.ErrHelp) {
 		return 0, false
 	}
-	out := fs.Output()
-	fmt.Fprintf(out, "%v\n", err)
+	fs.SetOutput(stderr)
+	fmt.Fprintf(stderr, "%v\n", err)
 	if fs.Usage != nil {
 		fs.Usage()
 	} else {
-		fmt.Fprintf(out, "Usage of %s:\n", fs.Name())
+		fmt.Fprintf(stderr, "Usage of %s:\n", fs.Name())
 		fs.PrintDefaults()
 	}
 	return 2, false
