@@ -5,7 +5,9 @@ import (
 	"encoding/pem"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -176,5 +178,83 @@ func TestEnsureIdentityDetectsMismatchedKeyPair(t *testing.T) {
 
 	if _, _, err := EnsureIdentity(dirA, DefaultNodeCommonName); err == nil {
 		t.Fatal("expected error for mismatched cert.pem and key.pem")
+	}
+}
+
+func TestEnsureIdentityConcurrentCallersAgree(t *testing.T) {
+	const (
+		rounds  = 20
+		callers = 6
+	)
+
+	for round := range rounds {
+		dir := filepath.Join(t.TempDir(), "identity")
+		start := make(chan struct{})
+		type result struct {
+			id      DeviceID
+			created bool
+			err     error
+		}
+		results := make([]result, callers)
+
+		var wg sync.WaitGroup
+		wg.Add(callers)
+		for i := range callers {
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				id, created, err := EnsureIdentity(dir, DefaultNodeCommonName)
+				results[idx] = result{id: id, created: created, err: err}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		onDiskID, err := LoadKeyPairDeviceID(dir)
+		if err != nil {
+			t.Fatalf("round %d: on-disk keypair invalid after concurrent creation: %v", round, err)
+		}
+
+		createdCount := 0
+		for i, res := range results {
+			if res.err != nil {
+				t.Fatalf("round %d caller %d failed: %v", round, i, res.err)
+			}
+			if res.id != onDiskID {
+				t.Fatalf("round %d caller %d returned ID %s, on-disk ID is %s", round, i, res.id, onDiskID)
+			}
+			if res.created {
+				createdCount++
+			}
+		}
+		if createdCount != 1 {
+			t.Fatalf("round %d: expected exactly 1 caller with created=true, got %d", round, createdCount)
+		}
+	}
+}
+
+func TestEnsureIdentityReadOnlyExistingDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("read-only directory permission test requires non-root Unix")
+	}
+
+	dir := filepath.Join(t.TempDir(), "ro-identity")
+	wantID, created, err := EnsureIdentity(dir, DefaultNodeCommonName)
+	if err != nil || !created {
+		t.Fatalf("initial EnsureIdentity = (%s, %v, %v)", wantID, created, err)
+	}
+	_ = os.Remove(filepath.Join(dir, ".identity.lock"))
+
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	gotID, created2, err := EnsureIdentity(dir, DefaultNodeCommonName)
+	if err != nil {
+		t.Fatalf("EnsureIdentity on read-only existing directory failed: %v", err)
+	}
+	if created2 || gotID != wantID {
+		t.Fatalf("EnsureIdentity on read-only dir = (%s, %v), want (%s, false)", gotID, created2, wantID)
 	}
 }

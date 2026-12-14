@@ -119,9 +119,12 @@ func EnsureIdentity(dir, commonName string) (DeviceID, bool, error) {
 		commonName = DefaultNodeCommonName
 	}
 
-	certPath := filepath.Join(dir, CertFilename)
-	keyPath := filepath.Join(dir, KeyFilename)
+	cleanDir := filepath.Clean(dir)
+	certPath := filepath.Join(cleanDir, CertFilename)
+	keyPath := filepath.Join(cleanDir, KeyFilename)
 
+	// Fast path: when both files already exist, verify and return without
+	// requiring write access to dir (supports read-only identity mounts).
 	certExists, err := fileExists(certPath)
 	if err != nil {
 		return EmptyDeviceID, false, fmt.Errorf("stat certificate %q: %w", certPath, err)
@@ -130,9 +133,34 @@ func EnsureIdentity(dir, commonName string) (DeviceID, bool, error) {
 	if err != nil {
 		return EmptyDeviceID, false, fmt.Errorf("stat private key %q: %w", keyPath, err)
 	}
-
 	if certExists && keyExists {
-		id, err := LoadKeyPairDeviceID(dir)
+		id, err := LoadKeyPairDeviceID(cleanDir)
+		if err != nil {
+			return EmptyDeviceID, false, err
+		}
+		return id, false, nil
+	}
+
+	if err := os.MkdirAll(cleanDir, 0o700); err != nil {
+		return EmptyDeviceID, false, fmt.Errorf("create identity directory %q: %w", cleanDir, err)
+	}
+
+	unlock, err := lockIdentityDir(cleanDir)
+	if err != nil {
+		return EmptyDeviceID, false, err
+	}
+	defer unlock()
+
+	certExists, err = fileExists(certPath)
+	if err != nil {
+		return EmptyDeviceID, false, fmt.Errorf("stat certificate %q: %w", certPath, err)
+	}
+	keyExists, err = fileExists(keyPath)
+	if err != nil {
+		return EmptyDeviceID, false, fmt.Errorf("stat private key %q: %w", keyPath, err)
+	}
+	if certExists && keyExists {
+		id, err := LoadKeyPairDeviceID(cleanDir)
 		if err != nil {
 			return EmptyDeviceID, false, err
 		}
@@ -140,10 +168,6 @@ func EnsureIdentity(dir, commonName string) (DeviceID, bool, error) {
 	}
 	if certExists != keyExists {
 		return EmptyDeviceID, false, fmt.Errorf("incomplete identity in %q: both %s and %s must exist or both must be absent", dir, CertFilename, KeyFilename)
-	}
-
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return EmptyDeviceID, false, fmt.Errorf("create identity directory %q: %w", dir, err)
 	}
 
 	certPEM, keyPEM, der, err := generateSelfSignedECDSA(commonName)
