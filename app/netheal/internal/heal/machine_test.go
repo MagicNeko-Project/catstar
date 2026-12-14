@@ -324,6 +324,31 @@ func TestRebootBudgetSurvivesNTPForwardClockJump(t *testing.T) {
 	}
 }
 
+func TestNewMachineClampsInvalidStateWithoutPanic(t *testing.T) {
+	cfg := testConfig()
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	m := NewMachine(cfg, State{
+		BootID:              "boot-1",
+		Phase:               PhaseEscalating,
+		ConsecutiveFailures: -3,
+		NextActionIndex:     -1,
+	}, "boot-1", "edge-1")
+
+	if !m.ConsumeDirty() {
+		t.Fatal("expected NewMachine to mark state dirty when clamping invalid fields")
+	}
+	if m.State().NextActionIndex != 0 || m.State().ConsecutiveFailures != 0 {
+		t.Fatalf("expected negative counters clamped to 0, got %+v", m.State())
+	}
+
+	// Offline cycle in PhaseEscalating must not panic and must execute Actions[0].
+	dec := m.Evaluate(offlineCycle(), base, 10*time.Minute)
+	if dec.Action == nil || dec.Action.Name != cfg.Actions[0].Name {
+		t.Fatalf("expected first action %q, got %+v", cfg.Actions[0].Name, dec)
+	}
+}
+
 func TestMachineNoActionsConfiguredOpensCircuitImmediately(t *testing.T) {
 	cfg := testConfig()
 	cfg.Monitor.BootGrace = 0

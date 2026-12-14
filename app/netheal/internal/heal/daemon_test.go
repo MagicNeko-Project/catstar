@@ -745,3 +745,96 @@ func TestDaemonNotificationSurvivesForwardNTPJumpAcrossRestartsAndLogsExpiry(t *
 		t.Errorf("expected expiry drop log message on final attempt, got: %s", log3.String())
 	}
 }
+
+func TestLoadStateRejectsMalformedValues(t *testing.T) {
+	dir := t.TempDir()
+
+	t.Run("EmptyObjectDefaultsCleanly", func(t *testing.T) {
+		p := filepath.Join(dir, "empty.json")
+		if err := os.WriteFile(p, []byte("{}\n"), 0o600); err != nil {
+			t.Fatalf("write file: %v", err)
+		}
+		st, existed, err := LoadState(p)
+		if err != nil || !existed {
+			t.Fatalf("LoadState({}) = (%+v, %v, %v), want nil error", st, existed, err)
+		}
+		if st.Version != stateSchemaVersion || st.Phase != PhaseHealthy {
+			t.Fatalf("unexpected defaulted state: %+v", st)
+		}
+	})
+
+	invalidCases := []struct {
+		name string
+		raw  string
+	}{
+		{name: "FutureVersion", raw: `{"version": 2, "phase": "healthy"}`},
+		{name: "NegativeVersion", raw: `{"version": -1, "phase": "healthy"}`},
+		{name: "UnknownPhase", raw: `{"version": 1, "phase": "bogus"}`},
+		{name: "NegativeNextActionIndex", raw: `{"version": 1, "phase": "escalating", "next_action_index": -1}`},
+		{name: "NegativeConsecutiveFailures", raw: `{"version": 1, "phase": "degraded", "consecutive_failures": -2}`},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name+".json")
+			if err := os.WriteFile(p, []byte(tc.raw), 0o600); err != nil {
+				t.Fatalf("write file: %v", err)
+			}
+			_, existed, err := LoadState(p)
+			if err == nil || !existed {
+				t.Fatalf("LoadState(%s) expected error and existed=true, got existed=%v err=%v", tc.name, existed, err)
+			}
+		})
+	}
+}
+
+func TestDaemonRecoversFromMalformedPersistedStateAndExecutesFirstAction(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+
+	malformed := `{"version":1,"boot_id":"boot-1","phase":"escalating","next_action_index":-1}`
+	if err := os.WriteFile(statePath, []byte(malformed), 0o600); err != nil {
+		t.Fatalf("write malformed state: %v", err)
+	}
+
+	cfg := testConfig()
+	cfg.Monitor.FailureThreshold = 1
+	host := &fakeHost{
+		now:      time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC),
+		uptime:   10 * time.Minute,
+		bootID:   "boot-1",
+		hostname: "edge-1",
+	}
+	actions := &recordingActionRunner{}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	d := NewDaemon(DaemonOptions{
+		Config:       cfg,
+		StatePath:    statePath,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Host:         host,
+		Checker:      &scriptChecker{results: []probe.CycleResult{offlineCycle()}},
+		ActionRunner: actions,
+		Sleep: func(ctx context.Context, d time.Duration) error {
+			cancel()
+			return context.Canceled
+		},
+	})
+
+	if err := d.Run(ctx); err != nil {
+		t.Fatalf("Daemon.Run failed: %v", err)
+	}
+	if len(actions.actions) != 1 || actions.actions[0] != cfg.Actions[0].Name {
+		t.Fatalf("expected first action %q executed, got %v", cfg.Actions[0].Name, actions.actions)
+	}
+
+	reloaded, existed, err := LoadState(statePath)
+	if err != nil || !existed {
+		t.Fatalf("expected valid overwritten state after recovery, got existed=%v err=%v", existed, err)
+	}
+	if reloaded.NextActionIndex != 1 {
+		t.Fatalf("expected NextActionIndex=1 after first action, got %+v", reloaded)
+	}
+}

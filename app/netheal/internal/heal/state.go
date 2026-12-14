@@ -23,6 +23,15 @@ const (
 	PhaseCircuitOpen Phase = "circuit_open"
 )
 
+func isValidPhase(p Phase) bool {
+	switch p {
+	case PhaseHealthy, PhaseDegraded, PhaseEscalating, PhaseCircuitOpen:
+		return true
+	default:
+		return false
+	}
+}
+
 // RebootEntry records a reboot initiated by netheal for rolling budget enforcement.
 type RebootEntry struct {
 	At        time.Time `json:"at"`
@@ -75,8 +84,19 @@ func LoadState(path string) (State, bool, error) {
 	if err := json.Unmarshal(data, &st); err != nil {
 		return NewState(), true, fmt.Errorf("parse state file %q: %w", path, err)
 	}
+	if st.Version != 0 && st.Version != stateSchemaVersion {
+		return NewState(), true, fmt.Errorf("parse state file %q: unsupported state version %d", path, st.Version)
+	}
 	if st.Phase == "" {
 		st.Phase = PhaseHealthy
+	} else if !isValidPhase(st.Phase) {
+		return NewState(), true, fmt.Errorf("parse state file %q: invalid phase %q", path, st.Phase)
+	}
+	if st.NextActionIndex < 0 {
+		return NewState(), true, fmt.Errorf("parse state file %q: negative next_action_index %d", path, st.NextActionIndex)
+	}
+	if st.ConsecutiveFailures < 0 {
+		return NewState(), true, fmt.Errorf("parse state file %q: negative consecutive_failures %d", path, st.ConsecutiveFailures)
 	}
 	st.Version = stateSchemaVersion
 	return st, true, nil

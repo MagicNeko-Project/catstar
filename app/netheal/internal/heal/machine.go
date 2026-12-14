@@ -50,8 +50,16 @@ type Machine struct {
 // NewMachine initializes the state machine and reconciles cross-reboot state transitions.
 func NewMachine(cfg config.Config, st State, bootID, hostname string) *Machine {
 	dirty := false
-	if st.Phase == "" {
+	if !isValidPhase(st.Phase) {
 		st.Phase = PhaseHealthy
+		dirty = true
+	}
+	if st.NextActionIndex < 0 {
+		st.NextActionIndex = 0
+		dirty = true
+	}
+	if st.ConsecutiveFailures < 0 {
+		st.ConsecutiveFailures = 0
 		dirty = true
 	}
 
@@ -125,7 +133,7 @@ func (m *Machine) Evaluate(cycle probe.CycleResult, now time.Time, uptime time.D
 
 func (m *Machine) handleOnline(cycle probe.CycleResult, now time.Time) Decision {
 	hadIncident := m.state.ActiveIncident != nil
-	wasNonHealthy := m.state.Phase != PhaseHealthy || m.state.ConsecutiveFailures > 0 || m.state.NextActionIndex > 0 || m.state.CircuitReason != ""
+	wasNonHealthy := m.state.Phase != PhaseHealthy || m.state.ConsecutiveFailures != 0 || m.state.NextActionIndex != 0 || m.state.CircuitReason != ""
 
 	if hadIncident {
 		inc := m.state.ActiveIncident
