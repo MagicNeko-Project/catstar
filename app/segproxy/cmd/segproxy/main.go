@@ -291,6 +291,7 @@ func runServe(args []string) int {
 	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	notifier := newSDNotifierFromEnv()
 
 	lock, err := store.AcquireLock(cfg.dataDir)
 	if err != nil {
@@ -474,6 +475,13 @@ func runServe(args []string) int {
 	}
 
 	logger.Info("segproxy serving", "listen", httpLn.Addr().String(), "tls", tlsCert != nil, "data_dir", cfg.dataDir)
+	notifiedReady := false
+	if runCtx.Err() == nil {
+		notifiedReady = true
+		if err := notifier.notify("READY=1"); err != nil {
+			logger.Warn("systemd notify failed", "state", "READY=1", "err", err)
+		}
+	}
 
 	var exitCode int
 	select {
@@ -482,6 +490,12 @@ func runServe(args []string) int {
 		logger.Error("server error", "err", srvErr)
 		exitCode = 1
 		cancelRun()
+	}
+
+	if notifiedReady {
+		if err := notifier.notify("STOPPING=1"); err != nil {
+			logger.Warn("systemd notify failed", "state", "STOPPING=1", "err", err)
+		}
 	}
 
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 90*time.Second)

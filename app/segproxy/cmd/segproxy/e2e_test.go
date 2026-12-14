@@ -792,3 +792,157 @@ func TestE2EMultiRepoPrivateReposAndExport(t *testing.T) {
 	runRestic(t, exportAlice, alicePass, filepath.Join(t.TempDir(), "rc-exp-alice2"), "restore", "latest", "--target", restoreAlice)
 	verifyRestoredTree(t, restoreAlice, srcAlice, aliceFiles)
 }
+
+func TestSDNotifyServeLifecycle(t *testing.T) {
+	binPath := buildSegproxyBinary(t)
+	dav := newFaultWebDAVServer()
+	t.Cleanup(dav.Close)
+
+	notifySock := filepath.Join(shortSocketDir(t), "n.sock")
+	notifyConn, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: notifySock, Net: "unixgram"})
+	if err != nil {
+		t.Fatalf("listen notify socket: %v", err)
+	}
+
+	msgCh := make(chan string, 8)
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		buf := make([]byte, 256)
+		for {
+			n, err := notifyConn.Read(buf)
+			if err != nil {
+				return
+			}
+			msgCh <- string(buf[:n])
+		}
+	}()
+	t.Cleanup(func() {
+		_ = notifyConn.Close()
+		<-readerDone
+	})
+
+	dataDir := filepath.Join(t.TempDir(), "segdata")
+	listen := freeTCPAddr(t)
+	adminSock := filepath.Join(dataDir, "admin.sock")
+
+	var logBuf safeBuffer
+	cmd := exec.Command(binPath,
+		"serve",
+		"--listen", listen,
+		"--admin-sock", adminSock,
+		"--data-dir", dataDir,
+		"--data-remote", dav.URL(),
+	)
+	cmd.Env = append(os.Environ(), "NOTIFY_SOCKET="+notifySock)
+	cmd.Stdout = &logBuf
+	cmd.Stderr = &logBuf
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start segproxy: %v", err)
+	}
+
+	var (
+		waitMu  sync.Mutex
+		waitErr error
+	)
+	done := make(chan struct{})
+	go func() {
+		err := cmd.Wait()
+		waitMu.Lock()
+		waitErr = err
+		waitMu.Unlock()
+		close(done)
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-done:
+		default:
+			_ = cmd.Process.Kill()
+			<-done
+		}
+	})
+
+	// Wait strictly for READY=1 without polling the HTTP or admin listeners.
+	select {
+	case msg := <-msgCh:
+		if msg != "READY=1" {
+			t.Fatalf("first notify datagram = %q, want %q", msg, "READY=1")
+		}
+	case <-done:
+		waitMu.Lock()
+		err := waitErr
+		waitMu.Unlock()
+		t.Fatalf("segproxy exited before READY=1: %v\nlogs:\n%s", err, logBuf.String())
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for READY=1\nlogs:\n%s", logBuf.String())
+	}
+
+	// Both listeners must already accept connections immediately upon READY=1.
+	httpResp, err := http.Post("http://"+listen+"/?create=true", "", nil)
+	if err != nil {
+		t.Fatalf("HTTP listener not ready upon READY=1: %v", err)
+	}
+	_ = httpResp.Body.Close()
+	if httpResp.StatusCode != http.StatusOK {
+		t.Fatalf("HTTP create status = %d, want 200", httpResp.StatusCode)
+	}
+
+	adminResp, err := unixHTTPClient(adminSock).Get("http://unix/status")
+	if err != nil {
+		t.Fatalf("admin socket not ready upon READY=1: %v", err)
+	}
+	_ = adminResp.Body.Close()
+	if adminResp.StatusCode != http.StatusOK {
+		t.Fatalf("admin /status status = %d, want 200", adminResp.StatusCode)
+	}
+
+	// Send SIGTERM and verify STOPPING=1 arrives before graceful exit.
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("send SIGTERM: %v", err)
+	}
+	select {
+	case msg := <-msgCh:
+		if msg != "STOPPING=1" {
+			t.Fatalf("second notify datagram = %q, want %q", msg, "STOPPING=1")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for STOPPING=1\nlogs:\n%s", logBuf.String())
+	}
+	select {
+	case <-done:
+		waitMu.Lock()
+		err := waitErr
+		waitMu.Unlock()
+		if err != nil {
+			t.Fatalf("segproxy graceful exit error: %v\nlogs:\n%s", err, logBuf.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for segproxy exit\nlogs:\n%s", logBuf.String())
+	}
+
+	// Non-serve subcommands must not emit sd_notify datagrams.
+	verCmd := exec.Command(binPath, "version")
+	verCmd.Env = append(os.Environ(), "NOTIFY_SOCKET="+notifySock)
+	if out, err := verCmd.CombinedOutput(); err != nil {
+		t.Fatalf("segproxy version failed: %v\n%s", err, out)
+	}
+
+	// Failed startup must emit neither READY=1 nor STOPPING=1.
+	failCmd := exec.Command(binPath,
+		"serve",
+		"--listen", freeTCPAddr(t),
+		"--data-dir", filepath.Join(t.TempDir(), "fail-data"),
+		"--data-remote", dav.URL(),
+		"--tls-cert", filepath.Join(t.TempDir(), "missing.crt"),
+		"--tls-key", filepath.Join(t.TempDir(), "missing.key"),
+	)
+	failCmd.Env = append(os.Environ(), "NOTIFY_SOCKET="+notifySock)
+	if out, err := failCmd.CombinedOutput(); err == nil {
+		t.Fatalf("expected failed startup with missing TLS cert, got exit 0:\n%s", out)
+	}
+	select {
+	case msg := <-msgCh:
+		t.Fatalf("unexpected notify datagram %q on non-serve or failed startup", msg)
+	case <-time.After(200 * time.Millisecond):
+	}
+}
