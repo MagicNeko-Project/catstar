@@ -1,0 +1,480 @@
+package client
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/MagicNeko-Project/syncd/internal/config"
+)
+
+const (
+	defaultHTTPTimeout = 15 * time.Second
+	conflictMarker     = ".sync-conflict-"
+)
+
+// Client queries a running Syncthing instance over its local Unix control socket.
+type Client struct {
+	socketPath string
+	apiKey     string
+	httpClient *http.Client
+}
+
+// New constructs a Unix-socket Syncthing REST client. If apiKey is empty, the key
+// is read from config.APIKeyPath(socketPath).
+func New(socketPath, apiKey string) (*Client, error) {
+	if strings.TrimSpace(socketPath) == "" {
+		return nil, errors.New("control socket path is empty")
+	}
+	if apiKey == "" {
+		keyPath := config.APIKeyPath(socketPath)
+		loaded, err := config.ReadSecretFile(keyPath)
+		if err != nil {
+			return nil, fmt.Errorf("load API key from %q: %w", keyPath, err)
+		}
+		apiKey = loaded
+	}
+
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "unix", socketPath)
+		},
+		DisableKeepAlives: true,
+	}
+
+	return &Client{
+		socketPath: socketPath,
+		apiKey:     apiKey,
+		httpClient: &http.Client{
+			Transport: transport,
+			Timeout:   defaultHTTPTimeout,
+		},
+	}, nil
+}
+
+// SystemStatus reflects /rest/system/status.
+type SystemStatus struct {
+	MyID      string    `json:"myID"`
+	Uptime    int64     `json:"uptime"`
+	StartTime time.Time `json:"startTime"`
+}
+
+// SystemVersion reflects /rest/system/version.
+type SystemVersion struct {
+	Version     string `json:"version"`
+	LongVersion string `json:"longVersion"`
+	OS          string `json:"os"`
+	Arch        string `json:"arch"`
+}
+
+// ConnectionInfo reflects one peer entry in /rest/system/connections.
+type ConnectionInfo struct {
+	Connected     bool      `json:"connected"`
+	Paused        bool      `json:"paused"`
+	Address       string    `json:"address"`
+	Type          string    `json:"type"`
+	ClientVersion string    `json:"clientVersion"`
+	IsLocal       bool      `json:"isLocal"`
+	InBytesTotal  int64     `json:"inBytesTotal"`
+	OutBytesTotal int64     `json:"outBytesTotal"`
+	StartedAt     time.Time `json:"startedAt"`
+}
+
+// ConnectionsResponse reflects /rest/system/connections.
+type ConnectionsResponse struct {
+	Connections map[string]ConnectionInfo `json:"connections"`
+	Total       ConnectionInfo            `json:"total"`
+}
+
+// FolderConfigSummary reflects one folder entry in /rest/config/folders.
+type FolderConfigSummary struct {
+	ID     string `json:"id"`
+	Label  string `json:"label"`
+	Path   string `json:"path"`
+	Type   string `json:"type"`
+	Paused bool   `json:"paused"`
+}
+
+// DeviceConfigSummary reflects one device entry in /rest/config/devices.
+type DeviceConfigSummary struct {
+	DeviceID  string `json:"deviceID"`
+	Name      string `json:"name"`
+	Paused    bool   `json:"paused"`
+	Untrusted bool   `json:"untrusted"`
+}
+
+// FolderDBStatus reflects /rest/db/status?folder=<id>.
+type FolderDBStatus struct {
+	ID          string `json:"id"`
+	Label       string `json:"label,omitempty"`
+	Path        string `json:"path,omitempty"`
+	State       string `json:"state"`
+	Error       string `json:"error,omitempty"`
+	GlobalFiles int64  `json:"globalFiles"`
+	GlobalBytes int64  `json:"globalBytes"`
+	LocalFiles  int64  `json:"localFiles"`
+	LocalBytes  int64  `json:"localBytes"`
+	NeedFiles   int64  `json:"needFiles"`
+	NeedBytes   int64  `json:"needBytes"`
+	InSyncFiles int64  `json:"inSyncFiles"`
+	InSyncBytes int64  `json:"inSyncBytes"`
+	Errors      int64  `json:"errors"`
+	PullErrors  int64  `json:"pullErrors"`
+}
+
+// StatusReport aggregates overall node, connection, and per-folder status.
+type StatusReport struct {
+	DeviceID       string           `json:"device_id"`
+	Version        string           `json:"version"`
+	UptimeSeconds  int64            `json:"uptime_seconds"`
+	ConnectedPeers int              `json:"connected_peers"`
+	TotalPeers     int              `json:"total_peers"`
+	InBytesTotal   int64            `json:"in_bytes_total"`
+	OutBytesTotal  int64            `json:"out_bytes_total"`
+	Folders        []FolderDBStatus `json:"folders"`
+}
+
+// PeerStatus describes a single remote peer's identity and live connection state.
+type PeerStatus struct {
+	Name          string    `json:"name"`
+	DeviceID      string    `json:"device_id"`
+	Connected     bool      `json:"connected"`
+	Paused        bool      `json:"paused"`
+	Untrusted     bool      `json:"untrusted,omitempty"`
+	Address       string    `json:"address,omitempty"`
+	Type          string    `json:"type,omitempty"`
+	ClientVersion string    `json:"client_version,omitempty"`
+	InBytesTotal  int64     `json:"in_bytes_total"`
+	OutBytesTotal int64     `json:"out_bytes_total"`
+	StartedAt     time.Time `json:"started_at,omitzero"`
+}
+
+// FolderTarget identifies a local folder to scan for Syncthing conflict files.
+type FolderTarget struct {
+	ID   string
+	Path string
+}
+
+// ConflictFile describes a discovered Syncthing conflict copy on disk.
+type ConflictFile struct {
+	FolderID string    `json:"folder_id"`
+	RelPath  string    `json:"rel_path"`
+	Size     int64     `json:"size"`
+	ModTime  time.Time `json:"mod_time"`
+}
+
+// SkippedFolder records a folder that could not be scanned for conflicts (e.g. unmounted).
+type SkippedFolder struct {
+	FolderID string `json:"folder_id"`
+	Path     string `json:"path"`
+	Reason   string `json:"reason"`
+}
+
+// ConflictReport holds discovered conflict files and any unmounted/skipped folders.
+type ConflictReport struct {
+	Conflicts []ConflictFile  `json:"conflicts"`
+	Skipped   []SkippedFolder `json:"skipped,omitempty"`
+}
+
+// Status fetches system status, version, connection totals, and per-folder DB status.
+func (c *Client) Status(ctx context.Context) (StatusReport, error) {
+	var sys SystemStatus
+	if err := c.getJSON(ctx, "/rest/system/status", &sys); err != nil {
+		return StatusReport{}, err
+	}
+
+	var ver SystemVersion
+	if err := c.getJSON(ctx, "/rest/system/version", &ver); err != nil {
+		return StatusReport{}, err
+	}
+
+	var conns ConnectionsResponse
+	if err := c.getJSON(ctx, "/rest/system/connections", &conns); err != nil {
+		return StatusReport{}, err
+	}
+
+	var cfgFolders []FolderConfigSummary
+	if err := c.getJSON(ctx, "/rest/config/folders", &cfgFolders); err != nil {
+		return StatusReport{}, err
+	}
+	slices.SortFunc(cfgFolders, func(a, b FolderConfigSummary) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+
+	connectedPeers := 0
+	totalPeers := 0
+	for devID, info := range conns.Connections {
+		if devID == sys.MyID {
+			continue
+		}
+		totalPeers++
+		if info.Connected {
+			connectedPeers++
+		}
+	}
+
+	folders := make([]FolderDBStatus, 0, len(cfgFolders))
+	for _, f := range cfgFolders {
+		if f.Paused {
+			folders = append(folders, FolderDBStatus{
+				ID:    f.ID,
+				Label: f.Label,
+				Path:  f.Path,
+				State: "paused",
+			})
+			continue
+		}
+		var dbStatus FolderDBStatus
+		q := url.Values{}
+		q.Set("folder", f.ID)
+		if err := c.getJSON(ctx, "/rest/db/status?"+q.Encode(), &dbStatus); err != nil {
+			dbStatus.State = "error"
+			dbStatus.Error = err.Error()
+		}
+		dbStatus.ID = f.ID
+		dbStatus.Label = f.Label
+		dbStatus.Path = f.Path
+		folders = append(folders, dbStatus)
+	}
+
+	return StatusReport{
+		DeviceID:       sys.MyID,
+		Version:        ver.Version,
+		UptimeSeconds:  sys.Uptime,
+		ConnectedPeers: connectedPeers,
+		TotalPeers:     totalPeers,
+		InBytesTotal:   conns.Total.InBytesTotal,
+		OutBytesTotal:  conns.Total.OutBytesTotal,
+		Folders:        folders,
+	}, nil
+}
+
+// Peers returns live connection status for all configured remote devices.
+func (c *Client) Peers(ctx context.Context) ([]PeerStatus, error) {
+	var sys SystemStatus
+	if err := c.getJSON(ctx, "/rest/system/status", &sys); err != nil {
+		return nil, err
+	}
+	var devices []DeviceConfigSummary
+	if err := c.getJSON(ctx, "/rest/config/devices", &devices); err != nil {
+		return nil, err
+	}
+	var conns ConnectionsResponse
+	if err := c.getJSON(ctx, "/rest/system/connections", &conns); err != nil {
+		return nil, err
+	}
+
+	peers := make([]PeerStatus, 0, len(devices))
+	for _, dev := range devices {
+		if dev.DeviceID == sys.MyID {
+			continue
+		}
+		conn := conns.Connections[dev.DeviceID]
+		peers = append(peers, PeerStatus{
+			Name:          dev.Name,
+			DeviceID:      dev.DeviceID,
+			Connected:     conn.Connected,
+			Paused:        dev.Paused || conn.Paused,
+			Untrusted:     dev.Untrusted,
+			Address:       conn.Address,
+			Type:          conn.Type,
+			ClientVersion: conn.ClientVersion,
+			InBytesTotal:  conn.InBytesTotal,
+			OutBytesTotal: conn.OutBytesTotal,
+			StartedAt:     conn.StartedAt,
+		})
+	}
+	slices.SortFunc(peers, func(a, b PeerStatus) int {
+		if cmpName := strings.Compare(a.Name, b.Name); cmpName != 0 {
+			return cmpName
+		}
+		return strings.Compare(a.DeviceID, b.DeviceID)
+	})
+	return peers, nil
+}
+
+// FolderTargets retrieves folder IDs and paths from the running Syncthing API.
+func (c *Client) FolderTargets(ctx context.Context) ([]FolderTarget, error) {
+	var cfgFolders []FolderConfigSummary
+	if err := c.getJSON(ctx, "/rest/config/folders", &cfgFolders); err != nil {
+		return nil, err
+	}
+	targets := make([]FolderTarget, 0, len(cfgFolders))
+	for _, f := range cfgFolders {
+		targets = append(targets, FolderTarget{ID: f.ID, Path: f.Path})
+	}
+	slices.SortFunc(targets, func(a, b FolderTarget) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+	return targets, nil
+}
+
+// Rescan triggers a scan on one folder (optionally scoped to subpaths) or all folders
+// when folderID is empty.
+func (c *Client) Rescan(ctx context.Context, folderID string, subpaths []string) error {
+	if folderID == "" && len(subpaths) > 0 {
+		return errors.New("subpaths require a specific folder ID")
+	}
+	q := make(url.Values)
+	if folderID != "" {
+		q.Set("folder", folderID)
+		for _, sub := range subpaths {
+			q.Add("sub", sub)
+		}
+	}
+	endpoint := "/rest/db/scan"
+	if encoded := q.Encode(); encoded != "" {
+		endpoint += "?" + encoded
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost"+endpoint, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-API-Key", c.apiKey)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("POST %s: %w", endpoint, err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("POST %s returned HTTP %d: %s", endpoint, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+// ScanConflicts walks mounted folders (those with both root dir and .stfolder marker)
+// and collects Syncthing conflict copies (*.sync-conflict-*).
+func ScanConflicts(targets []FolderTarget) (ConflictReport, error) {
+	sorted := slices.Clone(targets)
+	slices.SortFunc(sorted, func(a, b FolderTarget) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+
+	report := ConflictReport{
+		Conflicts: []ConflictFile{},
+	}
+
+	for _, target := range sorted {
+		info, err := os.Stat(target.Path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				report.Skipped = append(report.Skipped, SkippedFolder{
+					FolderID: target.ID,
+					Path:     target.Path,
+					Reason:   "folder path does not exist",
+				})
+				continue
+			}
+			return ConflictReport{}, fmt.Errorf("stat folder %q (%s): %w", target.ID, target.Path, err)
+		}
+		if !info.IsDir() {
+			report.Skipped = append(report.Skipped, SkippedFolder{
+				FolderID: target.ID,
+				Path:     target.Path,
+				Reason:   "folder path is not a directory",
+			})
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(target.Path, ".stfolder")); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				report.Skipped = append(report.Skipped, SkippedFolder{
+					FolderID: target.ID,
+					Path:     target.Path,
+					Reason:   ".stfolder marker is missing",
+				})
+				continue
+			}
+			return ConflictReport{}, fmt.Errorf("stat .stfolder in %q (%s): %w", target.ID, target.Path, err)
+		}
+
+		err = filepath.WalkDir(target.Path, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				if path != target.Path && errors.Is(walkErr, os.ErrNotExist) {
+					return nil
+				}
+				return walkErr
+			}
+			if d.IsDir() {
+				name := d.Name()
+				if path != target.Path && (name == ".stfolder" || name == ".stversions") {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			name := d.Name()
+			if strings.HasPrefix(name, ".syncthing.") && strings.HasSuffix(name, ".tmp") {
+				return nil
+			}
+			if !strings.Contains(name, conflictMarker) {
+				return nil
+			}
+			fi, err := d.Info()
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return nil
+				}
+				return err
+			}
+			rel, err := filepath.Rel(target.Path, path)
+			if err != nil {
+				return err
+			}
+			report.Conflicts = append(report.Conflicts, ConflictFile{
+				FolderID: target.ID,
+				RelPath:  filepath.ToSlash(rel),
+				Size:     fi.Size(),
+				ModTime:  fi.ModTime().UTC(),
+			})
+			return nil
+		})
+		if err != nil {
+			return ConflictReport{}, fmt.Errorf("scan folder %q (%s): %w", target.ID, target.Path, err)
+		}
+	}
+
+	slices.SortFunc(report.Conflicts, func(a, b ConflictFile) int {
+		if cmpID := strings.Compare(a.FolderID, b.FolderID); cmpID != 0 {
+			return cmpID
+		}
+		return strings.Compare(a.RelPath, b.RelPath)
+	})
+	return report, nil
+}
+
+func (c *Client) getJSON(ctx context.Context, path string, dst any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost"+path, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-API-Key", c.apiKey)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("GET %s: %w", path, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("GET %s returned HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
+		return fmt.Errorf("decode response from %s: %w", path, err)
+	}
+	return nil
+}
