@@ -1,0 +1,941 @@
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/MagicNeko-Project/syncd/internal/identity"
+)
+
+const (
+	DefaultSyncthingBin    = "syncthing"
+	DefaultStrelaysrvBin   = "strelaysrv"
+	DefaultRuntimeDir      = "/run/syncd/runtime"
+	DefaultRelayListen     = ":22067"
+	DefaultRelayProtocol   = "tcp"
+	DefaultRescanInterval  = time.Hour
+	DefaultMaxConflicts    = 10
+	DefaultMinDiskFreeSpec = "1%"
+	DefaultCompression     = "metadata"
+
+	FolderModeSync             = "sync"
+	FolderModeSend             = "send"
+	FolderModeReceive          = "receive"
+	FolderModeReceiveEncrypted = "receive_encrypted"
+)
+
+// Config is the declarative per-host node configuration.
+type Config struct {
+	Name          string                  `yaml:"name"`
+	Identity      string                  `yaml:"identity"`
+	DataDir       string                  `yaml:"data_dir"`
+	RuntimeDir    string                  `yaml:"runtime_dir"`
+	ControlSocket string                  `yaml:"control_socket"`
+	SyncthingBin  string                  `yaml:"syncthing_bin"`
+	Transport     TransportConfig         `yaml:"transport"`
+	Peers         map[string]PeerConfig   `yaml:"peers"`
+	Folders       map[string]FolderConfig `yaml:"folders"`
+}
+
+// TransportConfig controls local listeners, private relays, and bandwidth limits.
+type TransportConfig struct {
+	Listen         []string               `yaml:"listen"`
+	LocalDiscovery bool                   `yaml:"local_discovery"`
+	Relays         map[string]RelayTarget `yaml:"relays"`
+	Limits         BandwidthLimits        `yaml:"limits"`
+}
+
+// RelayTarget defines a single private strelaysrv endpoint.
+type RelayTarget struct {
+	Address   string `yaml:"address"`
+	ID        string `yaml:"id"`
+	TokenFile string `yaml:"token_file"`
+}
+
+// BandwidthLimits specifies optional global send/receive caps (e.g. "20MB/s").
+// When send or recv is set, limits also apply to LAN/private-subnet peers unless
+// lan is explicitly set to false.
+type BandwidthLimits struct {
+	Send string `yaml:"send"`
+	Recv string `yaml:"recv"`
+	LAN  *bool  `yaml:"lan"`
+}
+
+// PeerConfig defines a remote Syncthing node.
+type PeerConfig struct {
+	ID          string   `yaml:"id"`
+	Endpoints   []string `yaml:"endpoints"`
+	Relays      []string `yaml:"relays"`
+	Untrusted   bool     `yaml:"untrusted"`
+	Paused      bool     `yaml:"paused"`
+	Compression string   `yaml:"compression"`
+}
+
+// FolderConfig defines a synchronized folder.
+type FolderConfig struct {
+	Path           string               `yaml:"path"`
+	Label          string               `yaml:"label"`
+	Mode           string               `yaml:"mode"`
+	Peers          []FolderPeerRef      `yaml:"peers"`
+	Ignore         []string             `yaml:"ignore"`
+	Conflicts      *int                 `yaml:"conflicts"`
+	Preserve       FolderPreserveConfig `yaml:"preserve"`
+	RescanInterval *Duration            `yaml:"rescan_interval"`
+	FSWatcher      *bool                `yaml:"fs_watcher"`
+	MinDiskFree    string               `yaml:"min_disk_free"`
+	Paused         bool                 `yaml:"paused"`
+}
+
+// FolderPreserveConfig controls metadata preservation semantics for a folder.
+type FolderPreserveConfig struct {
+	Permissions *bool `yaml:"permissions"`
+	Ownership   bool  `yaml:"ownership"`
+	Xattrs      bool  `yaml:"xattrs"`
+}
+
+// FolderPeerRef accepts either a peer name string ("nas") or a structured
+// mapping ({peer: "vps-hub", password_file: "/etc/syncd/notes.pass"}).
+type FolderPeerRef struct {
+	Peer         string
+	PasswordFile string
+}
+
+// UnmarshalYAML decodes either a scalar peer name or a strict mapping.
+func (ref *FolderPeerRef) UnmarshalYAML(node *yaml.Node) error {
+	node = derefAlias(node)
+	switch node.Kind {
+	case yaml.ScalarNode:
+		if node.Tag != "!!str" {
+			return fmt.Errorf("folder peer entry must be a string or mapping (got %s)", node.Tag)
+		}
+		ref.Peer = strings.TrimSpace(node.Value)
+		if ref.Peer == "" {
+			return errors.New("folder peer name must not be empty")
+		}
+		return nil
+	case yaml.MappingNode:
+		var seenPeer, seenPassword bool
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			keyNode := derefAlias(node.Content[i])
+			valNode := derefAlias(node.Content[i+1])
+			if keyNode.Kind != yaml.ScalarNode {
+				return errors.New("folder peer mapping key must be a string")
+			}
+			switch keyNode.Value {
+			case "peer":
+				if seenPeer {
+					return errors.New("duplicate key \"peer\" in folder peer entry")
+				}
+				if valNode.Kind != yaml.ScalarNode || valNode.Tag != "!!str" {
+					return errors.New("folder peer \"peer\" must be a string")
+				}
+				ref.Peer = strings.TrimSpace(valNode.Value)
+				seenPeer = true
+			case "password_file":
+				if seenPassword {
+					return errors.New("duplicate key \"password_file\" in folder peer entry")
+				}
+				if valNode.Kind != yaml.ScalarNode || valNode.Tag != "!!str" {
+					return errors.New("folder peer \"password_file\" must be a string")
+				}
+				ref.PasswordFile = strings.TrimSpace(valNode.Value)
+				seenPassword = true
+			default:
+				return fmt.Errorf("unknown field %q in folder peer entry", keyNode.Value)
+			}
+		}
+		if ref.Peer == "" {
+			return errors.New("folder peer mapping requires non-empty \"peer\" field")
+		}
+		return nil
+	default:
+		return fmt.Errorf("folder peer entry must be a string or mapping")
+	}
+}
+
+func derefAlias(node *yaml.Node) *yaml.Node {
+	for node != nil && node.Kind == yaml.AliasNode && node.Alias != nil {
+		node = node.Alias
+	}
+	return node
+}
+
+// RelayConfig drives `syncd relay` wrapping private strelaysrv instances.
+type RelayConfig struct {
+	KeysDir        string    `yaml:"keys_dir"`
+	Listen         string    `yaml:"listen"`
+	ExtAddress     string    `yaml:"ext_address"`
+	Protocol       string    `yaml:"protocol"`
+	TokenFile      string    `yaml:"token_file"`
+	PerSessionRate string    `yaml:"per_session_rate"`
+	GlobalRate     string    `yaml:"global_rate"`
+	NetworkTimeout *Duration `yaml:"network_timeout"`
+	PingInterval   *Duration `yaml:"ping_interval"`
+	MessageTimeout *Duration `yaml:"message_timeout"`
+	Debug          bool      `yaml:"debug"`
+	StrelaysrvBin  string    `yaml:"strelaysrv_bin"`
+}
+
+// Duration is a YAML-decodable Go time.Duration supporting duration strings and "0".
+type Duration time.Duration
+
+// UnmarshalYAML parses a Go duration string (e.g. "1h", "30s", "0").
+func (d *Duration) UnmarshalYAML(node *yaml.Node) error {
+	node = derefAlias(node)
+	if node.Kind != yaml.ScalarNode {
+		return errors.New("duration must be a scalar string")
+	}
+	raw := strings.TrimSpace(node.Value)
+	if raw == "" {
+		return errors.New("duration must not be empty")
+	}
+	if raw == "0" {
+		*d = 0
+		return nil
+	}
+	parsed, err := time.ParseDuration(raw)
+	if err != nil {
+		return fmt.Errorf("invalid duration %q: %w", raw, err)
+	}
+	if parsed < 0 {
+		return fmt.Errorf("duration %q must not be negative", raw)
+	}
+	*d = Duration(parsed)
+	return nil
+}
+
+// Std returns the standard library time.Duration value.
+func (d Duration) Std() time.Duration {
+	return time.Duration(d)
+}
+
+// DiskSize represents Syncthing's <minDiskFree unit="...">value</minDiskFree>.
+type DiskSize struct {
+	Value float64
+	Unit  string
+}
+
+// Secrets holds loaded secret material resolved from file paths referenced in Config.
+type Secrets struct {
+	RelayTokens     map[string]string            // relay name -> token
+	FolderPasswords map[string]map[string]string // folder ID -> peer name -> password
+}
+
+// Load reads, strictly decodes, normalizes defaults, and validates a node YAML config.
+func Load(path string) (Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, fmt.Errorf("read config %q: %w", path, err)
+	}
+	return Parse(raw)
+}
+
+// Parse strictly decodes, normalizes defaults, and validates node YAML bytes.
+func Parse(raw []byte) (Config, error) {
+	var cfg Config
+	if err := decodeStrictYAML(raw, &cfg); err != nil {
+		return Config{}, err
+	}
+	applyNodeDefaults(&cfg)
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// LoadRelay reads, strictly decodes, normalizes defaults, and validates a relay YAML config.
+func LoadRelay(path string) (RelayConfig, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return RelayConfig{}, fmt.Errorf("read relay config %q: %w", path, err)
+	}
+	return ParseRelay(raw)
+}
+
+// ParseRelay strictly decodes, normalizes defaults, and validates relay YAML bytes.
+func ParseRelay(raw []byte) (RelayConfig, error) {
+	var cfg RelayConfig
+	if err := decodeStrictYAML(raw, &cfg); err != nil {
+		return RelayConfig{}, err
+	}
+	applyRelayDefaults(&cfg)
+	if err := cfg.Validate(); err != nil {
+		return RelayConfig{}, err
+	}
+	return cfg, nil
+}
+
+func decodeStrictYAML(raw []byte, dst any) error {
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(dst); err != nil {
+		if errors.Is(err, io.EOF) {
+			return errors.New("configuration file is empty")
+		}
+		return fmt.Errorf("decode YAML: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("configuration must contain a single YAML document")
+		}
+		return fmt.Errorf("unexpected trailing YAML content: %w", err)
+	}
+	return nil
+}
+
+func applyNodeDefaults(cfg *Config) {
+	cfg.Name = strings.TrimSpace(cfg.Name)
+	cfg.Identity = strings.TrimSpace(cfg.Identity)
+	cfg.DataDir = strings.TrimSpace(cfg.DataDir)
+	cfg.RuntimeDir = strings.TrimSpace(cfg.RuntimeDir)
+	cfg.ControlSocket = strings.TrimSpace(cfg.ControlSocket)
+	cfg.SyncthingBin = strings.TrimSpace(cfg.SyncthingBin)
+	if cfg.SyncthingBin == "" {
+		cfg.SyncthingBin = DefaultSyncthingBin
+	}
+
+	for i, addr := range cfg.Transport.Listen {
+		cfg.Transport.Listen[i] = strings.TrimSpace(addr)
+	}
+	cfg.Transport.Limits.Send = strings.TrimSpace(cfg.Transport.Limits.Send)
+	cfg.Transport.Limits.Recv = strings.TrimSpace(cfg.Transport.Limits.Recv)
+	for name, relay := range cfg.Transport.Relays {
+		relay.Address = strings.TrimSpace(relay.Address)
+		relay.ID = strings.TrimSpace(relay.ID)
+		relay.TokenFile = strings.TrimSpace(relay.TokenFile)
+		cfg.Transport.Relays[name] = relay
+	}
+
+	for name, peer := range cfg.Peers {
+		peer.ID = strings.TrimSpace(peer.ID)
+		for i, ep := range peer.Endpoints {
+			peer.Endpoints[i] = strings.TrimSpace(ep)
+		}
+		for i, r := range peer.Relays {
+			peer.Relays[i] = strings.TrimSpace(r)
+		}
+		peer.Compression = strings.TrimSpace(peer.Compression)
+		if peer.Compression == "" {
+			peer.Compression = DefaultCompression
+		}
+		cfg.Peers[name] = peer
+	}
+
+	for id, folder := range cfg.Folders {
+		folder.Path = strings.TrimSpace(folder.Path)
+		folder.Label = strings.TrimSpace(folder.Label)
+		folder.Mode = strings.TrimSpace(folder.Mode)
+		folder.MinDiskFree = strings.TrimSpace(folder.MinDiskFree)
+		if folder.Mode == "" {
+			folder.Mode = FolderModeSync
+		}
+		if folder.Label == "" {
+			folder.Label = id
+		}
+		if folder.MinDiskFree == "" {
+			folder.MinDiskFree = DefaultMinDiskFreeSpec
+		}
+		cfg.Folders[id] = folder
+	}
+}
+
+func applyRelayDefaults(cfg *RelayConfig) {
+	cfg.KeysDir = strings.TrimSpace(cfg.KeysDir)
+	cfg.Listen = strings.TrimSpace(cfg.Listen)
+	cfg.ExtAddress = strings.TrimSpace(cfg.ExtAddress)
+	cfg.Protocol = strings.TrimSpace(cfg.Protocol)
+	cfg.TokenFile = strings.TrimSpace(cfg.TokenFile)
+	cfg.PerSessionRate = strings.TrimSpace(cfg.PerSessionRate)
+	cfg.GlobalRate = strings.TrimSpace(cfg.GlobalRate)
+	cfg.StrelaysrvBin = strings.TrimSpace(cfg.StrelaysrvBin)
+
+	if cfg.Listen == "" {
+		cfg.Listen = DefaultRelayListen
+	}
+	if cfg.Protocol == "" {
+		cfg.Protocol = DefaultRelayProtocol
+	}
+	if cfg.StrelaysrvBin == "" {
+		cfg.StrelaysrvBin = DefaultStrelaysrvBin
+	}
+}
+
+// Validate checks all structural, addressing, reference, and security invariants of Config.
+func (cfg Config) Validate() error {
+	if err := validateAbsPath("identity", cfg.Identity); err != nil {
+		return err
+	}
+	if err := validateAbsPath("data_dir", cfg.DataDir); err != nil {
+		return err
+	}
+	cleanIdentity := filepath.Clean(cfg.Identity)
+	cleanDataDir := filepath.Clean(cfg.DataDir)
+	if cleanIdentity == cleanDataDir {
+		return fmt.Errorf("identity %q and data_dir %q must be distinct directories", cfg.Identity, cfg.DataDir)
+	}
+	if cfg.RuntimeDir != "" {
+		if err := validateAbsPath("runtime_dir", cfg.RuntimeDir); err != nil {
+			return err
+		}
+		cleanRuntimeDir := filepath.Clean(cfg.RuntimeDir)
+		if cleanRuntimeDir == cleanIdentity {
+			return fmt.Errorf("runtime_dir %q must not equal identity directory %q", cfg.RuntimeDir, cfg.Identity)
+		}
+		if cleanRuntimeDir == cleanDataDir {
+			return fmt.Errorf("runtime_dir %q must not equal data_dir %q", cfg.RuntimeDir, cfg.DataDir)
+		}
+	}
+	if cfg.ControlSocket != "" {
+		if err := validateAbsPath("control_socket", cfg.ControlSocket); err != nil {
+			return err
+		}
+		if strings.HasSuffix(cfg.ControlSocket, "/") || strings.HasSuffix(cfg.ControlSocket, "/.") || strings.HasSuffix(cfg.ControlSocket, "/..") || filepath.Clean(cfg.ControlSocket) == "/" {
+			return fmt.Errorf("control_socket %q must be a socket file path, not a directory", cfg.ControlSocket)
+		}
+	}
+
+	if err := cfg.validateTransport(); err != nil {
+		return err
+	}
+	if err := cfg.validatePeers(); err != nil {
+		return err
+	}
+	if err := cfg.validateFolders(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (cfg Config) validateTransport() error {
+	seenListen := make(map[string]struct{}, len(cfg.Transport.Listen))
+	for _, rawAddr := range cfg.Transport.Listen {
+		addr := strings.TrimSpace(rawAddr)
+		if err := validateDirectTransportURL(addr, true); err != nil {
+			return fmt.Errorf("transport.listen %q: %w", rawAddr, err)
+		}
+		if _, dup := seenListen[addr]; dup {
+			return fmt.Errorf("transport.listen contains duplicate address %q", addr)
+		}
+		seenListen[addr] = struct{}{}
+	}
+
+	for _, name := range sortedKeys(cfg.Transport.Relays) {
+		relay := cfg.Transport.Relays[name]
+		if strings.TrimSpace(name) == "" {
+			return errors.New("transport.relays key must not be empty")
+		}
+		if err := validateHostPort(relay.Address, false); err != nil {
+			return fmt.Errorf("transport.relays.%s.address %q: %w", name, relay.Address, err)
+		}
+		if _, err := identity.ParseDeviceID(relay.ID); err != nil {
+			return fmt.Errorf("transport.relays.%s.id: %w", name, err)
+		}
+		if relay.TokenFile != "" {
+			if err := validateAbsPath(fmt.Sprintf("transport.relays.%s.token_file", name), relay.TokenFile); err != nil {
+				return err
+			}
+		}
+	}
+
+	if cfg.Transport.Limits.Send != "" {
+		if _, err := ParseRateKiBps(cfg.Transport.Limits.Send); err != nil {
+			return fmt.Errorf("transport.limits.send: %w", err)
+		}
+	}
+	if cfg.Transport.Limits.Recv != "" {
+		if _, err := ParseRateKiBps(cfg.Transport.Limits.Recv); err != nil {
+			return fmt.Errorf("transport.limits.recv: %w", err)
+		}
+	}
+	return nil
+}
+
+func (cfg Config) validatePeers() error {
+	seenDeviceIDs := make(map[identity.DeviceID]string, len(cfg.Peers))
+	for _, name := range sortedKeys(cfg.Peers) {
+		peer := cfg.Peers[name]
+		if strings.TrimSpace(name) == "" {
+			return errors.New("peers key must not be empty")
+		}
+		deviceID, err := identity.ParseDeviceID(peer.ID)
+		if err != nil {
+			return fmt.Errorf("peers.%s.id: %w", name, err)
+		}
+		if prev, dup := seenDeviceIDs[deviceID]; dup {
+			return fmt.Errorf("peers.%s.id duplicates peers.%s (%s)", name, prev, deviceID)
+		}
+		seenDeviceIDs[deviceID] = name
+
+		seenEndpoints := make(map[string]struct{}, len(peer.Endpoints))
+		for _, rawEndpoint := range peer.Endpoints {
+			endpoint := strings.TrimSpace(rawEndpoint)
+			if err := validateDirectTransportURL(endpoint, false); err != nil {
+				return fmt.Errorf("peers.%s.endpoints %q: %w", name, rawEndpoint, err)
+			}
+			if _, dup := seenEndpoints[endpoint]; dup {
+				return fmt.Errorf("peers.%s.endpoints contains duplicate %q", name, endpoint)
+			}
+			seenEndpoints[endpoint] = struct{}{}
+		}
+
+		seenRelays := make(map[string]struct{}, len(peer.Relays))
+		for _, relayName := range peer.Relays {
+			if _, exists := cfg.Transport.Relays[relayName]; !exists {
+				return fmt.Errorf("peers.%s.relays references unknown relay %q", name, relayName)
+			}
+			if _, dup := seenRelays[relayName]; dup {
+				return fmt.Errorf("peers.%s.relays contains duplicate relay %q", name, relayName)
+			}
+			seenRelays[relayName] = struct{}{}
+		}
+
+		switch peer.Compression {
+		case "metadata", "always", "never":
+		default:
+			return fmt.Errorf("peers.%s.compression %q must be one of metadata, always, never", name, peer.Compression)
+		}
+	}
+	return nil
+}
+
+func (cfg Config) validateFolders() error {
+	cleanIdentity := filepath.Clean(cfg.Identity)
+	cleanDataDir := filepath.Clean(cfg.DataDir)
+	var cleanRuntimeDir string
+	if cfg.RuntimeDir != "" {
+		cleanRuntimeDir = filepath.Clean(cfg.RuntimeDir)
+	}
+	seenPaths := make(map[string]string, len(cfg.Folders))
+
+	for _, id := range sortedKeys(cfg.Folders) {
+		folder := cfg.Folders[id]
+		if strings.TrimSpace(id) == "" {
+			return errors.New("folders key must not be empty")
+		}
+		if err := validateAbsPath(fmt.Sprintf("folders.%s.path", id), folder.Path); err != nil {
+			return err
+		}
+		cleanPath := filepath.Clean(folder.Path)
+		if prevID, dup := seenPaths[cleanPath]; dup {
+			return fmt.Errorf("folders.%s.path %q duplicates folders.%s", id, cleanPath, prevID)
+		}
+		seenPaths[cleanPath] = id
+		if cleanPath == cleanIdentity || cleanPath == cleanDataDir || (cleanRuntimeDir != "" && cleanPath == cleanRuntimeDir) {
+			return fmt.Errorf("folders.%s.path %q must not overlap identity, data_dir, or runtime_dir", id, cleanPath)
+		}
+
+		switch folder.Mode {
+		case FolderModeSync, FolderModeSend, FolderModeReceive, FolderModeReceiveEncrypted:
+		default:
+			return fmt.Errorf("folders.%s.mode %q must be one of sync, send, receive, receive_encrypted", id, folder.Mode)
+		}
+
+		if folder.Conflicts != nil && *folder.Conflicts < -1 {
+			return fmt.Errorf("folders.%s.conflicts must be >= -1 (got %d)", id, *folder.Conflicts)
+		}
+
+		if folder.RescanInterval != nil {
+			d := folder.RescanInterval.Std()
+			if d > 0 && (d < time.Second || d%time.Second != 0) {
+				return fmt.Errorf("folders.%s.rescan_interval %q must be 0 or a whole number of seconds (>= 1s)", id, d)
+			}
+			if d > 365*24*time.Hour {
+				return fmt.Errorf("folders.%s.rescan_interval exceeds 365d maximum", id)
+			}
+		}
+
+		if _, err := ParseDiskSize(folder.MinDiskFree); err != nil {
+			return fmt.Errorf("folders.%s.min_disk_free: %w", id, err)
+		}
+
+		for i, pat := range folder.Ignore {
+			if strings.ContainsAny(pat, "\r\n") {
+				return fmt.Errorf("folders.%s.ignore[%d] must be a single line without newlines", id, i)
+			}
+		}
+
+		seenPeers := make(map[string]struct{}, len(folder.Peers))
+		for _, peerRef := range folder.Peers {
+			peer, exists := cfg.Peers[peerRef.Peer]
+			if !exists {
+				return fmt.Errorf("folders.%s.peers references unknown peer %q", id, peerRef.Peer)
+			}
+			if _, dup := seenPeers[peerRef.Peer]; dup {
+				return fmt.Errorf("folders.%s.peers contains duplicate peer %q", id, peerRef.Peer)
+			}
+			seenPeers[peerRef.Peer] = struct{}{}
+
+			if peerRef.PasswordFile != "" {
+				if err := validateAbsPath(fmt.Sprintf("folders.%s.peers.%s.password_file", id, peerRef.Peer), peerRef.PasswordFile); err != nil {
+					return err
+				}
+			}
+
+			if folder.Mode == FolderModeReceiveEncrypted {
+				if peerRef.PasswordFile != "" {
+					return fmt.Errorf("folders.%s (receive_encrypted) must not set password_file for peer %q", id, peerRef.Peer)
+				}
+			} else if peer.Untrusted && peerRef.PasswordFile == "" {
+				return fmt.Errorf("folders.%s shares with untrusted peer %q and requires password_file", id, peerRef.Peer)
+			}
+		}
+	}
+	return nil
+}
+
+// Validate checks all structural and transport invariants of RelayConfig.
+func (cfg RelayConfig) Validate() error {
+	if err := validateAbsPath("keys_dir", cfg.KeysDir); err != nil {
+		return err
+	}
+	if err := validateHostPort(cfg.Listen, true); err != nil {
+		return fmt.Errorf("listen %q: %w", cfg.Listen, err)
+	}
+	if cfg.ExtAddress != "" {
+		if err := validateHostPort(cfg.ExtAddress, false); err != nil {
+			return fmt.Errorf("ext_address %q: %w", cfg.ExtAddress, err)
+		}
+	}
+	switch cfg.Protocol {
+	case "tcp", "tcp4", "tcp6":
+	default:
+		return fmt.Errorf("protocol %q must be one of tcp, tcp4, tcp6", cfg.Protocol)
+	}
+	if cfg.TokenFile != "" {
+		if err := validateAbsPath("token_file", cfg.TokenFile); err != nil {
+			return err
+		}
+	}
+	if cfg.PerSessionRate != "" {
+		bps, err := ParseByteRate(cfg.PerSessionRate)
+		if err != nil {
+			return fmt.Errorf("per_session_rate: %w", err)
+		}
+		if bps > math.MaxInt32/2 {
+			return fmt.Errorf("per_session_rate %q exceeds strelaysrv maximum supported bytes/s", cfg.PerSessionRate)
+		}
+	}
+	if cfg.GlobalRate != "" {
+		bps, err := ParseByteRate(cfg.GlobalRate)
+		if err != nil {
+			return fmt.Errorf("global_rate: %w", err)
+		}
+		if bps > math.MaxInt32/2 {
+			return fmt.Errorf("global_rate %q exceeds strelaysrv maximum supported bytes/s", cfg.GlobalRate)
+		}
+	}
+	if cfg.NetworkTimeout != nil && cfg.NetworkTimeout.Std() == 0 {
+		return errors.New("network_timeout must be greater than zero")
+	}
+	if cfg.PingInterval != nil && cfg.PingInterval.Std() == 0 {
+		return errors.New("ping_interval must be greater than zero")
+	}
+	if cfg.MessageTimeout != nil && cfg.MessageTimeout.Std() == 0 {
+		return errors.New("message_timeout must be greater than zero")
+	}
+	return nil
+}
+
+// LoadSecrets reads and validates every secret file referenced by Config.
+func (cfg Config) LoadSecrets() (Secrets, error) {
+	secrets := Secrets{
+		RelayTokens:     make(map[string]string),
+		FolderPasswords: make(map[string]map[string]string),
+	}
+
+	for _, relayName := range sortedKeys(cfg.Transport.Relays) {
+		relay := cfg.Transport.Relays[relayName]
+		if relay.TokenFile == "" {
+			continue
+		}
+		token, err := ReadSecretFile(relay.TokenFile)
+		if err != nil {
+			return Secrets{}, fmt.Errorf("transport.relays.%s.token_file: %w", relayName, err)
+		}
+		secrets.RelayTokens[relayName] = token
+	}
+
+	for _, folderID := range sortedKeys(cfg.Folders) {
+		folder := cfg.Folders[folderID]
+		for _, peerRef := range folder.Peers {
+			if peerRef.PasswordFile == "" {
+				continue
+			}
+			password, err := ReadSecretFile(peerRef.PasswordFile)
+			if err != nil {
+				return Secrets{}, fmt.Errorf("folders.%s.peers.%s.password_file: %w", folderID, peerRef.Peer, err)
+			}
+			if secrets.FolderPasswords[folderID] == nil {
+				secrets.FolderPasswords[folderID] = make(map[string]string)
+			}
+			secrets.FolderPasswords[folderID][peerRef.Peer] = password
+		}
+	}
+
+	return secrets, nil
+}
+
+// ReadSecretFile reads a single-line secret from path, stripping trailing CR/LF.
+func ReadSecretFile(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("stat secret file %q: %w", path, err)
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("secret path %q is a directory", path)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read secret file %q: %w", path, err)
+	}
+	secret := strings.TrimRight(string(raw), "\r\n")
+	if strings.TrimSpace(secret) == "" {
+		return "", fmt.Errorf("secret file %q is empty", path)
+	}
+	if strings.ContainsAny(secret, "\r\n") {
+		return "", fmt.Errorf("secret file %q must contain a single line", path)
+	}
+	return secret, nil
+}
+
+// ResolveRuntimeDir resolves the ephemeral Syncthing --config directory path.
+// When systemd passes multiple colon-separated paths in RUNTIME_DIRECTORY, the
+// first non-empty directory is used.
+func ResolveRuntimeDir(cfgRuntimeDir, envRuntimeDir string) string {
+	if trimmed := strings.TrimSpace(cfgRuntimeDir); trimmed != "" {
+		return filepath.Clean(trimmed)
+	}
+	for _, entry := range filepath.SplitList(envRuntimeDir) {
+		if trimmed := strings.TrimSpace(entry); trimmed != "" {
+			return filepath.Join(filepath.Clean(trimmed), "runtime")
+		}
+	}
+	return DefaultRuntimeDir
+}
+
+// APIKeyPath derives the ephemeral API key file path from control_socket.
+func APIKeyPath(controlSocket string) string {
+	cleaned := filepath.Clean(controlSocket)
+	return strings.TrimSuffix(cleaned, ".sock") + ".key"
+}
+
+// ParseRateKiBps parses a human bandwidth rate into Syncthing's KiB/s integer unit.
+func ParseRateKiBps(raw string) (int, error) {
+	bps, err := ParseByteRate(raw)
+	if err != nil {
+		return 0, err
+	}
+	if bps == 0 {
+		return 0, nil
+	}
+	kib := (bps + 1023) / 1024
+	if kib > math.MaxInt32 {
+		return 0, fmt.Errorf("rate %q exceeds maximum supported KiB/s", raw)
+	}
+	return int(kib), nil
+}
+
+// ParseByteRate parses a human bandwidth string (e.g. "10MB/s", "5MiB/s", "20Mbps")
+// into bytes per second.
+func ParseByteRate(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, errors.New("rate string is empty")
+	}
+	if s == "0" {
+		return 0, nil
+	}
+
+	splitIdx := 0
+	for splitIdx < len(s) && ((s[splitIdx] >= '0' && s[splitIdx] <= '9') || s[splitIdx] == '.') {
+		splitIdx++
+	}
+	if splitIdx == 0 {
+		return 0, fmt.Errorf("invalid rate %q: missing numeric value", raw)
+	}
+	numStr := s[:splitIdx]
+	unit := strings.TrimSpace(s[splitIdx:])
+	if unit == "" {
+		return 0, fmt.Errorf("invalid rate %q: missing unit (e.g. KB/s, MB/s, MiB/s)", raw)
+	}
+
+	val, err := strconv.ParseFloat(numStr, 64)
+	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
+		return 0, fmt.Errorf("invalid numeric rate %q", raw)
+	}
+
+	var multiplier float64
+	switch unit {
+	case "B/s":
+		multiplier = 1
+	case "KB/s", "kB/s":
+		multiplier = 1_000
+	case "MB/s":
+		multiplier = 1_000_000
+	case "GB/s":
+		multiplier = 1_000_000_000
+	case "KiB/s":
+		multiplier = 1024
+	case "MiB/s":
+		multiplier = 1024 * 1024
+	case "GiB/s":
+		multiplier = 1024 * 1024 * 1024
+	case "bps":
+		multiplier = 1.0 / 8.0
+	case "kbps", "Kbps":
+		multiplier = 1_000.0 / 8.0
+	case "Mbps", "mbps":
+		multiplier = 1_000_000.0 / 8.0
+	case "Gbps", "gbps":
+		multiplier = 1_000_000_000.0 / 8.0
+	default:
+		return 0, fmt.Errorf("unsupported rate unit %q in %q (use B/s, KB/s, MB/s, GB/s, KiB/s, MiB/s, GiB/s, kbps, Mbps, Gbps)", unit, raw)
+	}
+
+	bpsFloat := val * multiplier
+	if bpsFloat > float64(math.MaxInt64/2) {
+		return 0, fmt.Errorf("rate %q overflows bytes/sec", raw)
+	}
+	if val > 0 && bpsFloat < 1 {
+		return 1, nil
+	}
+	return int64(math.Round(bpsFloat)), nil
+}
+
+// ParseDiskSize parses a disk-free threshold (e.g. "1%", "500MB", "10GB", "0").
+func ParseDiskSize(raw string) (DiskSize, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return DiskSize{}, errors.New("disk size is empty")
+	}
+	splitIdx := 0
+	for splitIdx < len(s) && ((s[splitIdx] >= '0' && s[splitIdx] <= '9') || s[splitIdx] == '.') {
+		splitIdx++
+	}
+	if splitIdx == 0 {
+		return DiskSize{}, fmt.Errorf("invalid disk size %q", raw)
+	}
+	val, err := strconv.ParseFloat(s[:splitIdx], 64)
+	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
+		return DiskSize{}, fmt.Errorf("invalid disk size number in %q", raw)
+	}
+	unit := strings.TrimSpace(s[splitIdx:])
+	switch unit {
+	case "", "%", "kB", "KB", "MB", "GB", "TB", "K", "M", "G", "T":
+	default:
+		return DiskSize{}, fmt.Errorf("unsupported disk size unit %q in %q", unit, raw)
+	}
+	if unit == "%" && val > 100 {
+		return DiskSize{}, fmt.Errorf("percentage disk size %q must not exceed 100%%", raw)
+	}
+	return DiskSize{Value: val, Unit: unit}, nil
+}
+
+func validateAbsPath(field, value string) error {
+	if strings.TrimSpace(value) == "" {
+		return fmt.Errorf("%s is required", field)
+	}
+	if strings.ContainsRune(value, 0) {
+		return fmt.Errorf("%s must not contain NUL bytes", field)
+	}
+	if !filepath.IsAbs(value) {
+		return fmt.Errorf("%s %q must be an absolute path", field, value)
+	}
+	return nil
+}
+
+func validateDirectTransportURL(raw string, allowEmptyHost bool) error {
+	if raw == "" {
+		return errors.New("address must not be empty")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid URL: %w", err)
+	}
+	switch u.Scheme {
+	case "tcp", "tcp4", "tcp6", "quic", "quic4", "quic6":
+	default:
+		return fmt.Errorf("scheme %q is not allowed (use tcp, tcp4, tcp6, quic, quic4, or quic6)", u.Scheme)
+	}
+	if u.Opaque != "" {
+		return fmt.Errorf("transport address %q must include //authority", raw)
+	}
+	if u.User != nil {
+		return errors.New("userinfo is not allowed in transport address")
+	}
+	if u.Path != "" {
+		return fmt.Errorf("unexpected path %q in transport address", u.Path)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("query parameters and fragments are not allowed in direct transport address")
+	}
+	if err := validateHostPort(u.Host, allowEmptyHost); err != nil {
+		return err
+	}
+	// Syncthing drops non-canonical listener URLs (where url.URL.String() != raw).
+	if canonical := u.String(); canonical != raw {
+		return fmt.Errorf("transport address must be in canonical form %q", canonical)
+	}
+	return nil
+}
+
+func validateHostPort(addr string, allowEmptyHost bool) error {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("expected host:port: %w", err)
+	}
+	if strings.TrimSpace(host) != host {
+		return errors.New("host must not contain surrounding whitespace")
+	}
+	if host == "" {
+		if !allowEmptyHost {
+			return errors.New("host must not be empty")
+		}
+	} else if net.ParseIP(host) == nil && !isValidHostname(host) {
+		return fmt.Errorf("invalid host %q", host)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("port %q must be an integer between 1 and 65535", portStr)
+	}
+	return nil
+}
+
+func isValidHostname(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	for _, r := range host {
+		isAlphaNum := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+		if !isAlphaNum && r != '-' && r != '.' {
+			return false
+		}
+	}
+	if strings.HasPrefix(host, ".") || strings.Contains(host, "..") {
+		return false
+	}
+	return true
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
