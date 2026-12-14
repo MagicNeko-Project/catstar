@@ -504,3 +504,30 @@ peers:
 		}
 	}
 }
+
+func TestRenderMinDiskFreeZeroNormalizesPercentUnit(t *testing.T) {
+	localID := testID("min-disk-zero")
+	cfg, err := config.ParseNode([]byte(`
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+folders:
+  notes:
+    path: /srv/notes
+    min_disk_free: "0"
+`))
+	if err != nil {
+		t.Fatalf("ParseNode failed: %v", err)
+	}
+	rendered, err := Render(cfg, Options{LocalDeviceID: localID})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	doc := decodeWithSyncthingDefaults(t, rendered)
+	if len(doc.Folders) != 1 || doc.Folders[0].MinDiskFree.Value != 0 || doc.Folders[0].MinDiskFree.Unit != "%" {
+		t.Fatalf("minDiskFree got %+v, want {Value:0 Unit:%%}", doc.Folders[0].MinDiskFree)
+	}
+	if !strings.Contains(string(rendered), `<minDiskFree unit="%">0</minDiskFree>`) {
+		t.Fatalf("rendered XML missing normalized minDiskFree:\n%s", string(rendered))
+	}
+}

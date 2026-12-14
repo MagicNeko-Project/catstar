@@ -407,6 +407,86 @@ folders:
 			wantErr: "without newlines",
 		},
 		{
+			name: "empty_ignore_pattern",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+folders:
+  notes:
+    path: /srv/notes
+    ignore:
+      - ""
+`,
+			wantErr: "must not be empty",
+		},
+		{
+			name: "whitespace_ignore_pattern",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+folders:
+  notes:
+    path: /srv/notes
+    ignore:
+      - "   \t  "
+`,
+			wantErr: "must not be empty",
+		},
+		{
+			name: "comment_ignore_pattern",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+folders:
+  notes:
+    path: /srv/notes
+    ignore:
+      - "// skip temp files"
+`,
+			wantErr: "Syncthing comment",
+		},
+		{
+			name: "indented_comment_ignore_pattern",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+folders:
+  notes:
+    path: /srv/notes
+    ignore:
+      - "  // skip temp files"
+`,
+			wantErr: "Syncthing comment",
+		},
+		{
+			name: "zero_send_bandwidth_limit",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+transport:
+  limits:
+    send: "0"
+`,
+			wantErr: "omit for unlimited",
+		},
+		{
+			name: "zero_recv_bandwidth_limit_with_unit",
+			yaml: `
+kind: node
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+transport:
+  limits:
+    recv: "0MB/s"
+`,
+			wantErr: "omit for unlimited",
+		},
+		{
 			name: "duplicate_folder_paths",
 			yaml: `
 kind: node
@@ -611,6 +691,16 @@ message_timeout: 45s
 	_, err = ParseRelay([]byte("kind: relay\nidentity: /var/lib/relay\nlimits:\n  global: 2GB/s\n"))
 	if err == nil || !strings.Contains(err.Error(), "exceeds strelaysrv maximum") {
 		t.Fatalf("expected limits.global overflow error, got %v", err)
+	}
+
+	// Explicit zero relay bandwidth limits rejected.
+	for _, badYAML := range []string{
+		"kind: relay\nidentity: /var/lib/relay\nlimits:\n  per_session: \"0\"\n",
+		"kind: relay\nidentity: /var/lib/relay\nlimits:\n  global: 0B/s\n",
+	} {
+		if _, err := ParseRelay([]byte(badYAML)); err == nil || !strings.Contains(err.Error(), "omit for unlimited") {
+			t.Fatalf("expected omit-for-unlimited error for %q, got %v", badYAML, err)
+		}
 	}
 }
 
@@ -852,8 +942,6 @@ func TestParseRatesAndDiskSize(t *testing.T) {
 		wantBps int64
 		wantKiB int
 	}{
-		{"0", 0, 0},
-		{"0B/s", 0, 0},
 		{"512B/s", 512, 1}, // small positive cap never rounds down to 0 (unlimited)
 		{"10KiB/s", 10240, 10},
 		{"10MB/s", 10_000_000, 9766},
@@ -878,9 +966,12 @@ func TestParseRatesAndDiskSize(t *testing.T) {
 		}
 	}
 
-	for _, bad := range []string{"", "10", "-5MB/s", "10XB/s", "abcMB/s"} {
+	for _, bad := range []string{"", "0", "0.0", "0B/s", "0MB/s", "10", "-5MB/s", "10XB/s", "abcMB/s"} {
 		if _, err := ParseByteRate(bad); err == nil {
 			t.Fatalf("ParseByteRate(%q) unexpectedly succeeded", bad)
+		}
+		if _, err := ParseRateKiBps(bad); err == nil {
+			t.Fatalf("ParseRateKiBps(%q) unexpectedly succeeded", bad)
 		}
 	}
 
@@ -893,7 +984,8 @@ func TestParseRatesAndDiskSize(t *testing.T) {
 		wantVal  float64
 		wantUnit string
 	}{
-		{"0", 0, ""},
+		{"0", 0, "%"},
+		{"0.0", 0, "%"},
 		{"500kB", 500, "kB"},
 		{"500KB", 500, "kB"},
 		{"500K", 500, "kB"},

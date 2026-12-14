@@ -337,18 +337,14 @@ func BuildRelayExec(cfg config.RelayConfig, baseEnv []string) (ExecSpec, identit
 		if err != nil {
 			return ExecSpec{}, identity.EmptyDeviceID, fmt.Errorf("limits.per_session: %w", err)
 		}
-		if bps > 0 {
-			argv = append(argv, "-per-session-rate="+strconv.FormatInt(bps, 10))
-		}
+		argv = append(argv, "-per-session-rate="+strconv.FormatInt(bps, 10))
 	}
 	if cfg.Limits.Global != "" {
 		bps, err := config.ParseByteRate(cfg.Limits.Global)
 		if err != nil {
 			return ExecSpec{}, identity.EmptyDeviceID, fmt.Errorf("limits.global: %w", err)
 		}
-		if bps > 0 {
-			argv = append(argv, "-global-rate="+strconv.FormatInt(bps, 10))
-		}
+		argv = append(argv, "-global-rate="+strconv.FormatInt(bps, 10))
 	}
 	if cfg.NetworkTimeout != nil {
 		argv = append(argv, "-network-timeout="+cfg.NetworkTimeout.Std().String())

@@ -1276,6 +1276,13 @@ func (cfg NodeConfig) validateFolders(cleanSocket string) error {
 			if strings.ContainsAny(pat, "\r\n") {
 				return fmt.Errorf("folders.%s.ignore[%d] must be a single line without newlines", id, i)
 			}
+			trimmed := strings.TrimSpace(pat)
+			if trimmed == "" {
+				return fmt.Errorf("folders.%s.ignore[%d] must not be empty or whitespace-only", id, i)
+			}
+			if strings.HasPrefix(trimmed, "//") {
+				return fmt.Errorf("folders.%s.ignore[%d] must not be a Syncthing comment (use YAML comments instead)", id, i)
+			}
 		}
 
 		seenPeers := make(map[string]struct{}, len(folder.Peers))
@@ -1580,14 +1587,11 @@ func APIKeyPath(controlSocket string) string {
 	return strings.TrimSuffix(cleaned, ".sock") + ".key"
 }
 
-// ParseRateKiBps parses a human bandwidth rate into Syncthing's KiB/s integer unit.
+// ParseRateKiBps parses a positive human bandwidth rate into Syncthing's KiB/s integer unit.
 func ParseRateKiBps(raw string) (int, error) {
 	bps, err := ParseByteRate(raw)
 	if err != nil {
 		return 0, err
-	}
-	if bps == 0 {
-		return 0, nil
 	}
 	kib := (bps + 1023) / 1024
 	if kib > math.MaxInt32 {
@@ -1596,15 +1600,12 @@ func ParseRateKiBps(raw string) (int, error) {
 	return int(kib), nil
 }
 
-// ParseByteRate parses a human bandwidth string (e.g. "10MB/s", "5MiB/s", "20Mbps")
-// into bytes per second.
+// ParseByteRate parses a positive human bandwidth string (e.g. "10MB/s", "5MiB/s", "20Mbps")
+// into bytes per second. Explicit zero values are rejected; omit the limit for unlimited.
 func ParseByteRate(raw string) (int64, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return 0, errors.New("rate string is empty")
-	}
-	if s == "0" {
-		return 0, nil
 	}
 
 	splitIdx := 0
@@ -1615,14 +1616,16 @@ func ParseByteRate(raw string) (int64, error) {
 		return 0, fmt.Errorf("invalid rate %q: missing numeric value", raw)
 	}
 	numStr := s[:splitIdx]
-	unit := strings.TrimSpace(s[splitIdx:])
-	if unit == "" {
-		return 0, fmt.Errorf("invalid rate %q: missing unit (e.g. KB/s, MB/s, MiB/s)", raw)
-	}
-
 	val, err := strconv.ParseFloat(numStr, 64)
 	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
 		return 0, fmt.Errorf("invalid numeric rate %q", raw)
+	}
+	if val == 0 {
+		return 0, fmt.Errorf("rate %q must be greater than zero (omit for unlimited)", raw)
+	}
+	unit := strings.TrimSpace(s[splitIdx:])
+	if unit == "" {
+		return 0, fmt.Errorf("invalid rate %q: missing unit (e.g. KB/s, MB/s, MiB/s)", raw)
 	}
 
 	var multiplier float64
@@ -1687,6 +1690,7 @@ func ParseDiskSize(raw string) (DiskSize, error) {
 		if val > 0 {
 			return DiskSize{}, fmt.Errorf("disk size %q requires a unit (%%, kB, MB, GB, TB) unless 0", raw)
 		}
+		unit = "%"
 	case "%", "kB", "MB", "GB", "TB":
 	case "KB", "K":
 		unit = "kB"
