@@ -1,0 +1,27 @@
+[Unit]
+Description=Private Syncthing relay server (%i)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/syncd/relay-%i.yaml
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/syncd relay -c /etc/syncd/relay-%i.yaml
+StateDirectory=syncd-relay/%i
+StateDirectoryMode=0700
+ConfigurationDirectory=syncd
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65536
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target

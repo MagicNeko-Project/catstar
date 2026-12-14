@@ -1,0 +1,29 @@
+[Unit]
+Description=Declarative Syncthing node (%i)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/syncd/%i.yaml
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/syncd run -c /etc/syncd/%i.yaml
+RuntimeDirectory=syncd/%i
+RuntimeDirectoryMode=0700
+StateDirectory=syncd/%i
+StateDirectoryMode=0750
+ConfigurationDirectory=syncd
+Restart=on-failure
+RestartSec=5s
+SuccessExitStatus=3 4
+RestartForceExitStatus=3 4
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target
