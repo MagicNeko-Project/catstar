@@ -501,3 +501,84 @@ folders:
 		}
 	}
 }
+
+func TestUnmanagedStignoreRefusesOverwriteWhenPatternsSet(t *testing.T) {
+	base := t.TempDir()
+	identDir := filepath.Join(base, "identity")
+	dataDir := filepath.Join(base, "data")
+	runtimeDir := filepath.Join(base, "runtime")
+	folderPath := filepath.Join(base, "notes")
+
+	if _, _, err := identity.EnsureIdentity(identDir, identity.DefaultNodeCommonName); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(folderPath, stfolderMarker), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ignorePath := filepath.Join(folderPath, stignoreFilename)
+	handAuthored := []byte("// hand-authored exclusions\nsecrets/\n*.bak\n")
+	if err := os.WriteFile(ignorePath, handAuthored, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.ParseNode([]byte(`
+kind: node
+identity: ` + identDir + `
+data_dir: ` + dataDir + `
+runtime_dir: ` + runtimeDir + `
+folders:
+  notes:
+    path: ` + folderPath + `
+    ignore:
+      - "*.tmp"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// PlanRuntime, PrepareRuntime, and InitFolders must all fail closed and leave .stignore untouched.
+	for _, tc := range []struct {
+		name string
+		run  func() error
+	}{
+		{"PlanRuntime", func() error { _, err := PlanRuntime(cfg, runtimeDir, nil); return err }},
+		{"PrepareRuntime", func() error { _, err := PrepareRuntime(cfg, runtimeDir, nil); return err }},
+		{"InitFolders", func() error { _, err := InitFolders(cfg); return err }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.run()
+			if err == nil {
+				t.Fatalf("%s unexpectedly succeeded on unmanaged .stignore with YAML patterns", tc.name)
+			}
+			if !strings.Contains(err.Error(), "unmanaged") || !strings.Contains(err.Error(), "merge") {
+				t.Fatalf("%s error missing merge guidance: %v", tc.name, err)
+			}
+			got, readErr := os.ReadFile(ignorePath)
+			if readErr != nil || !bytes.Equal(got, handAuthored) {
+				t.Fatalf("%s modified unmanaged .stignore: got %q (err=%v)", tc.name, string(got), readErr)
+			}
+		})
+	}
+
+	// PrepareRuntime must fail before creating runtime_dir when unmanaged .stignore is detected.
+	if _, err := os.Stat(runtimeDir); !os.IsNotExist(err) {
+		t.Fatalf("PrepareRuntime created %q despite unmanaged .stignore failure", runtimeDir)
+	}
+
+	// An empty/whitespace-only .stignore has no rules to lose and can be adopted cleanly.
+	if err := os.WriteFile(ignorePath, []byte("  \n\t\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PrepareRuntime(cfg, runtimeDir, nil); err != nil {
+		t.Fatalf("PrepareRuntime failed to adopt whitespace-only .stignore: %v", err)
+	}
+	gotAdopted, err := os.ReadFile(ignorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAdopted := managedIgnoreHeader + "*.tmp\n"
+	if string(gotAdopted) != wantAdopted {
+		t.Fatalf("adopted .stignore got %q, want %q", string(gotAdopted), wantAdopted)
+	}
+}

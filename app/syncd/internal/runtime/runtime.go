@@ -182,8 +182,14 @@ func buildRuntimePlan(cfg config.NodeConfig, runtimeDir string, warn io.Writer) 
 			return runtimePlan{}, fmt.Errorf("inspect folder %q (%s): %w", folderID, folder.Path, err)
 		}
 		mountedMap[folderID] = mounted
-		if !mounted && warn != nil {
-			fmt.Fprintf(warn, "warning: skipping .stignore reconciliation for folder %q (%s): %s\n", folderID, folder.Path, reason)
+		if !mounted {
+			if warn != nil {
+				fmt.Fprintf(warn, "warning: skipping .stignore reconciliation for folder %q (%s): %s\n", folderID, folder.Path, reason)
+			}
+			continue
+		}
+		if _, _, err := readStignoreForReconcile(folder.Path, folder.Ignore); err != nil {
+			return runtimePlan{}, fmt.Errorf("reconcile .stignore for folder %q (%s): %w", folderID, folder.Path, err)
 		}
 	}
 
@@ -435,11 +441,25 @@ func checkFolderMounted(folderPath string) (mounted bool, reason string, err err
 	return true, "", nil
 }
 
+func readStignoreForReconcile(folderPath string, patterns []string) (existing []byte, existed bool, err error) {
+	ignorePath := filepath.Join(folderPath, stignoreFilename)
+	existing, err = os.ReadFile(ignorePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if len(patterns) > 0 && !bytes.HasPrefix(existing, []byte(managedIgnoreHeader)) && len(bytes.TrimSpace(existing)) > 0 {
+		return nil, true, fmt.Errorf("refusing to overwrite unmanaged %s (missing managed header); merge its patterns into YAML ignore and remove the file", ignorePath)
+	}
+	return existing, true, nil
+}
+
 func reconcileStignore(folderPath string, patterns []string) (bool, error) {
 	ignorePath := filepath.Join(folderPath, stignoreFilename)
-	existing, err := os.ReadFile(ignorePath)
-	existed := err == nil
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	existing, existed, err := readStignoreForReconcile(folderPath, patterns)
+	if err != nil {
 		return false, err
 	}
 
