@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -575,16 +576,220 @@ func TestAPIKeyPathAndRuntimeDirResolution(t *testing.T) {
 	if got := APIKeyPath("/run/syncd/ctl"); got != "/run/syncd/ctl.key" {
 		t.Fatalf("APIKeyPath got %q, want /run/syncd/ctl.key", got)
 	}
-	if got := ResolveRuntimeDir("/custom/rt", "/run/systemd"); got != "/custom/rt" {
-		t.Fatalf("ResolveRuntimeDir explicit got %q", got)
+
+	cases := []struct {
+		name     string
+		cfgDir   string
+		systemd  string
+		xdg      string
+		cacheDir string
+		goos     string
+		isRoot   bool
+		want     string
+	}{
+		{
+			name:    "explicit_wins_over_all",
+			cfgDir:  "/custom/rt",
+			systemd: "/run/systemd",
+			xdg:     "/run/user/1000",
+			goos:    "linux",
+			want:    "/custom/rt",
+		},
+		{
+			name:    "systemd_single",
+			systemd: "/run/syncd/default",
+			xdg:     "/run/user/1000",
+			goos:    "linux",
+			want:    "/run/syncd/default/runtime",
+		},
+		{
+			name:    "systemd_colon_separated",
+			systemd: "/run/syncd/default:/run/syncd-extra",
+			goos:    "linux",
+			want:    "/run/syncd/default/runtime",
+		},
+		{
+			name:     "xdg_runtime_dir_on_linux_user",
+			xdg:      "/run/user/1000",
+			cacheDir: "/home/user/.cache",
+			goos:     "linux",
+			want:     "/run/user/1000/syncd/runtime",
+		},
+		{
+			name:     "relative_xdg_ignored_falls_back_to_cache",
+			xdg:      "relative/xdg",
+			cacheDir: "/home/user/.cache",
+			goos:     "linux",
+			want:     "/home/user/.cache/syncd/runtime",
+		},
+		{
+			name:     "linux_root_prefers_run_tmpfs_over_root_cache",
+			cacheDir: "/root/.cache",
+			goos:     "linux",
+			isRoot:   true,
+			want:     DefaultRuntimeDir,
+		},
+		{
+			name:     "macos_user_uses_cache_dir",
+			cacheDir: "/Users/alice/Library/Caches",
+			goos:     "darwin",
+			want:     "/Users/alice/Library/Caches/syncd/runtime",
+		},
+		{
+			name:     "macos_root_uses_cache_dir_since_run_absent",
+			cacheDir: "/var/root/Library/Caches",
+			goos:     "darwin",
+			isRoot:   true,
+			want:     "/var/root/Library/Caches/syncd/runtime",
+		},
+		{
+			name: "final_default_fallback",
+			goos: "linux",
+			want: DefaultRuntimeDir,
+		},
 	}
-	if got := ResolveRuntimeDir("", "/run/syncd/default"); got != "/run/syncd/default/runtime" {
-		t.Fatalf("ResolveRuntimeDir env got %q", got)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveRuntimeDir(tc.cfgDir, tc.systemd, tc.xdg, tc.cacheDir, tc.goos, tc.isRoot)
+			if got != tc.want {
+				t.Fatalf("resolveRuntimeDir() = %q, want %q", got, tc.want)
+			}
+		})
 	}
-	if got := ResolveRuntimeDir("", "/run/syncd/default:/run/syncd-extra"); got != "/run/syncd/default/runtime" {
-		t.Fatalf("ResolveRuntimeDir multi-dir env got %q", got)
+
+	// Verify live ResolveRuntimeDir honors XDG_RUNTIME_DIR when explicit/systemd are empty.
+	t.Setenv("XDG_RUNTIME_DIR", "/run/user/4242")
+	if got := ResolveRuntimeDir("", ""); got != "/run/user/4242/syncd/runtime" {
+		t.Fatalf("ResolveRuntimeDir with XDG_RUNTIME_DIR got %q", got)
 	}
-	if got := ResolveRuntimeDir("", ""); got != DefaultRuntimeDir {
-		t.Fatalf("ResolveRuntimeDir default got %q", got)
+}
+
+func TestHomePathExpansionAndValidation(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home-user")
+	t.Setenv("HOME", home)
+
+	peerID := testDeviceID("tilde-peer")
+	relayID := testDeviceID("tilde-relay")
+	yamlText := `
+identity: ~/.local/share/syncd/identity
+data_dir: ~/.local/share/syncd/data
+runtime_dir: ~/.cache/syncd/runtime
+control_socket: /tmp/syncd-test.sock
+syncthing_bin: ~/bin/syncthing
+transport:
+  relays:
+    primary:
+      address: relay.example.com:22067
+      id: ` + relayID + `
+      token_file: ~/.config/syncd/relay.token
+peers:
+  vps:
+    id: ` + peerID + `
+    relays: [primary]
+    untrusted: true
+folders:
+  notes:
+    path: ~/notes
+    peers:
+      - peer: vps
+        password_file: ~/.config/syncd/notes.pass
+`
+	cfg, err := Parse([]byte(yamlText))
+	if err != nil {
+		t.Fatalf("Parse with tilde paths failed: %v", err)
+	}
+	if cfg.Identity != filepath.Join(home, ".local/share/syncd/identity") {
+		t.Fatalf("Identity = %q", cfg.Identity)
+	}
+	if cfg.DataDir != filepath.Join(home, ".local/share/syncd/data") {
+		t.Fatalf("DataDir = %q", cfg.DataDir)
+	}
+	if cfg.RuntimeDir != filepath.Join(home, ".cache/syncd/runtime") {
+		t.Fatalf("RuntimeDir = %q", cfg.RuntimeDir)
+	}
+	if cfg.SyncthingBin != filepath.Join(home, "bin/syncthing") {
+		t.Fatalf("SyncthingBin = %q", cfg.SyncthingBin)
+	}
+	if cfg.Transport.Relays["primary"].TokenFile != filepath.Join(home, ".config/syncd/relay.token") {
+		t.Fatalf("relay token_file = %q", cfg.Transport.Relays["primary"].TokenFile)
+	}
+	if cfg.Folders["notes"].Path != filepath.Join(home, "notes") {
+		t.Fatalf("folder path = %q", cfg.Folders["notes"].Path)
+	}
+	if cfg.Folders["notes"].Peers[0].PasswordFile != filepath.Join(home, ".config/syncd/notes.pass") {
+		t.Fatalf("folder password_file = %q", cfg.Folders["notes"].Peers[0].PasswordFile)
+	}
+
+	relayCfg, err := ParseRelay([]byte("keys_dir: ~/relay-keys\ntoken_file: ~/relay.token\nstrelaysrv_bin: ~/bin/strelaysrv\n"))
+	if err != nil {
+		t.Fatalf("ParseRelay with tilde paths failed: %v", err)
+	}
+	if relayCfg.KeysDir != filepath.Join(home, "relay-keys") || relayCfg.TokenFile != filepath.Join(home, "relay.token") || relayCfg.StrelaysrvBin != filepath.Join(home, "bin/strelaysrv") {
+		t.Fatalf("unexpected relay expanded paths: %+v", relayCfg)
+	}
+
+	// Named-user tilde prefixes (with or without slash) are explicitly rejected.
+	for _, bad := range []string{"~other/id", "~other"} {
+		if _, err := Parse([]byte("identity: " + bad + "\ndata_dir: /var/lib/syncd/data\n")); err == nil || !strings.Contains(err.Error(), "another user") {
+			t.Fatalf("expected named-user tilde rejection for %q, got %v", bad, err)
+		}
+	}
+
+	// Bare "~" expands cleanly to home directory.
+	if got, err := ExpandHomePath("~"); err != nil || got != filepath.Clean(home) {
+		t.Fatalf("ExpandHomePath(~) = (%q, %v), want %q", got, err, home)
+	}
+
+	// HOME=/ must not produce leading "//".
+	t.Setenv("HOME", "/")
+	if got, err := ExpandHomePath("~/notes"); err != nil || got != "/notes" {
+		t.Fatalf("ExpandHomePath(~/notes) with HOME=/ = (%q, %v), want /notes", got, err)
+	}
+
+	// Whitespace-only HOME produces a clean error without %!w(<nil>).
+	t.Setenv("HOME", "   ")
+	if _, err := ExpandHomePath("~/notes"); err == nil || strings.Contains(err.Error(), "%!w") {
+		t.Fatalf("unexpected whitespace HOME error: %v", err)
+	}
+
+	t.Setenv("HOME", home)
+
+	// Trailing slash on expanded control_socket is still rejected as directory.
+	if _, err := Parse([]byte("identity: ~/id\ndata_dir: ~/data\ncontrol_socket: ~/run/\n")); err == nil || !strings.Contains(err.Error(), "not a directory") {
+		t.Fatalf("expected control_socket directory rejection, got %v", err)
+	}
+
+	// Tilde path colliding with explicit absolute path is caught by collision validation.
+	collisionYAML := "identity: ~/same\ndata_dir: " + filepath.Join(home, "same") + "\n"
+	if _, err := Parse([]byte(collisionYAML)); err == nil || !strings.Contains(err.Error(), "distinct directories") {
+		t.Fatalf("expected identity/data_dir collision error, got %v", err)
+	}
+
+	// Exact platform sun_path boundary checks.
+	if got := maxUnixSocketPathLen("linux"); got != 107 {
+		t.Fatalf("maxUnixSocketPathLen(linux) = %d, want 107", got)
+	}
+	if got := maxUnixSocketPathLen("darwin"); got != 103 {
+		t.Fatalf("maxUnixSocketPathLen(darwin) = %d, want 103", got)
+	}
+	if maxLen := maxUnixSocketPathLen(runtime.GOOS); maxLen > 0 {
+		exactSock := "/" + strings.Repeat("a", maxLen-1)
+		overSock := "/" + strings.Repeat("a", maxLen)
+		if _, err := Parse([]byte("identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol_socket: " + exactSock + "\n")); err != nil {
+			t.Fatalf("expected socket at boundary (len=%d) to pass, got %v", len(exactSock), err)
+		}
+		if _, err := Parse([]byte("identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol_socket: " + overSock + "\n")); err == nil || !strings.Contains(err.Error(), "Unix socket path limit") {
+			t.Fatalf("expected Unix socket path limit error for len=%d, got %v", len(overSock), err)
+		}
+	}
+
+	// Unset HOME does not break configs that use explicit absolute paths, but rejects ~ paths.
+	t.Setenv("HOME", "")
+	if _, err := Parse([]byte("identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\n")); err != nil {
+		t.Fatalf("absolute-path config should not require HOME: %v", err)
+	}
+	if _, err := Parse([]byte("identity: ~/id\ndata_dir: /var/lib/syncd/data\n")); err == nil || !strings.Contains(err.Error(), "cannot determine home directory") {
+		t.Fatalf("expected missing HOME error for tilde path, got %v", err)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -243,13 +244,16 @@ func Load(path string) (Config, error) {
 	return Parse(raw)
 }
 
-// Parse strictly decodes, normalizes defaults, and validates node YAML bytes.
+// Parse strictly decodes, normalizes defaults, expands home paths, and validates node YAML bytes.
 func Parse(raw []byte) (Config, error) {
 	var cfg Config
 	if err := decodeStrictYAML(raw, &cfg); err != nil {
 		return Config{}, err
 	}
 	applyNodeDefaults(&cfg)
+	if err := expandNodePaths(&cfg); err != nil {
+		return Config{}, err
+	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -265,13 +269,16 @@ func LoadRelay(path string) (RelayConfig, error) {
 	return ParseRelay(raw)
 }
 
-// ParseRelay strictly decodes, normalizes defaults, and validates relay YAML bytes.
+// ParseRelay strictly decodes, normalizes defaults, expands home paths, and validates relay YAML bytes.
 func ParseRelay(raw []byte) (RelayConfig, error) {
 	var cfg RelayConfig
 	if err := decodeStrictYAML(raw, &cfg); err != nil {
 		return RelayConfig{}, err
 	}
 	applyRelayDefaults(&cfg)
+	if err := expandRelayPaths(&cfg); err != nil {
+		return RelayConfig{}, err
+	}
 	if err := cfg.Validate(); err != nil {
 		return RelayConfig{}, err
 	}
@@ -374,6 +381,96 @@ func applyRelayDefaults(cfg *RelayConfig) {
 	}
 }
 
+// ExpandHomePath expands a leading "~" or "~/" path prefix using os.UserHomeDir.
+// Paths not starting with "~" are returned unchanged without inspecting the environment.
+// Named-user tilde prefixes ("~other/...") are rejected explicitly.
+func ExpandHomePath(raw string) (string, error) {
+	if raw == "" || raw[0] != '~' {
+		return raw, nil
+	}
+	if len(raw) > 1 && raw[1] != '/' && raw[1] != filepath.Separator {
+		return "", fmt.Errorf("tilde expansion for another user (%q) is not supported; use an explicit path", raw)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("expand %q: cannot determine home directory: %w", raw, err)
+	}
+	if strings.TrimSpace(home) == "" {
+		return "", fmt.Errorf("expand %q: cannot determine home directory: HOME is empty", raw)
+	}
+	cleanedHome := filepath.Clean(home)
+	if raw == "~" {
+		return cleanedHome, nil
+	}
+	trimmedHome := strings.TrimRight(cleanedHome, string(filepath.Separator))
+	if filepath.Separator != '/' {
+		trimmedHome = strings.TrimRight(trimmedHome, "/")
+	}
+	return trimmedHome + filepath.FromSlash(raw[1:]), nil
+}
+
+func expandNodePaths(cfg *Config) error {
+	var err error
+	if cfg.Identity, err = expandFieldPath("identity", cfg.Identity); err != nil {
+		return err
+	}
+	if cfg.DataDir, err = expandFieldPath("data_dir", cfg.DataDir); err != nil {
+		return err
+	}
+	if cfg.RuntimeDir, err = expandFieldPath("runtime_dir", cfg.RuntimeDir); err != nil {
+		return err
+	}
+	if cfg.ControlSocket, err = expandFieldPath("control_socket", cfg.ControlSocket); err != nil {
+		return err
+	}
+	if cfg.SyncthingBin, err = expandFieldPath("syncthing_bin", cfg.SyncthingBin); err != nil {
+		return err
+	}
+	for _, name := range sortedKeys(cfg.Transport.Relays) {
+		relay := cfg.Transport.Relays[name]
+		if relay.TokenFile, err = expandFieldPath(fmt.Sprintf("transport.relays.%s.token_file", name), relay.TokenFile); err != nil {
+			return err
+		}
+		cfg.Transport.Relays[name] = relay
+	}
+	for _, id := range sortedKeys(cfg.Folders) {
+		folder := cfg.Folders[id]
+		if folder.Path, err = expandFieldPath(fmt.Sprintf("folders.%s.path", id), folder.Path); err != nil {
+			return err
+		}
+		for i := range folder.Peers {
+			field := fmt.Sprintf("folders.%s.peers.%s.password_file", id, folder.Peers[i].Peer)
+			if folder.Peers[i].PasswordFile, err = expandFieldPath(field, folder.Peers[i].PasswordFile); err != nil {
+				return err
+			}
+		}
+		cfg.Folders[id] = folder
+	}
+	return nil
+}
+
+func expandRelayPaths(cfg *RelayConfig) error {
+	var err error
+	if cfg.KeysDir, err = expandFieldPath("keys_dir", cfg.KeysDir); err != nil {
+		return err
+	}
+	if cfg.TokenFile, err = expandFieldPath("token_file", cfg.TokenFile); err != nil {
+		return err
+	}
+	if cfg.StrelaysrvBin, err = expandFieldPath("strelaysrv_bin", cfg.StrelaysrvBin); err != nil {
+		return err
+	}
+	return nil
+}
+
+func expandFieldPath(field, raw string) (string, error) {
+	expanded, err := ExpandHomePath(raw)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", field, err)
+	}
+	return expanded, nil
+}
+
 // Validate checks all structural, addressing, reference, and security invariants of Config.
 func (cfg Config) Validate() error {
 	if err := validateAbsPath("identity", cfg.Identity); err != nil {
@@ -405,6 +502,9 @@ func (cfg Config) Validate() error {
 		}
 		if strings.HasSuffix(cfg.ControlSocket, "/") || strings.HasSuffix(cfg.ControlSocket, "/.") || strings.HasSuffix(cfg.ControlSocket, "/..") || filepath.Clean(cfg.ControlSocket) == "/" {
 			return fmt.Errorf("control_socket %q must be a socket file path, not a directory", cfg.ControlSocket)
+		}
+		if maxLen := maxUnixSocketPathLen(runtime.GOOS); maxLen > 0 && len(cfg.ControlSocket) > maxLen {
+			return fmt.Errorf("control_socket %q exceeds %s Unix socket path limit (%d bytes > %d); use a shorter path", cfg.ControlSocket, runtime.GOOS, len(cfg.ControlSocket), maxLen)
 		}
 	}
 
@@ -712,19 +812,55 @@ func ReadSecretFile(path string) (string, error) {
 	return secret, nil
 }
 
-// ResolveRuntimeDir resolves the ephemeral Syncthing --config directory path.
-// When systemd passes multiple colon-separated paths in RUNTIME_DIRECTORY, the
-// first non-empty directory is used.
+// ResolveRuntimeDir resolves the ephemeral Syncthing --config directory path using:
+// 1. Explicit cfgRuntimeDir from YAML
+// 2. systemd $RUNTIME_DIRECTORY (first entry + "/runtime")
+// 3. $XDG_RUNTIME_DIR/syncd/runtime (Linux user tmpfs)
+// 4. /run/syncd/runtime when running as root on Linux
+// 5. os.UserCacheDir()/syncd/runtime (macOS and non-root fallback)
+// 6. /run/syncd/runtime
 func ResolveRuntimeDir(cfgRuntimeDir, envRuntimeDir string) string {
+	cacheDir, _ := os.UserCacheDir()
+	return resolveRuntimeDir(
+		cfgRuntimeDir,
+		envRuntimeDir,
+		os.Getenv("XDG_RUNTIME_DIR"),
+		cacheDir,
+		runtime.GOOS,
+		os.Geteuid() == 0,
+	)
+}
+
+func resolveRuntimeDir(cfgRuntimeDir, systemdRuntimeDir, xdgRuntimeDir, userCacheDir, goos string, isRoot bool) string {
 	if trimmed := strings.TrimSpace(cfgRuntimeDir); trimmed != "" {
 		return filepath.Clean(trimmed)
 	}
-	for _, entry := range filepath.SplitList(envRuntimeDir) {
+	for _, entry := range filepath.SplitList(systemdRuntimeDir) {
 		if trimmed := strings.TrimSpace(entry); trimmed != "" {
 			return filepath.Join(filepath.Clean(trimmed), "runtime")
 		}
 	}
+	if trimmed := strings.TrimSpace(xdgRuntimeDir); trimmed != "" && filepath.IsAbs(trimmed) {
+		return filepath.Join(filepath.Clean(trimmed), "syncd", "runtime")
+	}
+	if goos == "linux" && isRoot {
+		return DefaultRuntimeDir
+	}
+	if trimmed := strings.TrimSpace(userCacheDir); trimmed != "" && filepath.IsAbs(trimmed) {
+		return filepath.Join(filepath.Clean(trimmed), "syncd", "runtime")
+	}
 	return DefaultRuntimeDir
+}
+
+func maxUnixSocketPathLen(goos string) int {
+	switch goos {
+	case "linux":
+		return 107
+	case "darwin", "freebsd", "netbsd", "openbsd", "dragonfly":
+		return 103
+	default:
+		return 0
+	}
 }
 
 // APIKeyPath derives the ephemeral API key file path from control_socket.

@@ -27,7 +27,12 @@ func TestPrepareRuntimeMountSafetyAndIdempotentStignore(t *testing.T) {
 	identDir := filepath.Join(base, "identity")
 	dataDir := filepath.Join(base, "data")
 	runtimeDir := filepath.Join(base, "runtime")
-	socketPath := filepath.Join(base, "run", "api.sock")
+	sockDir, err := os.MkdirTemp("", "sd-*")
+	if err != nil {
+		t.Fatalf("create short socket dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	socketPath := filepath.Join(sockDir, "a.sock")
 
 	mountedFolder := filepath.Join(base, "mounted")
 	unmountedFolder := filepath.Join(base, "unmounted")
