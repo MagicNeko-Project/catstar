@@ -115,23 +115,44 @@ type DeviceConfigSummary struct {
 	Untrusted bool   `json:"untrusted"`
 }
 
-// FolderDBStatus reflects /rest/db/status?folder=<id>.
+// FolderDBStatus reflects /rest/db/status?folder=<id> overlaid with config metadata.
 type FolderDBStatus struct {
-	ID          string `json:"id"`
-	Label       string `json:"label,omitempty"`
-	Path        string `json:"path,omitempty"`
-	State       string `json:"state"`
-	Error       string `json:"error,omitempty"`
-	GlobalFiles int64  `json:"globalFiles"`
-	GlobalBytes int64  `json:"globalBytes"`
-	LocalFiles  int64  `json:"localFiles"`
-	LocalBytes  int64  `json:"localBytes"`
-	NeedFiles   int64  `json:"needFiles"`
-	NeedBytes   int64  `json:"needBytes"`
-	InSyncFiles int64  `json:"inSyncFiles"`
-	InSyncBytes int64  `json:"inSyncBytes"`
-	Errors      int64  `json:"errors"`
-	PullErrors  int64  `json:"pullErrors"`
+	ID                      string `json:"id"`
+	Label                   string `json:"label,omitempty"`
+	Path                    string `json:"path,omitempty"`
+	Mode                    string `json:"mode,omitempty"`
+	State                   string `json:"state"`
+	Error                   string `json:"error,omitempty"`
+	GlobalFiles             int64  `json:"globalFiles"`
+	GlobalBytes             int64  `json:"globalBytes"`
+	GlobalTotalItems        int64  `json:"globalTotalItems"`
+	LocalFiles              int64  `json:"localFiles"`
+	LocalBytes              int64  `json:"localBytes"`
+	NeedFiles               int64  `json:"needFiles"`
+	NeedBytes               int64  `json:"needBytes"`
+	NeedTotalItems          int64  `json:"needTotalItems"`
+	InSyncFiles             int64  `json:"inSyncFiles"`
+	InSyncBytes             int64  `json:"inSyncBytes"`
+	ReceiveOnlyTotalItems   int64  `json:"receiveOnlyTotalItems,omitempty"`
+	ReceiveOnlyChangedBytes int64  `json:"receiveOnlyChangedBytes,omitempty"`
+	Errors                  int64  `json:"errors"`
+	PullErrors              int64  `json:"pullErrors"`
+}
+
+// NormalizeFolderMode maps Syncthing's API folder type to the YAML mode vocabulary.
+func NormalizeFolderMode(syncthingType string) string {
+	switch syncthingType {
+	case "sendreceive":
+		return config.FolderModeSync
+	case "sendonly":
+		return config.FolderModeSend
+	case "receiveonly":
+		return config.FolderModeReceive
+	case "receiveencrypted":
+		return config.FolderModeReceiveEncrypted
+	default:
+		return syncthingType
+	}
 }
 
 // StatusReport aggregates overall node, connection, and per-folder status.
@@ -143,6 +164,8 @@ type StatusReport struct {
 	TotalPeers     int              `json:"total_peers"`
 	InBytesTotal   int64            `json:"in_bytes_total"`
 	OutBytesTotal  int64            `json:"out_bytes_total"`
+	InBytesPerSec  *int64           `json:"in_bytes_per_sec,omitempty"`
+	OutBytesPerSec *int64           `json:"out_bytes_per_sec,omitempty"`
 	Folders        []FolderDBStatus `json:"folders"`
 }
 
@@ -227,11 +250,13 @@ func (c *Client) Status(ctx context.Context) (StatusReport, error) {
 
 	folders := make([]FolderDBStatus, 0, len(cfgFolders))
 	for _, f := range cfgFolders {
+		mode := NormalizeFolderMode(f.Type)
 		if f.Paused {
 			folders = append(folders, FolderDBStatus{
 				ID:    f.ID,
 				Label: f.Label,
 				Path:  f.Path,
+				Mode:  mode,
 				State: "paused",
 			})
 			continue
@@ -240,12 +265,16 @@ func (c *Client) Status(ctx context.Context) (StatusReport, error) {
 		q := url.Values{}
 		q.Set("folder", f.ID)
 		if err := c.getJSON(ctx, "/rest/db/status?"+q.Encode(), &dbStatus); err != nil {
+			if ctx.Err() != nil {
+				return StatusReport{}, ctx.Err()
+			}
 			dbStatus.State = "error"
 			dbStatus.Error = err.Error()
 		}
 		dbStatus.ID = f.ID
 		dbStatus.Label = f.Label
 		dbStatus.Path = f.Path
+		dbStatus.Mode = mode
 		folders = append(folders, dbStatus)
 	}
 

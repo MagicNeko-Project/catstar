@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -986,5 +988,230 @@ func TestZeroConfigInitAndIDBootstrap(t *testing.T) {
 	}
 	if got := strings.TrimSpace(stdout.String()); got != overrideID {
 		t.Fatalf("id --dir overriding SYNCD_CONFIG = %q, want %q", got, overrideID)
+	}
+}
+
+func TestFormatDurationAndFolderSyncEdgeCases(t *testing.T) {
+	durationCases := []struct {
+		seconds int64
+		want    string
+	}{
+		{-5, "0s"},
+		{0, "0s"},
+		{45, "45s"},
+		{60, "1m 0s"},
+		{725, "12m 5s"},
+		{3600, "1h 0m"},
+		{15120, "4h 12m"},
+		{3*86400 + 4*3600 + 12*60 + 5, "3d 4h 12m"},
+	}
+	for _, tc := range durationCases {
+		if got := formatDuration(tc.seconds); got != tc.want {
+			t.Fatalf("formatDuration(%d) = %q, want %q", tc.seconds, got, tc.want)
+		}
+	}
+
+	syncCases := []struct {
+		name   string
+		folder client.FolderDBStatus
+		want   string
+	}{
+		{
+			name:   "paused folder",
+			folder: client.FolderDBStatus{State: "paused"},
+			want:   "-",
+		},
+		{
+			name:   "error folder",
+			folder: client.FolderDBStatus{State: "error", Error: "missing"},
+			want:   "-",
+		},
+		{
+			name:   "empty synced folder",
+			folder: client.FolderDBStatus{State: "idle"},
+			want:   "100%",
+		},
+		{
+			name:   "pending 0-byte items never report 100%",
+			folder: client.FolderDBStatus{State: "syncing", GlobalBytes: 1000, InSyncBytes: 1000, NeedTotalItems: 4},
+			want:   "99.9%",
+		},
+		{
+			name:   "99.96% clamps down to 99.9% without rounding up",
+			folder: client.FolderDBStatus{State: "syncing", GlobalBytes: 10000, InSyncBytes: 9996, NeedBytes: 4, NeedTotalItems: 1},
+			want:   "99.9%",
+		},
+		{
+			name:   "zero-byte folder with item ratio",
+			folder: client.FolderDBStatus{State: "syncing", GlobalTotalItems: 10, NeedTotalItems: 3},
+			want:   "70.0%",
+		},
+		{
+			name:   "pending deletes when global empty",
+			folder: client.FolderDBStatus{State: "syncing", NeedTotalItems: 2},
+			want:   "0.0%",
+		},
+	}
+	for _, tc := range syncCases {
+		if got := formatFolderSync(tc.folder); got != tc.want {
+			t.Fatalf("formatFolderSync(%s) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+type cancelAfterCountWriter struct {
+	buf    *bytes.Buffer
+	substr string
+	target int
+	cancel context.CancelFunc
+}
+
+func (w *cancelAfterCountWriter) Write(p []byte) (int, error) {
+	n, err := w.buf.Write(p)
+	if strings.Count(w.buf.String(), w.substr) >= w.target {
+		w.cancel()
+	}
+	return n, err
+}
+
+func TestStatusRenderColumnsAndWatchMode(t *testing.T) {
+	// 1. Verify LOCAL column appears only when ReceiveOnlyTotalItems > 0.
+	reportWithoutLocal := client.StatusReport{
+		DeviceID:      "SELF-ID",
+		Version:       "v2.0.0",
+		UptimeSeconds: 3*86400 + 4*3600 + 12*60,
+		Folders: []client.FolderDBStatus{
+			{ID: "docs", Mode: config.FolderModeSync, State: "idle", GlobalBytes: 4096, InSyncBytes: 4096, GlobalTotalItems: 2},
+		},
+	}
+	var out bytes.Buffer
+	renderStatusText(&out, reportWithoutLocal)
+	text := out.String()
+	if !strings.Contains(text, "Uptime:    3d 4h 12m\n") {
+		t.Fatalf("unexpected uptime formatting:\n%s", text)
+	}
+	if strings.Contains(text, "LOCAL") || !strings.Contains(text, "FOLDER") || !strings.Contains(text, "MODE") || !strings.Contains(text, "SYNC") {
+		t.Fatalf("unexpected columns without local changes:\n%s", text)
+	}
+
+	reportWithLocal := reportWithoutLocal
+	reportWithLocal.Folders = []client.FolderDBStatus{
+		{ID: "docs", Mode: config.FolderModeSync, State: "idle", GlobalBytes: 4096, InSyncBytes: 4096, GlobalTotalItems: 2},
+		{ID: "mirror", Mode: config.FolderModeReceive, State: "idle", GlobalBytes: 4096, InSyncBytes: 4096, GlobalTotalItems: 2, ReceiveOnlyTotalItems: 3, ReceiveOnlyChangedBytes: 2048},
+	}
+	out.Reset()
+	renderStatusText(&out, reportWithLocal)
+	if !strings.Contains(out.String(), "LOCAL") || !strings.Contains(out.String(), "3 (2.0 KiB)") {
+		t.Fatalf("expected LOCAL column with receive-only drift:\n%s", out.String())
+	}
+
+	// 2. Verify --interval <= 0 fails with exit code 2.
+	var stdout, stderr bytes.Buffer
+	if code := runCLI([]string{"status", "--socket", "/tmp/unused.sock", "--watch", "--interval", "0s"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("status --interval 0s got code %d, want 2 (stderr=%q)", code, stderr.String())
+	}
+
+	// 3. Verify --watch computes live rates, clamps negative deltas on restart, emits NDJSON, and exits 0 on cancel.
+	socketPath := shortSocketPath(t)
+	const apiKey = "watch-test-key"
+	if err := os.WriteFile(config.APIKeyPath(socketPath), []byte(apiKey+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+
+	var calls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/rest/system/status", func(w http.ResponseWriter, _ *http.Request) {
+		n := calls.Add(1)
+		uptime := int64(100 + n*2)
+		if n >= 3 {
+			// Simulate Syncthing restart: uptime and counters drop.
+			uptime = 2
+		}
+		_ = json.NewEncoder(w).Encode(client.SystemStatus{MyID: "SELF-ID", Uptime: uptime})
+	})
+	mux.HandleFunc("/rest/system/version", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(client.SystemVersion{Version: "v2.0.0"})
+	})
+	mux.HandleFunc("/rest/system/connections", func(w http.ResponseWriter, _ *http.Request) {
+		n := calls.Load()
+		var rx, tx int64
+		switch n {
+		case 1:
+			rx, tx = 1000, 500
+		case 2:
+			rx, tx = 5000, 1500
+		default:
+			// Restarted: byte totals reset lower than previous tick.
+			rx, tx = 100, 50
+		}
+		_ = json.NewEncoder(w).Encode(client.ConnectionsResponse{
+			Total: client.ConnectionInfo{InBytesTotal: rx, OutBytesTotal: tx},
+		})
+	})
+	mux.HandleFunc("/rest/config/folders", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]client.FolderConfigSummary{})
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = ln.Close()
+	})
+
+	c, err := client.New(socketPath, apiKey)
+	if err != nil {
+		t.Fatalf("client.New: %v", err)
+	}
+
+	// Test NDJSON output across 3 ticks (initial, increasing delta, restart clamping to 0).
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stdout.Reset()
+	stderr.Reset()
+	ndjsonWriter := &cancelAfterCountWriter{buf: &stdout, substr: "\n", target: 3, cancel: cancel}
+	if code := runStatusWatch(ctx, c, 15*time.Millisecond, true, ndjsonWriter, &stderr); code != 0 {
+		t.Fatalf("runStatusWatch json got code %d, want 0 (stderr=%q)", code, stderr.String())
+	}
+	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 NDJSON frames, got %d:\n%s", len(lines), stdout.String())
+	}
+	var frames []client.StatusReport
+	for _, line := range lines {
+		var r client.StatusReport
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatalf("decode NDJSON line %q: %v", line, err)
+		}
+		frames = append(frames, r)
+	}
+	if frames[0].InBytesPerSec != nil || frames[0].OutBytesPerSec != nil {
+		t.Fatalf("first watch tick should omit rates, got rx=%v tx=%v", frames[0].InBytesPerSec, frames[0].OutBytesPerSec)
+	}
+	if frames[1].InBytesPerSec == nil || *frames[1].InBytesPerSec <= 0 || frames[1].OutBytesPerSec == nil || *frames[1].OutBytesPerSec <= 0 {
+		t.Fatalf("second watch tick expected positive rates, got rx=%v tx=%v", frames[1].InBytesPerSec, frames[1].OutBytesPerSec)
+	}
+	if frames[2].InBytesPerSec == nil || *frames[2].InBytesPerSec != 0 || frames[2].OutBytesPerSec == nil || *frames[2].OutBytesPerSec != 0 {
+		t.Fatalf("restart tick expected clamped 0 rates, got rx=%v tx=%v", frames[2].InBytesPerSec, frames[2].OutBytesPerSec)
+	}
+
+	// Test non-TTY text watch output contains no ANSI escape sequences and prints live rate suffix.
+	calls.Store(0)
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	stdout.Reset()
+	stderr.Reset()
+	textWriter := &cancelAfterCountWriter{buf: &stdout, substr: "Transfer:", target: 2, cancel: cancel2}
+	if code := runStatusWatch(ctx2, c, 15*time.Millisecond, false, textWriter, &stderr); code != 0 {
+		t.Fatalf("runStatusWatch text got code %d, want 0 (stderr=%q)", code, stderr.String())
+	}
+	if strings.Contains(stdout.String(), "\x1b[") {
+		t.Fatalf("non-TTY watch output must not contain ANSI escapes:\n%q", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "/s)") {
+		t.Fatalf("expected live transfer rate suffix on second text frame:\n%s", stdout.String())
 	}
 }

@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -29,6 +31,7 @@ const (
 	defaultConfigFilename = "config.yaml"
 	defaultConfigPath     = config.DefaultConfigDir + "/" + defaultConfigFilename
 	envConfigPath         = config.AppEnvPrefix + "_CONFIG"
+	defaultWatchInterval  = 2 * time.Second
 )
 
 var (
@@ -541,16 +544,24 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		configPath string
 		socketFlag string
 		asJSON     bool
+		watch      bool
+		interval   time.Duration
 	)
 	fs := pflag.NewFlagSet("status", pflag.ContinueOnError)
 	fs.StringVarP(&configPath, "config", "c", "", "Path to node YAML configuration file")
 	fs.StringVar(&socketFlag, "socket", "", "Control Unix socket path (overrides --config)")
 	fs.BoolVar(&asJSON, "json", false, "Output status as JSON")
+	fs.BoolVar(&watch, "watch", false, "Continuously refresh status and compute live transfer rates")
+	fs.DurationVar(&interval, "interval", defaultWatchInterval, "Refresh interval for --watch")
 	if code, ok := parseSubcommandFlags(fs, args, stdout, stderr); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
 		fmt.Fprintf(stderr, "unexpected positional arguments: %v\n", fs.Args())
+		return 2
+	}
+	if interval <= 0 {
+		fmt.Fprintf(stderr, "invalid --interval %v: must be greater than zero\n", interval)
 		return 2
 	}
 
@@ -563,6 +574,10 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	if watch {
+		return runStatusWatch(ctx, c, interval, asJSON, stdout, stderr)
+	}
+
 	report, err := c.Status(ctx)
 	if err != nil {
 		fmt.Fprintf(stderr, "query status: %v\n", err)
@@ -573,27 +588,141 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		return writeJSON(stdout, stderr, report)
 	}
 
-	fmt.Fprintf(stdout, "Device ID: %s\n", report.DeviceID)
-	fmt.Fprintf(stdout, "Version:   %s\n", report.Version)
-	fmt.Fprintf(stdout, "Uptime:    %s\n", (time.Duration(report.UptimeSeconds) * time.Second).String())
-	fmt.Fprintf(stdout, "Peers:     %d/%d connected\n", report.ConnectedPeers, report.TotalPeers)
-	fmt.Fprintf(stdout, "Transfer:  rx=%s tx=%s\n", formatBytes(report.InBytesTotal), formatBytes(report.OutBytesTotal))
-	if len(report.Folders) > 0 {
-		fmt.Fprintln(stdout)
-		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(tw, "FOLDER\tSTATE\tIN-SYNC\tNEED\tERRORS")
-		for _, f := range report.Folders {
-			errCol := fmt.Sprintf("%d", max(f.Errors, f.PullErrors))
-			if f.Error != "" {
-				errCol = f.Error
-			}
-			fmt.Fprintf(tw, "%s\t%s\t%d/%d (%s)\t%d (%s)\t%s\n",
-				f.ID, f.State, f.InSyncFiles, f.GlobalFiles, formatBytes(f.InSyncBytes),
-				f.NeedFiles, formatBytes(f.NeedBytes), errCol)
-		}
-		_ = tw.Flush()
-	}
+	renderStatusText(stdout, report)
 	return 0
+}
+
+func runStatusWatch(ctx context.Context, c *client.Client, interval time.Duration, asJSON bool, stdout, stderr io.Writer) int {
+	isTTY := isTerminalWriter(stdout)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	var (
+		prevIn         int64
+		prevOut        int64
+		prevUptime     int64
+		prevTime       time.Time
+		hasPrev        bool
+		renderedFrames int
+	)
+
+	for {
+		report, err := c.Status(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return 0
+			}
+			if renderedFrames == 0 {
+				fmt.Fprintf(stderr, "query status: %v\n", err)
+				return 1
+			}
+			fmt.Fprintf(stderr, "warning: query status: %v\n", err)
+			hasPrev = false
+		} else {
+			now := time.Now()
+			if hasPrev {
+				elapsed := now.Sub(prevTime).Seconds()
+				if elapsed > 0 {
+					var deltaIn, deltaOut int64
+					// Clamp negative deltas when Syncthing restarts mid-watch.
+					if report.UptimeSeconds >= prevUptime {
+						if report.InBytesTotal > prevIn {
+							deltaIn = report.InBytesTotal - prevIn
+						}
+						if report.OutBytesTotal > prevOut {
+							deltaOut = report.OutBytesTotal - prevOut
+						}
+					}
+					rxRate := int64(math.Round(float64(deltaIn) / elapsed))
+					txRate := int64(math.Round(float64(deltaOut) / elapsed))
+					report.InBytesPerSec = &rxRate
+					report.OutBytesPerSec = &txRate
+				}
+			}
+			prevIn = report.InBytesTotal
+			prevOut = report.OutBytesTotal
+			prevUptime = report.UptimeSeconds
+			prevTime = now
+			hasPrev = true
+
+			if asJSON {
+				if err := json.NewEncoder(stdout).Encode(report); err != nil {
+					fmt.Fprintf(stderr, "encode json: %v\n", err)
+					return 1
+				}
+			} else if isTTY {
+				var frame bytes.Buffer
+				frame.WriteString("\x1b[H\x1b[2J")
+				renderStatusText(&frame, report)
+				_, _ = stdout.Write(frame.Bytes())
+			} else {
+				if renderedFrames > 0 {
+					fmt.Fprintln(stdout)
+				}
+				renderStatusText(stdout, report)
+			}
+			renderedFrames++
+		}
+
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-ticker.C:
+		}
+	}
+}
+
+func renderStatusText(w io.Writer, report client.StatusReport) {
+	fmt.Fprintf(w, "Device ID: %s\n", report.DeviceID)
+	fmt.Fprintf(w, "Version:   %s\n", report.Version)
+	fmt.Fprintf(w, "Uptime:    %s\n", formatDuration(report.UptimeSeconds))
+	fmt.Fprintf(w, "Peers:     %d/%d connected\n", report.ConnectedPeers, report.TotalPeers)
+	if report.InBytesPerSec != nil && report.OutBytesPerSec != nil {
+		fmt.Fprintf(w, "Transfer:  rx=%s (%s/s) tx=%s (%s/s)\n",
+			formatBytes(report.InBytesTotal), formatBytes(*report.InBytesPerSec),
+			formatBytes(report.OutBytesTotal), formatBytes(*report.OutBytesPerSec))
+	} else {
+		fmt.Fprintf(w, "Transfer:  rx=%s tx=%s\n", formatBytes(report.InBytesTotal), formatBytes(report.OutBytesTotal))
+	}
+
+	if len(report.Folders) == 0 {
+		return
+	}
+
+	hasLocalChanges := false
+	for _, f := range report.Folders {
+		if f.ReceiveOnlyTotalItems > 0 {
+			hasLocalChanges = true
+			break
+		}
+	}
+
+	fmt.Fprintln(w)
+	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+	if hasLocalChanges {
+		fmt.Fprintln(tw, "FOLDER\tMODE\tSTATE\tSYNC\tNEED\tLOCAL\tERRORS")
+	} else {
+		fmt.Fprintln(tw, "FOLDER\tMODE\tSTATE\tSYNC\tNEED\tERRORS")
+	}
+	for _, f := range report.Folders {
+		mode := f.Mode
+		if mode == "" {
+			mode = "-"
+		}
+		errCol := fmt.Sprintf("%d", max(f.Errors, f.PullErrors))
+		if f.Error != "" {
+			errCol = f.Error
+		}
+		if hasLocalChanges {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+				f.ID, mode, f.State, formatFolderSync(f), formatFolderNeed(f),
+				formatFolderLocalChanges(f), errCol)
+		} else {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+				f.ID, mode, f.State, formatFolderSync(f), formatFolderNeed(f), errCol)
+		}
+	}
+	_ = tw.Flush()
 }
 
 func cmdPeers(args []string, stdout, stderr io.Writer) int {
@@ -1023,4 +1152,96 @@ func formatBytes(n int64) string {
 	default:
 		return fmt.Sprintf("%d B", n)
 	}
+}
+
+func formatDuration(seconds int64) string {
+	if seconds <= 0 {
+		return "0s"
+	}
+	days := seconds / 86400
+	hours := (seconds % 86400) / 3600
+	mins := (seconds % 3600) / 60
+	secs := seconds % 60
+	switch {
+	case days > 0:
+		return fmt.Sprintf("%dd %dh %dm", days, hours, mins)
+	case hours > 0:
+		return fmt.Sprintf("%dh %dm", hours, mins)
+	case mins > 0:
+		return fmt.Sprintf("%dm %ds", mins, secs)
+	default:
+		return fmt.Sprintf("%ds", secs)
+	}
+}
+
+func clampIncompletePercent(pct float64) float64 {
+	if pct < 0 {
+		return 0
+	}
+	floored := math.Floor(pct*10) / 10
+	if floored > 99.9 {
+		return 99.9
+	}
+	return floored
+}
+
+func formatItemCount(n int64) string {
+	if n == 1 {
+		return "1 item"
+	}
+	return fmt.Sprintf("%d items", n)
+}
+
+func formatFolderSync(f client.FolderDBStatus) string {
+	if f.State == "paused" || f.State == "error" {
+		return "-"
+	}
+	needItems := max(f.NeedTotalItems, f.NeedFiles)
+	globalItems := max(f.GlobalTotalItems, f.GlobalFiles)
+	if needItems == 0 && f.NeedBytes == 0 {
+		return "100%"
+	}
+	var pct float64
+	switch {
+	case f.GlobalBytes > 0:
+		pct = float64(f.InSyncBytes) * 100 / float64(f.GlobalBytes)
+	case globalItems > 0:
+		pct = float64(max(globalItems-needItems, 0)) * 100 / float64(globalItems)
+	default:
+		pct = 0
+	}
+	return fmt.Sprintf("%.1f%%", clampIncompletePercent(pct))
+}
+
+func formatFolderNeed(f client.FolderDBStatus) string {
+	if f.State == "paused" || f.State == "error" {
+		return "-"
+	}
+	needItems := max(f.NeedTotalItems, f.NeedFiles)
+	if needItems == 0 && f.NeedBytes == 0 {
+		return "0"
+	}
+	if f.NeedBytes > 0 {
+		return fmt.Sprintf("%d (%s)", needItems, formatBytes(f.NeedBytes))
+	}
+	return formatItemCount(needItems)
+}
+
+func formatFolderLocalChanges(f client.FolderDBStatus) string {
+	if f.ReceiveOnlyTotalItems <= 0 {
+		return "-"
+	}
+	if f.ReceiveOnlyChangedBytes > 0 {
+		return fmt.Sprintf("%d (%s)", f.ReceiveOnlyTotalItems, formatBytes(f.ReceiveOnlyChangedBytes))
+	}
+	return formatItemCount(f.ReceiveOnlyTotalItems)
+}
+
+func isTerminalWriter(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	fi, err := f.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }

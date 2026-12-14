@@ -139,10 +139,10 @@ func TestClientStatusPeersRescanOverUnixSocket(t *testing.T) {
 	if len(status.Folders) != 2 {
 		t.Fatalf("expected 2 folders, got %+v", status.Folders)
 	}
-	if status.Folders[0].ID != "archive" || status.Folders[0].State != "paused" || status.Folders[0].Error != "" {
+	if status.Folders[0].ID != "archive" || status.Folders[0].State != "paused" || status.Folders[0].Mode != config.FolderModeReceive || status.Folders[0].Error != "" {
 		t.Fatalf("paused folder reported incorrectly: %+v", status.Folders[0])
 	}
-	if status.Folders[1].ID != "notes" || status.Folders[1].State != "idle" || status.Folders[1].GlobalFiles != 12 {
+	if status.Folders[1].ID != "notes" || status.Folders[1].State != "idle" || status.Folders[1].Mode != config.FolderModeSync || status.Folders[1].GlobalFiles != 12 {
 		t.Fatalf("unexpected active folder status: %+v", status.Folders[1])
 	}
 
@@ -228,5 +228,24 @@ func TestScanConflictsFindsConflictsAndSkipsUnmounted(t *testing.T) {
 	}
 	if len(symReport.Conflicts) != 1 || symReport.Conflicts[0].RelPath != "sub/doc.sync-conflict-20261213-120000-ABCDEFG.md" {
 		t.Fatalf("expected conflict inside symlinked root, got %+v", symReport)
+	}
+}
+
+func TestNormalizeFolderMode(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"sendreceive", config.FolderModeSync},
+		{"sendonly", config.FolderModeSend},
+		{"receiveonly", config.FolderModeReceive},
+		{"receiveencrypted", config.FolderModeReceiveEncrypted},
+		{"custom", "custom"},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := NormalizeFolderMode(tc.in); got != tc.want {
+			t.Fatalf("NormalizeFolderMode(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }
