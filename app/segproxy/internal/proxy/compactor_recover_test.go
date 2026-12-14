@@ -220,8 +220,15 @@ func TestBootstrapFallbackTailReplayAndRebuildFromSegments(t *testing.T) {
 	if _, ok, _ := stBoot.LookupActiveObject(ctx, "", format.TypeData, stagedOnlyName); ok {
 		t.Fatal("unexpected unuploaded stagedOnly row survived bootstrap")
 	}
-	if _, err := os.Stat(stBoot.MetaPath("", format.TypeConfig, sha256.Sum256([]byte("repo-cfg")))); err != nil {
-		t.Fatalf("missing hydrated config in meta/: %v", err)
+	cfgMetaPath := stBoot.MetaPath("", format.TypeConfig, sha256.Sum256([]byte("repo-cfg")))
+	if _, err := os.Stat(cfgMetaPath); !os.IsNotExist(err) {
+		t.Fatalf("expected bootstrap to defer meta/ hydration, stat err = %v", err)
+	}
+	if unhydrated, remErr, herr := HydrateMissingPinnedMetaBestEffort(ctx, stBoot, rem, nil); herr != nil || remErr != nil || unhydrated != 0 {
+		t.Fatalf("HydrateMissingPinnedMetaBestEffort = (%d, %v, %v), want (0, nil, nil)", unhydrated, remErr, herr)
+	}
+	if _, err := os.Stat(cfgMetaPath); err != nil {
+		t.Fatalf("missing hydrated config in meta/ after hydration: %v", err)
 	}
 
 	// Verify read-only Verify() succeeds and samples packs.

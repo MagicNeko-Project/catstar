@@ -37,8 +37,12 @@ func StartupRecover(
 	if err := StartupRecoverLocalAndFence(ctx, st, metaRemote, cacheMgr, staging, logger); err != nil {
 		return err
 	}
-	if err := hydrateMissingPinnedMeta(ctx, st, dataRemote, logger); err != nil {
+	_, remErr, err := HydrateMissingPinnedMetaBestEffort(ctx, st, dataRemote, logger)
+	if err != nil {
 		return fmt.Errorf("hydrate pinned metadata: %w", err)
+	}
+	if remErr != nil {
+		return fmt.Errorf("hydrate pinned metadata: %w", remErr)
 	}
 	return nil
 }
@@ -479,37 +483,6 @@ func stagingDigestMatches(filePath string, expected [32]byte) bool {
 	return got == expected
 }
 
-func hydrateMissingPinnedMeta(ctx context.Context, st *store.Store, dataRemote remote.RemoteStore, logger *slog.Logger) error {
-	if logger == nil {
-		logger = slog.Default()
-	}
-	pinned, err := st.ActivePinnedObjects(ctx)
-	if err != nil {
-		return err
-	}
-	for _, rec := range pinned {
-		metaPath := st.MetaPath(rec.Repo, rec.Type, rec.SHA256)
-		if _, err := os.Stat(metaPath); err == nil {
-			continue
-		}
-		if rec.StagingName != "" {
-			stagingPath := st.StagingPath(rec.StagingName)
-			if _, serr := os.Stat(stagingPath); serr == nil {
-				_ = linkMetaFile(stagingPath, metaPath)
-				continue
-			}
-		}
-		if rec.SyncState != "REMOTE" || rec.SegID == "" {
-			continue
-		}
-		if err := fetchAndVerifyToPath(ctx, dataRemote, rec, metaPath); err != nil {
-			return fmt.Errorf("hydrate %s/%s from %s: %w", rec.Type, rec.Name, rec.SegID, err)
-		}
-		logger.Debug("hydrated pinned metadata object", "type", rec.Type, "name", rec.Name)
-	}
-	return nil
-}
-
 // HydrateMissingPinnedMetaBestEffort links any locally staged pinned metadata into meta/ and
 // attempts to fetch missing REMOTE pinned metadata from dataRemote. Remote transport/timeout errors
 // are returned via (unhydrated, firstRemoteErr, nil) instead of aborting startup; local SQLite,
@@ -637,7 +610,8 @@ type BootstrapConfig struct {
 }
 
 // Bootstrap rebuilds an empty or wiped dataDir from the highest valid remote meta-{seq} snapshot,
-// replays any newer tail .seg files, rotates writer_id, publishes meta-(max_seen+1), and hydrates meta/.
+// replays any newer tail .seg files, rotates writer_id, and publishes meta-(max_seen+1).
+// Local meta/ files hydrate lazily on serve startup, in the background, or on read.
 func Bootstrap(ctx context.Context, cfg BootstrapConfig) error {
 	if cfg.DataDir == "" || cfg.DataRemote == nil {
 		return errors.New("BootstrapConfig missing DataDir or DataRemote")
@@ -717,10 +691,6 @@ func Bootstrap(ctx context.Context, cfg BootstrapConfig) error {
 	}
 	if err := st.AdvanceMetaSeq(ctx, maxSeenSeq); err != nil {
 		return err
-	}
-
-	if err := hydrateMissingPinnedMeta(ctx, st, cfg.DataRemote, logger); err != nil {
-		return fmt.Errorf("hydrate meta/: %w", err)
 	}
 
 	sb := NewStagingBudget(cfg.StagingCap, 0)

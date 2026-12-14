@@ -35,7 +35,7 @@ CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/segproxy ./cmd/segproxy
 ## Subcommands
 
 - `serve`: Run the restic REST proxy, background flusher, metadata publisher, and compactor.
-- `bootstrap`: Rebuild `--data-dir` from the latest valid remote `meta-{seq}`, replay newer tail `.seg` files, and hydrate `meta/`.
+- `bootstrap`: Rebuild `--data-dir` from the latest valid remote `meta-{seq}` and replay newer tail `.seg` files (`meta/` hydrates lazily on `serve` startup, in the background, and on read).
 - `rebuild-from-segments`: Rebuild local state by scanning raw 48-byte `RSEG` headers across all remote `.seg` files.
 - `export`: Extract a standard local restic repository into `--dest <dir>` (from remote `meta-{seq}`, `--from-segments`, or local `--data-dir`).
 - `undelete`: Revive tombstoned objects within `--tombstone-grace`.
