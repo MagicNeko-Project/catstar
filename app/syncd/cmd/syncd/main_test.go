@@ -17,12 +17,22 @@ import (
 	"github.com/MagicNeko-Project/syncd/internal/identity"
 )
 
+func shortSocketPath(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "sd-*")
+	if err != nil {
+		t.Fatalf("create short socket dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, "a.sock")
+}
+
 func TestCLIEndToEndNodeAndRelayWorkflow(t *testing.T) {
 	base := t.TempDir()
 	identDir := filepath.Join(base, "identity")
 	dataDir := filepath.Join(base, "data")
 	runtimeDir := filepath.Join(base, "runtime")
-	socketPath := filepath.Join(base, "run", "api.sock")
+	socketPath := shortSocketPath(t)
 	folderPath := filepath.Join(base, "notes")
 	tokenFile := filepath.Join(base, "relay.token")
 	passFile := filepath.Join(base, "notes.pass")
@@ -209,8 +219,7 @@ strelaysrv_bin: ` + fakeRelay + `
 }
 
 func TestCLIControlSocketSubcommands(t *testing.T) {
-	dir := t.TempDir()
-	socketPath := filepath.Join(dir, "api.sock")
+	socketPath := shortSocketPath(t)
 	const apiKey = "cli-socket-test-key"
 	if err := os.WriteFile(config.APIKeyPath(socketPath), []byte(apiKey+"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -256,7 +265,9 @@ func TestCLIControlSocketSubcommands(t *testing.T) {
 			{DeviceID: "PEER-1", Name: "nas"},
 		})
 	})
-	mux.HandleFunc("/rest/db/scan", func(w http.ResponseWriter, _ *http.Request) {
+	var lastScanQuery string
+	mux.HandleFunc("/rest/db/scan", func(w http.ResponseWriter, r *http.Request) {
+		lastScanQuery = r.URL.RawQuery
 		w.WriteHeader(http.StatusOK)
 	})
 	srv := &http.Server{Handler: mux}
@@ -272,6 +283,7 @@ func TestCLIControlSocketSubcommands(t *testing.T) {
 		{"peers", "--socket", socketPath},
 		{"peers", "--socket", socketPath, "--json"},
 		{"rescan", "--socket", socketPath},
+		{"rescan", "subdir/file.txt", "--folder", "notes", "--socket", socketPath},
 		{"version"},
 		{"run", "--help"},
 		{"validate", "--help"},
@@ -293,6 +305,27 @@ func TestCLIControlSocketSubcommands(t *testing.T) {
 					}
 				}
 			}
+		}
+		if sub[0] == "rescan" && len(sub) > 3 {
+			if lastScanQuery != "folder=notes&sub=subdir%2Ffile.txt" {
+				t.Fatalf("post-positional rescan query got %q, want folder=notes&sub=subdir%%2Ffile.txt", lastScanQuery)
+			}
+		}
+	}
+
+	// Unknown flags and invalid CLI paths must print diagnostics to stderr and exit 2.
+	for _, bad := range [][]string{
+		{"validate", "--bogus"},
+		{"run", "-c"},
+		{"status", "--socket", "~other/api.sock"},
+		{"init", "--dir", "~other/id"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := runCLI(bad, &stdout, &stderr); code != 2 {
+			t.Fatalf("subcommand %v got exit code %d, want 2 (stderr=%q)", bad, code, stderr.String())
+		}
+		if strings.TrimSpace(stderr.String()) == "" {
+			t.Fatalf("subcommand %v exited 2 with empty stderr", bad)
 		}
 	}
 }
@@ -345,7 +378,7 @@ printf 'STPAUSED=%s\n' "${STPAUSED:-}"
 	identDir := filepath.Join(base, "identity")
 	dataDir := filepath.Join(base, "data")
 	runtimeDir := filepath.Join(base, "runtime")
-	socketPath := filepath.Join(base, "run", "api.sock")
+	socketPath := shortSocketPath(t)
 	if _, _, err := identity.EnsureIdentity(identDir, identity.DefaultNodeCommonName); err != nil {
 		t.Fatal(err)
 	}
@@ -412,5 +445,107 @@ printf 'STPAUSED=%s\n' "${STPAUSED:-}"
 	relayOutStr := string(relayOut)
 	if !strings.Contains(relayOutStr, "-pools= -status-srv= -nat=false -token=exec-relay-secret") {
 		t.Fatalf("unexpected relay execve argv:\n%s", relayOutStr)
+	}
+}
+
+func TestConfigPathDiscoveryAndLongFlag(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+
+	userCfgDir, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatalf("UserConfigDir: %v", err)
+	}
+	userCfg := filepath.Join(userCfgDir, "syncd", "config.yaml")
+	if err := os.MkdirAll(filepath.Dir(userCfg), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	userYAML := "identity: ~/.local/share/syncd/id\ndata_dir: ~/.local/share/syncd/data\n"
+	if err := os.WriteFile(userCfg, []byte(userYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-root discovery finds user config automatically without -c/--config.
+	t.Setenv(envNodeConfigPath, "")
+	if os.Geteuid() != 0 {
+		var stdout, stderr bytes.Buffer
+		if code := runCLI([]string{"validate"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("validate via user config discovery failed (code %d): %s", code, stderr.String())
+		}
+	}
+
+	// SYNCD_CONFIG env var overrides default discovery and supports ~ expansion.
+	envCfg := filepath.Join(home, "custom.yaml")
+	if err := os.WriteFile(envCfg, []byte(userYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(envNodeConfigPath, "~/custom.yaml")
+	var stdout, stderr bytes.Buffer
+	if code := runCLI([]string{"validate"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("validate via SYNCD_CONFIG failed (code %d): %s", code, stderr.String())
+	}
+
+	// SYNCD_RELAY_CONFIG env var works for relay commands.
+	relayCfg := filepath.Join(home, "relay.yaml")
+	if err := os.WriteFile(relayCfg, []byte("keys_dir: ~/relay-keys\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(envRelayConfigPath, "~/relay.yaml")
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"validate", "--relay"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("validate --relay via SYNCD_RELAY_CONFIG failed (code %d): %s", code, stderr.String())
+	}
+
+	// Explicit --config long flag overrides SYNCD_CONFIG.
+	t.Setenv(envNodeConfigPath, "/nonexistent/env.yaml")
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"validate", "--config", envCfg}, &stdout, &stderr); code != 0 {
+		t.Fatalf("validate via --config failed (code %d): %s", code, stderr.String())
+	}
+
+	// CLI --dir supports tilde expansion.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"init", "--dir", "~/cli-init-id"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init --dir ~/cli-init-id failed (code %d): %s", code, stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(home, "cli-init-id", identity.CertFilename)); err != nil {
+		t.Fatalf("init --dir did not expand tilde: %v", err)
+	}
+
+	// Unit-test all precedence branches of resolveConfigPathWith.
+	existing := map[string]bool{}
+	exists := func(p string) bool { return existing[p] }
+
+	got, err := resolveConfigPathWith("", "", "/Users/alice/Library/Application Support", defaultNodeConfigPath, "config.yaml", false, exists)
+	if err != nil || got != "/Users/alice/Library/Application Support/syncd/config.yaml" {
+		t.Fatalf("non-root missing fallback = (%q, %v)", got, err)
+	}
+	got, err = resolveConfigPathWith("", "", "relative/cfg", defaultNodeConfigPath, "config.yaml", false, exists)
+	if err != nil || got != defaultNodeConfigPath {
+		t.Fatalf("relative userConfigDir should fall back to systemPath, got (%q, %v)", got, err)
+	}
+	existing[defaultNodeConfigPath] = true
+	got, err = resolveConfigPathWith("", "", "/Users/alice/Library/Application Support", defaultNodeConfigPath, "config.yaml", false, exists)
+	if err != nil || got != defaultNodeConfigPath {
+		t.Fatalf("non-root system fallback when present = (%q, %v)", got, err)
+	}
+	existing["/Users/alice/Library/Application Support/syncd/config.yaml"] = true
+	got, err = resolveConfigPathWith("", "", "/Users/alice/Library/Application Support", defaultNodeConfigPath, "config.yaml", false, exists)
+	if err != nil || got != "/Users/alice/Library/Application Support/syncd/config.yaml" {
+		t.Fatalf("non-root prefers user config over system = (%q, %v)", got, err)
+	}
+	got, err = resolveConfigPathWith("", "", "/root/.config", defaultNodeConfigPath, "config.yaml", true, exists)
+	if err != nil || got != defaultNodeConfigPath {
+		t.Fatalf("root prefers system config = (%q, %v)", got, err)
+	}
+	delete(existing, defaultNodeConfigPath)
+	existing["/root/.config/syncd/config.yaml"] = true
+	got, err = resolveConfigPathWith("", "", "/root/.config", defaultNodeConfigPath, "config.yaml", true, exists)
+	if err != nil || got != "/root/.config/syncd/config.yaml" {
+		t.Fatalf("root falls back to user config when system missing = (%q, %v)", got, err)
 	}
 }

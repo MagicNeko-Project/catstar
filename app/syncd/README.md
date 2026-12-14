@@ -4,7 +4,7 @@ Stateless declarative compiler and `execve` launcher for hardened, private Synct
 
 ## Architecture
 
-`syncd` treats Syncthing's `config.xml` strictly as an ephemeral build artifact. At service startup it validates the read-only YAML specification, derives the local Device ID from persistent `identity/cert.pem`, resolves secret files (`token_file`, `password_file`), compiles a locked-down `config.xml` into tmpfs (`runtime_dir`), reconciles managed `.stignore` files on mounted folders, and replaces itself with `syncthing serve` via `execve(2)`—leaving zero resident wrapper overhead.
+`syncd` treats Syncthing's `config.xml` strictly as an ephemeral build artifact. At service startup it validates the read-only YAML specification, derives the local Device ID from persistent `identity/cert.pem`, resolves secret files (`token_file`, `password_file`), compiles a locked-down `config.xml` into tmpfs (`runtime_dir`), reconciles managed `.stignore` files on mounted folders, and replaces itself with `syncthing serve` via `execve(2)`.
 
 - **Traffic lockdown enforced on every render:**
   - Global discovery disabled (`globalAnnounceEnabled=false`, explicit empty `<globalAnnounceServer>`).
@@ -18,7 +18,7 @@ Stateless declarative compiler and `execve` launcher for hardened, private Synct
 - **Mount safety and `.stignore`:**
   - `run` never creates missing folder paths or `.stfolder` markers; managed `.stignore` files (using Syncthing's `//` comment header) are reconciled only when both the folder directory and `.stfolder` already exist, and written only when bytes change.
   - First-time folder creation is explicit via `syncd init-folders`.
-- **Optional zero-daemon control socket:**
+- **Optional local control socket:**
   - Omit `control_socket` to emit `<gui enabled="false">` and disable Syncthing's HTTP stack completely.
   - Set `control_socket` (e.g. `/run/syncd/default/api.sock`) to bind a `0600` Unix socket with an ephemeral 32-byte random API key written to `/run/syncd/default/api.key` (`0600`) and injected via `STGUIAPIKEY` (never stored in `config.xml`).
 - **Private relay launcher (`syncd relay`):**
@@ -31,6 +31,8 @@ CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/syncd ./cmd/syncd
 ```
 
 ## Subcommands
+
+All config-reading subcommands accept `-c` / `--config` and fall back to `$SYNCD_CONFIG` (or `$SYNCD_RELAY_CONFIG` for relay commands), then the user config directory (`~/.config/syncd/{config,relay}.yaml` on Linux, `~/Library/Application Support/syncd/{config,relay}.yaml` on macOS) and `/etc/syncd/{config,relay}.yaml` (non-root checks user config first; root checks `/etc/syncd` first). Path fields in YAML and CLI path flags/env vars support leading `~` and `~/`.
 
 | Command | Purpose |
 | --- | --- |
@@ -47,6 +49,8 @@ CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/syncd ./cmd/syncd
 | `syncd conflicts [-c <yaml> \| --socket <path>] [--json]` | Scan mounted folders for `*.sync-conflict-*` files |
 | `syncd rescan [-c <yaml> \| --socket <path>] [--folder <id>] [sub...]` | Trigger folder rescan via control socket |
 | `syncd version` | Print version and build metadata |
+
+Runtime directory precedence: `runtime_dir` in YAML > `$RUNTIME_DIRECTORY/runtime` > `$XDG_RUNTIME_DIR/syncd/runtime` > `/run/syncd/runtime` (Linux root) > `os.UserCacheDir()/syncd/runtime` (macOS and non-root fallback) > `/run/syncd/runtime`. When running `syncd run` directly outside systemd on macOS or without a tmpfs runtime directory, `0600` files in `runtime_dir` remain on disk after `syncthing` exits.
 
 ## Deployment (systemd)
 
