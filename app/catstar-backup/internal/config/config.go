@@ -493,6 +493,9 @@ func ValidateTarSSH(cfg *TarSSHConfig) error {
 		if cfg.OpenSSLPassword == "" {
 			return fmt.Errorf("tar_ssh.openssl_password is required when openssl_type is set")
 		}
+		if err := ValidateOpenSSLType(cfg.OpenSSLType); err != nil {
+			return err
+		}
 		return nil
 	}
 
@@ -511,6 +514,39 @@ func ValidateTarSSH(cfg *TarSSHConfig) error {
 		}
 	}
 
+	return nil
+}
+
+// allowedOpenSSLCiphers enumerates streamable, non-ECB OpenSSL `enc` cipher
+// names. `openssl enc` passes the cipher as a `-<name>` flag in the same option
+// namespace as control flags (`-out`, `-none`, `-base64`, etc.), so an explicit
+// allowlist prevents option injection and silent unencrypted streams.
+var allowedOpenSSLCiphers = map[string]struct{}{
+	"aes-128-cbc": {}, "aes-192-cbc": {}, "aes-256-cbc": {},
+	"aes-128-ctr": {}, "aes-192-ctr": {}, "aes-256-ctr": {},
+	"aes-128-cfb": {}, "aes-192-cfb": {}, "aes-256-cfb": {},
+	"aes-128-ofb": {}, "aes-192-ofb": {}, "aes-256-ofb": {},
+	"aes128": {}, "aes192": {}, "aes256": {},
+	"chacha20": {},
+	"camellia-128-cbc": {}, "camellia-192-cbc": {}, "camellia-256-cbc": {},
+	"camellia-128-ctr": {}, "camellia-192-ctr": {}, "camellia-256-ctr": {},
+	"camellia-128-cfb": {}, "camellia-192-cfb": {}, "camellia-256-cfb": {},
+	"camellia-128-ofb": {}, "camellia-192-ofb": {}, "camellia-256-ofb": {},
+	"camellia128": {}, "camellia192": {}, "camellia256": {},
+	"aria-128-cbc": {}, "aria-192-cbc": {}, "aria-256-cbc": {},
+	"aria-128-ctr": {}, "aria-192-ctr": {}, "aria-256-ctr": {},
+	"aria-128-cfb": {}, "aria-192-cfb": {}, "aria-256-cfb": {},
+	"aria-128-ofb": {}, "aria-192-ofb": {}, "aria-256-ofb": {},
+	"aria128": {}, "aria192": {}, "aria256": {},
+	"sm4-cbc": {}, "sm4-ctr": {}, "sm4-cfb": {}, "sm4-ofb": {}, "sm4": {},
+}
+
+// ValidateOpenSSLType validates tar_ssh.openssl_type against the allowlist of
+// supported OpenSSL `enc` streaming cipher names.
+func ValidateOpenSSLType(cipher string) error {
+	if _, ok := allowedOpenSSLCiphers[cipher]; !ok {
+		return fmt.Errorf("unsupported tar_ssh.openssl_type %q (expected a supported OpenSSL cipher such as aes-256-cbc or chacha20)", cipher)
+	}
 	return nil
 }
 

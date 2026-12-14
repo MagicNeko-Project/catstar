@@ -971,6 +971,36 @@ jobs:
 			block:   fmt.Sprintf("      age_recipients: [%q, %q]\n", recipient1, recipient1),
 			wantErr: "duplicate tar_ssh.age_recipients",
 		},
+		{
+			name:    "OpenSSLOptionWordOut",
+			block:   "      openssl_type: \"out\"\n      openssl_password: \"secret\"\n",
+			wantErr: "unsupported tar_ssh.openssl_type",
+		},
+		{
+			name:    "OpenSSLOptionWordNone",
+			block:   "      openssl_type: \"none\"\n      openssl_password: \"secret\"\n",
+			wantErr: "unsupported tar_ssh.openssl_type",
+		},
+		{
+			name:    "OpenSSLOptionWordBase64",
+			block:   "      openssl_type: \"base64\"\n      openssl_password: \"secret\"\n",
+			wantErr: "unsupported tar_ssh.openssl_type",
+		},
+		{
+			name:    "OpenSSLLeadingDash",
+			block:   "      openssl_type: \"-aes-256-cbc\"\n      openssl_password: \"secret\"\n",
+			wantErr: "unsupported tar_ssh.openssl_type",
+		},
+		{
+			name:    "OpenSSLECBRejected",
+			block:   "      openssl_type: \"aes-256-ecb\"\n      openssl_password: \"secret\"\n",
+			wantErr: "unsupported tar_ssh.openssl_type",
+		},
+		{
+			name:    "OpenSSLControlChar",
+			block:   "      openssl_type: \"aes-256-cbc\\n\"\n      openssl_password: \"secret\"\n",
+			wantErr: "unsupported tar_ssh.openssl_type",
+		},
 	}
 
 	for _, tc := range invalidCases {
@@ -978,6 +1008,52 @@ jobs:
 			_, err := writeAndLoad(t, tc.block)
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("expected error containing %q, got: %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestValidateOpenSSLType(t *testing.T) {
+	validCiphers := []string{
+		"aes-128-cbc",
+		"aes-256-cbc",
+		"aes-256-ctr",
+		"chacha20",
+		"camellia-256-cbc",
+		"aria-256-cbc",
+		"sm4-cbc",
+	}
+	for _, cipher := range validCiphers {
+		t.Run("Valid/"+cipher, func(t *testing.T) {
+			if err := ValidateOpenSSLType(cipher); err != nil {
+				t.Fatalf("ValidateOpenSSLType(%q) unexpected error: %v", cipher, err)
+			}
+		})
+	}
+
+	invalidCiphers := []string{
+		"",
+		"out",
+		"in",
+		"none",
+		"e",
+		"d",
+		"a",
+		"base64",
+		"list",
+		"help",
+		"pbkdf2",
+		"-aes-256-cbc",
+		"AES-256-CBC",
+		"aes-256-ecb",
+		"aes-256-gcm",
+		"aes-256-cbc ",
+		"aes-256-cbc\n",
+	}
+	for _, cipher := range invalidCiphers {
+		t.Run("Invalid/"+cipher, func(t *testing.T) {
+			if err := ValidateOpenSSLType(cipher); err == nil {
+				t.Fatalf("ValidateOpenSSLType(%q) expected error, got nil", cipher)
 			}
 		})
 	}

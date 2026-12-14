@@ -755,3 +755,18 @@ func TestTarSSHPipeline_AgeErrorAndExitPolicy(t *testing.T) {
 		}
 	})
 }
+
+func TestTarSSHEngine_RejectsUnsupportedOpenSSLType(t *testing.T) {
+	mockFactory := NewMockCommandFactory()
+	jobConfig := getTarSSHJobConfig()
+	jobConfig.OpenSSLType = "out"
+
+	engine := NewTarSSHEngine("tar_bad_openssl", jobConfig, discardLogger(), mockFactory, clock.NewMockClock(time.Unix(0, 0)))
+	err := engine.Execute(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "unsupported tar_ssh.openssl_type") {
+		t.Fatalf("expected unsupported tar_ssh.openssl_type error, got: %v", err)
+	}
+	if len(mockFactory.Processes) != 0 {
+		t.Fatalf("expected no processes to be spawned on invalid openssl_type, got %d", len(mockFactory.Processes))
+	}
+}
