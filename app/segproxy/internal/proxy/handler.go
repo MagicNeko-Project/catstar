@@ -742,7 +742,7 @@ func (h *Handler) fetchRemoteToFile(rec store.ObjectRecord, destPath string, add
 
 			hasher := sha256.New()
 			bufPtr := getIOBuf()
-			n, copyErr := io.CopyBuffer(io.MultiWriter(f, hasher), rc, *bufPtr)
+			n, copyErr := io.CopyBuffer(io.MultiWriter(f, hasher), remoteReadErrReader{r: rc}, *bufPtr)
 			putIOBuf(bufPtr)
 			_ = rc.Close()
 
@@ -752,7 +752,7 @@ func (h *Handler) fetchRemoteToFile(rec store.ObjectRecord, destPath string, add
 			}
 			if n != rec.Size {
 				_ = f.Close()
-				return nil, fmt.Errorf("short remote read: got %d bytes, want %d", n, rec.Size)
+				return nil, fmt.Errorf("%w: short remote read: got %d bytes, want %d", errRemoteRead, n, rec.Size)
 			}
 			if !subtleEqualHash(hasher.Sum(nil), rec.SHA256[:]) {
 				_ = f.Close()

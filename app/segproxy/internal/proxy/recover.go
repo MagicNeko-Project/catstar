@@ -557,6 +557,18 @@ func HydrateMissingPinnedMetaBestEffort(
 	return 0, nil, nil
 }
 
+type remoteReadErrReader struct {
+	r io.Reader
+}
+
+func (rr remoteReadErrReader) Read(p []byte) (int, error) {
+	n, err := rr.r.Read(p)
+	if err != nil && err != io.EOF {
+		return n, fmt.Errorf("%w: %w", errRemoteRead, err)
+	}
+	return n, err
+}
+
 func fetchAndVerifyToPath(ctx context.Context, dataRemote remote.RemoteStore, rec store.ObjectRecord, destPath string) error {
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o750); err != nil {
 		return err
@@ -580,10 +592,13 @@ func fetchAndVerifyToPath(ctx context.Context, dataRemote remote.RemoteStore, re
 			_ = f.Close()
 			return fmt.Errorf("%w: %w", errRemoteRead, err)
 		}
-		err = copyAndVerifyPayload(f, rc, uint64(rec.Size), rec.SHA256)
+		err = copyAndVerifyPayload(f, remoteReadErrReader{r: rc}, uint64(rec.Size), rec.SHA256)
 		_ = rc.Close()
 		if err != nil {
 			_ = f.Close()
+			if errors.Is(err, io.ErrUnexpectedEOF) {
+				return fmt.Errorf("%w: %w", errRemoteRead, err)
+			}
 			return err
 		}
 	}

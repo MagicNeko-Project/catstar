@@ -1943,3 +1943,90 @@ func TestRawRecoveryAndFallbackWarnOnDeletedSnapshots(t *testing.T) {
 		t.Fatalf("Bootstrap fallback logs = %q, want fallback warning", bootLogs.String())
 	}
 }
+
+type failingRangeBodyRemote struct {
+	*fullMemRemote
+	body func() io.ReadCloser
+}
+
+func (r *failingRangeBodyRemote) GetRange(context.Context, string, int64, int64) (io.ReadCloser, error) {
+	return r.body(), nil
+}
+
+type errAfterNReader struct {
+	data []byte
+	err  error
+}
+
+func (e *errAfterNReader) Read(p []byte) (int, error) {
+	if len(e.data) > 0 {
+		n := copy(p, e.data)
+		e.data = e.data[n:]
+		return n, nil
+	}
+	return 0, e.err
+}
+
+func TestHydrateMidStreamDropDegradesWhileDigestMismatchFails(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := newFullMemRemote()
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+
+	payload := []byte(`{"id":"pinned-config-payload"}`)
+	stageTestObject(t, st, sb, format.TypeConfig, payload)
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	metaPath := st.MetaPath("", format.TypeConfig, sha256.Sum256(payload))
+	if err := os.Remove(metaPath); err != nil {
+		t.Fatal(err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// 1) Mid-stream network drop degrades cleanly instead of aborting startup.
+	dropRem := &failingRangeBodyRemote{
+		fullMemRemote: rem,
+		body: func() io.ReadCloser {
+			return io.NopCloser(&errAfterNReader{data: payload[:4], err: errors.New("connection reset by peer")})
+		},
+	}
+	unhydrated, remErr, err := HydrateMissingPinnedMetaBestEffort(ctx, st, dropRem, logger)
+	if err != nil || unhydrated != 1 || !errors.Is(remErr, errRemoteRead) {
+		t.Fatalf("mid-stream drop = (%d, %v, %v), want (1, errRemoteRead, nil)", unhydrated, remErr, err)
+	}
+
+	// 2) Truncated mid-stream EOF degrades cleanly.
+	eofRem := &failingRangeBodyRemote{
+		fullMemRemote: rem,
+		body: func() io.ReadCloser {
+			return io.NopCloser(bytes.NewReader(payload[:4]))
+		},
+	}
+	unhydrated, remErr, err = HydrateMissingPinnedMetaBestEffort(ctx, st, eofRem, logger)
+	if err != nil || unhydrated != 1 || !errors.Is(remErr, errRemoteRead) {
+		t.Fatalf("mid-stream EOF = (%d, %v, %v), want (1, errRemoteRead, nil)", unhydrated, remErr, err)
+	}
+
+	// 3) Full-length corrupt payload (SHA-256 mismatch) remains fatal.
+	corrupt := append([]byte(nil), payload...)
+	corrupt[0] ^= 0xff
+	corruptRem := &failingRangeBodyRemote{
+		fullMemRemote: rem,
+		body: func() io.ReadCloser {
+			return io.NopCloser(bytes.NewReader(corrupt))
+		},
+	}
+	_, _, err = HydrateMissingPinnedMetaBestEffort(ctx, st, corruptRem, logger)
+	if err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
+		t.Fatalf("digest mismatch err = %v, want fatal SHA-256 mismatch", err)
+	}
+}
