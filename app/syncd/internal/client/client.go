@@ -26,6 +26,7 @@ const (
 	conflictMarker               = ".sync-conflict-"
 	maxPeerCompletionConcurrency = 8
 	DefaultInspectLimit          = 50
+	MaxSkippedEntries            = 100
 )
 
 // Client queries a running Syncthing instance over its local Unix control socket.
@@ -219,17 +220,19 @@ type ConflictFile struct {
 	ModTime  time.Time `json:"mod_time"`
 }
 
-// SkippedFolder records a folder that could not be scanned for conflicts (e.g. unmounted).
+// SkippedFolder records a folder root or subpath that could not be scanned for
+// conflicts (for example, unmounted or unreadable).
 type SkippedFolder struct {
 	FolderID string `json:"folder_id"`
 	Path     string `json:"path"`
 	Reason   string `json:"reason"`
 }
 
-// ConflictReport holds discovered conflict files and any unmounted/skipped folders.
+// ConflictReport holds discovered conflict files and any unmounted/unreadable skipped paths.
 type ConflictReport struct {
-	Conflicts []ConflictFile  `json:"conflicts"`
-	Skipped   []SkippedFolder `json:"skipped,omitempty"`
+	Conflicts        []ConflictFile  `json:"conflicts"`
+	Skipped          []SkippedFolder `json:"skipped,omitempty"`
+	SkippedTruncated int             `json:"skipped_truncated,omitempty"`
 }
 
 // NeedItem describes one needed or locally changed file entry returned by Syncthing's DB API.
@@ -747,7 +750,9 @@ func (c *Client) lookupActiveFolder(ctx context.Context, folderID string) (Folde
 }
 
 // ScanConflicts walks mounted folders (those with both root dir and .stfolder marker)
-// and collects Syncthing conflict copies (*.sync-conflict-*).
+// and collects Syncthing conflict copies (*.sync-conflict-*). Unreadable folder roots
+// or subdirectories are recorded in Skipped (bounded by MaxSkippedEntries) so scanning
+// continues for all accessible paths.
 func ScanConflicts(targets []FolderTarget) (ConflictReport, error) {
 	sorted := slices.Clone(targets)
 	slices.SortFunc(sorted, func(a, b FolderTarget) int {
@@ -758,50 +763,65 @@ func ScanConflicts(targets []FolderTarget) (ConflictReport, error) {
 		Conflicts: []ConflictFile{},
 	}
 
+	addSkipped := func(folderID, path, reason string) {
+		if len(report.Skipped) < MaxSkippedEntries {
+			report.Skipped = append(report.Skipped, SkippedFolder{
+				FolderID: folderID,
+				Path:     path,
+				Reason:   reason,
+			})
+			return
+		}
+		report.SkippedTruncated++
+	}
+
+	displayWalkPath := func(targetPath, walkRoot, currentPath string) string {
+		rel, err := filepath.Rel(walkRoot, currentPath)
+		if err != nil {
+			return currentPath
+		}
+		if rel == "." {
+			return targetPath
+		}
+		return filepath.Join(targetPath, rel)
+	}
+
 	for _, target := range sorted {
 		info, err := os.Stat(target.Path)
 		if err != nil {
+			reason := err.Error()
 			if errors.Is(err, os.ErrNotExist) {
-				report.Skipped = append(report.Skipped, SkippedFolder{
-					FolderID: target.ID,
-					Path:     target.Path,
-					Reason:   "folder path does not exist",
-				})
-				continue
+				reason = "folder path does not exist"
 			}
-			return ConflictReport{}, fmt.Errorf("stat folder %q (%s): %w", target.ID, target.Path, err)
+			addSkipped(target.ID, target.Path, reason)
+			continue
 		}
 		if !info.IsDir() {
-			report.Skipped = append(report.Skipped, SkippedFolder{
-				FolderID: target.ID,
-				Path:     target.Path,
-				Reason:   "folder path is not a directory",
-			})
+			addSkipped(target.ID, target.Path, "folder path is not a directory")
 			continue
 		}
 		if _, err := os.Stat(filepath.Join(target.Path, ".stfolder")); err != nil {
+			reason := err.Error()
 			if errors.Is(err, os.ErrNotExist) {
-				report.Skipped = append(report.Skipped, SkippedFolder{
-					FolderID: target.ID,
-					Path:     target.Path,
-					Reason:   ".stfolder marker is missing",
-				})
-				continue
+				reason = ".stfolder marker is missing"
 			}
-			return ConflictReport{}, fmt.Errorf("stat .stfolder in %q (%s): %w", target.ID, target.Path, err)
+			addSkipped(target.ID, target.Path, reason)
+			continue
 		}
 
 		walkRoot, err := filepath.EvalSymlinks(target.Path)
 		if err != nil {
-			return ConflictReport{}, fmt.Errorf("resolve folder %q (%s): %w", target.ID, target.Path, err)
+			addSkipped(target.ID, target.Path, err.Error())
+			continue
 		}
 
-		err = filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, walkErr error) error {
+		_ = filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				if path != walkRoot && errors.Is(walkErr, os.ErrNotExist) {
 					return nil
 				}
-				return walkErr
+				addSkipped(target.ID, displayWalkPath(target.Path, walkRoot, path), walkErr.Error())
+				return nil
 			}
 			if d.IsDir() {
 				name := d.Name()
@@ -822,11 +842,13 @@ func ScanConflicts(targets []FolderTarget) (ConflictReport, error) {
 				if errors.Is(err, os.ErrNotExist) {
 					return nil
 				}
-				return err
+				addSkipped(target.ID, displayWalkPath(target.Path, walkRoot, path), err.Error())
+				return nil
 			}
 			rel, err := filepath.Rel(walkRoot, path)
 			if err != nil {
-				return err
+				addSkipped(target.ID, path, err.Error())
+				return nil
 			}
 			report.Conflicts = append(report.Conflicts, ConflictFile{
 				FolderID: target.ID,
@@ -836,9 +858,6 @@ func ScanConflicts(targets []FolderTarget) (ConflictReport, error) {
 			})
 			return nil
 		})
-		if err != nil {
-			return ConflictReport{}, fmt.Errorf("scan folder %q (%s): %w", target.ID, target.Path, err)
-		}
 	}
 
 	slices.SortFunc(report.Conflicts, func(a, b ConflictFile) int {

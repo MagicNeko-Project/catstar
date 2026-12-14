@@ -1073,7 +1073,10 @@ func cmdConflicts(args []string, stdout, stderr io.Writer) int {
 	}
 
 	for _, s := range report.Skipped {
-		fmt.Fprintf(stderr, "warning: skipped folder %q (%s): %s\n", s.FolderID, s.Path, s.Reason)
+		fmt.Fprintf(stderr, "warning: skipped %q (%s): %s\n", s.FolderID, s.Path, s.Reason)
+	}
+	if report.SkippedTruncated > 0 {
+		fmt.Fprintf(stderr, "warning: %d additional skipped path(s) omitted\n", report.SkippedTruncated)
 	}
 	if len(report.Conflicts) == 0 {
 		fmt.Fprintln(stdout, "No conflict files found.")

@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -231,6 +233,85 @@ func TestScanConflictsFindsConflictsAndSkipsUnmounted(t *testing.T) {
 	}
 	if len(symReport.Conflicts) != 1 || symReport.Conflicts[0].RelPath != "sub/doc.sync-conflict-20261213-120000-ABCDEFG.md" {
 		t.Fatalf("expected conflict inside symlinked root, got %+v", symReport)
+	}
+}
+
+func TestScanConflictsContinuesPastUnreadablePathsAndCapsSkipped(t *testing.T) {
+	// 1. Bounding test: > MaxSkippedEntries skipped paths cap Skipped and count SkippedTruncated.
+	missingBase := t.TempDir()
+	const totalMissing = MaxSkippedEntries + 7
+	targets := make([]FolderTarget, 0, totalMissing)
+	for i := range totalMissing {
+		targets = append(targets, FolderTarget{
+			ID:   fmt.Sprintf("missing-%03d", i),
+			Path: filepath.Join(missingBase, fmt.Sprintf("dir-%03d", i)),
+		})
+	}
+	boundedReport, err := ScanConflicts(targets)
+	if err != nil {
+		t.Fatalf("ScanConflicts bounded failed: %v", err)
+	}
+	if len(boundedReport.Skipped) != MaxSkippedEntries || boundedReport.SkippedTruncated != 7 {
+		t.Fatalf("bounded skipped got len=%d truncated=%d, want len=%d truncated=7",
+			len(boundedReport.Skipped), boundedReport.SkippedTruncated, MaxSkippedEntries)
+	}
+
+	// 2. Permission-denied subdirectory and folder root do not discard real conflicts.
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 000 permission-denied walk test requires non-root Unix")
+	}
+
+	base := t.TempDir()
+	folderA := filepath.Join(base, "folder-a")
+	lockedSubdir := filepath.Join(folderA, "a-locked")
+	readableSubdir := filepath.Join(folderA, "z-readable")
+	lockedRoot := filepath.Join(base, "folder-locked-root")
+
+	for _, dir := range []string{
+		filepath.Join(folderA, ".stfolder"),
+		lockedSubdir,
+		readableSubdir,
+		filepath.Join(lockedRoot, ".stfolder"),
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Conflict in a lexicographically later subdir proves walk continues after a-locked fails.
+	conflictPath := filepath.Join(readableSubdir, "notes.sync-conflict-20261214-090000-ABCDEFG.md")
+	if err := os.WriteFile(conflictPath, []byte("conflict"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(lockedSubdir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(lockedSubdir, 0o755) })
+
+	if err := os.Chmod(lockedRoot, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(lockedRoot, 0o755) })
+
+	report, err := ScanConflicts([]FolderTarget{
+		{ID: "a-locked-root", Path: lockedRoot},
+		{ID: "b-mixed", Path: folderA},
+	})
+	if err != nil {
+		t.Fatalf("ScanConflicts with unreadable paths returned hard error: %v", err)
+	}
+	if len(report.Conflicts) != 1 || report.Conflicts[0].FolderID != "b-mixed" || report.Conflicts[0].RelPath != "z-readable/notes.sync-conflict-20261214-090000-ABCDEFG.md" {
+		t.Fatalf("expected conflict in readable subdir after unreadable paths, got %+v", report.Conflicts)
+	}
+	if len(report.Skipped) != 2 {
+		t.Fatalf("expected 2 skipped entries (locked root + locked subdir), got %+v", report.Skipped)
+	}
+	if report.Skipped[0].FolderID != "a-locked-root" || report.Skipped[0].Path != lockedRoot || report.Skipped[0].Reason == "" {
+		t.Fatalf("unexpected first skipped entry: %+v", report.Skipped[0])
+	}
+	if report.Skipped[1].FolderID != "b-mixed" || report.Skipped[1].Path != lockedSubdir || report.Skipped[1].Reason == "" {
+		t.Fatalf("unexpected second skipped entry: %+v", report.Skipped[1])
 	}
 }
 
