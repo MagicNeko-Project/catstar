@@ -215,27 +215,28 @@ func InitFolders(cfg config.NodeConfig) ([]FolderInitResult, error) {
 
 	for _, id := range ids {
 		folder := cfg.Folders[id]
+		folderPath := filepath.Clean(folder.Path)
 		res := FolderInitResult{
 			FolderID: id,
-			Path:     folder.Path,
+			Path:     folderPath,
 		}
 
-		info, err := os.Stat(folder.Path)
+		info, err := os.Stat(folderPath)
 		switch {
 		case errors.Is(err, os.ErrNotExist):
-			if mkErr := os.MkdirAll(folder.Path, 0o755); mkErr != nil {
-				return nil, fmt.Errorf("create folder %q directory %q: %w", id, folder.Path, mkErr)
+			if mkErr := os.MkdirAll(folderPath, 0o755); mkErr != nil {
+				return nil, fmt.Errorf("create folder %q directory %q: %w", id, folderPath, mkErr)
 			}
 			res.CreatedDir = true
 		case err != nil:
-			return nil, fmt.Errorf("stat folder %q directory %q: %w", id, folder.Path, err)
+			return nil, fmt.Errorf("stat folder %q directory %q: %w", id, folderPath, err)
 		case !info.IsDir():
-			return nil, fmt.Errorf("folder %q path %q exists and is not a directory", id, folder.Path)
+			return nil, fmt.Errorf("folder %q path %q exists and is not a directory", id, folderPath)
 		}
 
-		markerPath := filepath.Join(folder.Path, stfolderMarker)
+		markerPath := filepath.Join(folderPath, stfolderMarker)
 		if _, err := os.Stat(markerPath); errors.Is(err, os.ErrNotExist) {
-			if err := createSyncthingMarker(folder.Path, id); err != nil {
+			if err := createSyncthingMarker(folderPath, id); err != nil {
 				return nil, fmt.Errorf("create %s marker for folder %q: %w", stfolderMarker, id, err)
 			}
 			res.CreatedMarker = true
@@ -243,7 +244,7 @@ func InitFolders(cfg config.NodeConfig) ([]FolderInitResult, error) {
 			return nil, fmt.Errorf("stat %s marker for folder %q: %w", stfolderMarker, id, err)
 		}
 
-		updated, err := reconcileStignore(folder.Path, folder.Ignore)
+		updated, err := reconcileStignore(folderPath, folder.Ignore)
 		if err != nil {
 			return nil, fmt.Errorf("reconcile .stignore for folder %q: %w", id, err)
 		}
@@ -257,13 +258,17 @@ func InitFolders(cfg config.NodeConfig) ([]FolderInitResult, error) {
 // BuildSyncthingExec constructs the exact binary path, argv, and sanitized environment
 // for replacing the wrapper process with `syncthing serve`.
 func BuildSyncthingExec(cfg config.NodeConfig, prepared PreparedRuntime, baseEnv []string) (ExecSpec, error) {
-	binPath, err := exec.LookPath(cfg.Binary)
+	bin := strings.TrimSpace(cfg.Binary)
+	if bin == "" {
+		bin = config.DefaultSyncthingBin
+	}
+	binPath, err := exec.LookPath(bin)
 	if err != nil {
-		return ExecSpec{}, fmt.Errorf("locate syncthing binary %q: %w", cfg.Binary, err)
+		return ExecSpec{}, fmt.Errorf("locate syncthing binary %q: %w", bin, err)
 	}
 
 	argv := []string{
-		cfg.Binary,
+		bin,
 		"serve",
 		"--config=" + prepared.RuntimeDir,
 		"--data=" + filepath.Clean(cfg.DataDir),
@@ -289,19 +294,24 @@ func BuildSyncthingExec(cfg config.NodeConfig, prepared PreparedRuntime, baseEnv
 // BuildRelayExec verifies relay identity, reads any configured token_file, and constructs
 // the locked-down private strelaysrv ExecSpec along with the verified relay Device ID.
 func BuildRelayExec(cfg config.RelayConfig, baseEnv []string) (ExecSpec, identity.DeviceID, error) {
-	relayID, err := identity.LoadKeyPairDeviceID(cfg.Identity)
+	cleanIdentity := filepath.Clean(cfg.Identity)
+	relayID, err := identity.LoadKeyPairDeviceID(cleanIdentity)
 	if err != nil {
-		return ExecSpec{}, identity.EmptyDeviceID, fmt.Errorf("verify relay identity in %q (run `%s init --kind relay --dir %s` first): %w", cfg.Identity, config.AppName, cfg.Identity, err)
+		return ExecSpec{}, identity.EmptyDeviceID, fmt.Errorf("verify relay identity in %q (run `%s init --kind relay --dir %s` first): %w", cleanIdentity, config.AppName, cleanIdentity, err)
 	}
 
-	binPath, err := exec.LookPath(cfg.Binary)
+	bin := strings.TrimSpace(cfg.Binary)
+	if bin == "" {
+		bin = config.DefaultStrelaysrvBin
+	}
+	binPath, err := exec.LookPath(bin)
 	if err != nil {
-		return ExecSpec{}, identity.EmptyDeviceID, fmt.Errorf("locate strelaysrv binary %q: %w", cfg.Binary, err)
+		return ExecSpec{}, identity.EmptyDeviceID, fmt.Errorf("locate strelaysrv binary %q: %w", bin, err)
 	}
 
 	argv := []string{
-		cfg.Binary,
-		"-keys=" + cfg.Identity,
+		bin,
+		"-keys=" + cleanIdentity,
 		"-listen=" + cfg.Listen,
 		"-protocol=" + cfg.Protocol,
 		"-pools=",

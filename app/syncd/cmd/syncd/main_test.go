@@ -87,7 +87,7 @@ peers:
     untrusted: true
 folders:
   notes:
-    path: ` + folderPath + `
+    path: ` + folderPath + `/
     mode: sync
     peers:
       - peer: vps
@@ -138,6 +138,9 @@ folders:
 	if !strings.Contains(stdout.String(), "REDACTED") {
 		t.Fatal("default render missing REDACTED marker")
 	}
+	if !strings.Contains(stdout.String(), `path="`+folderPath+`"`) {
+		t.Fatalf("render did not clean folder path:\n%s", stdout.String())
+	}
 
 	// 5. render --show-secrets
 	stdout.Reset()
@@ -154,6 +157,9 @@ folders:
 	stderr.Reset()
 	if code := runCLI([]string{"init-folders", "-c", nodeCfgPath}, &stdout, &stderr); code != 0 {
 		t.Fatalf("init-folders failed (code %d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "notes\t"+folderPath+"\t") {
+		t.Fatalf("init-folders did not print cleaned folder path: %q", stdout.String())
 	}
 	if _, err := os.Stat(filepath.Join(folderPath, ".stfolder")); err != nil {
 		t.Fatalf("init-folders did not create .stfolder: %v", err)
@@ -197,7 +203,7 @@ folders:
 	relayCfgPath := filepath.Join(base, "relay.yaml")
 	relayYAML := `
 kind: relay
-identity: ` + relayIdentityDir + `
+identity: ` + relayIdentityDir + `/
 listen: :22067
 token_file: ` + tokenFile + `
 limits:
@@ -234,8 +240,9 @@ binary: ` + fakeRelay + `
 	if code := runCLI([]string{"validate", "-c", relayCfgPath}, &stdout, &stderr); code != 0 {
 		t.Fatalf("validate on relay YAML failed (code %d): %s", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "Configuration valid (relay)") {
-		t.Fatalf("unexpected relay validate output: %q", stdout.String())
+	wantRelayValidate := "Configuration valid (relay): listen=:22067 protocol=tcp identity=" + relayIdentityDir + "\n"
+	if stdout.String() != wantRelayValidate {
+		t.Fatalf("unexpected relay validate output:\ngot:  %q\nwant: %q", stdout.String(), wantRelayValidate)
 	}
 
 	stdout.Reset()
@@ -243,7 +250,10 @@ binary: ` + fakeRelay + `
 	if code := runCLI([]string{"run", "-c", relayCfgPath, "--kind", "relay", "--dry-run"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("run --dry-run on relay YAML failed (code %d): %s", code, stderr.String())
 	}
-	if strings.Contains(stdout.String(), "relay-secret-token") || !strings.Contains(stdout.String(), "-token=REDACTED") || !strings.Contains(stdout.String(), gotRelayID) {
+	if strings.Contains(stdout.String(), "relay-secret-token") ||
+		!strings.Contains(stdout.String(), "-token=REDACTED") ||
+		!strings.Contains(stdout.String(), gotRelayID) ||
+		!strings.Contains(stdout.String(), "Identity:  "+relayIdentityDir+"\n") {
 		t.Fatalf("relay run --dry-run output mismatch:\n%s", stdout.String())
 	}
 
@@ -287,7 +297,8 @@ binary: ` + fakeRelay + `
 		}
 	}
 
-	// 12. Unknown subcommands and invalid --kind return exit code 2.
+	// 12. Unknown subcommands, invalid --kind, and mutually exclusive --dir + --config return exit code 2.
+	mutuallyExclusiveDir := filepath.Join(base, "never-created-dir")
 	for _, cmd := range [][]string{
 		{"relay", "-c", relayCfgPath},
 		{"relay-id", "-c", relayCfgPath},
@@ -295,12 +306,17 @@ binary: ` + fakeRelay + `
 		{"id", "--kind", "bogus"},
 		{"validate", "--kind", "bogus"},
 		{"run", "--kind", "bogus"},
+		{"init", "-c", relayCfgPath, "--dir", mutuallyExclusiveDir},
+		{"id", "-c", relayCfgPath, "--dir", mutuallyExclusiveDir},
 	} {
 		stdout.Reset()
 		stderr.Reset()
 		if code := runCLI(cmd, &stdout, &stderr); code != 2 {
 			t.Fatalf("invalid CLI invocation %v got code %d, want 2 (stderr=%q)", cmd, code, stderr.String())
 		}
+	}
+	if _, err := os.Stat(mutuallyExclusiveDir); !os.IsNotExist(err) {
+		t.Fatalf("mutually exclusive init -c --dir unexpectedly created %q", mutuallyExclusiveDir)
 	}
 }
 
@@ -950,5 +966,25 @@ func TestZeroConfigInitAndIDBootstrap(t *testing.T) {
 	stderr.Reset()
 	if code := runCLI([]string{"id"}, &stdout, &stderr); code != 1 {
 		t.Fatalf("id with explicit missing SYNCD_CONFIG got code %d, want 1", code)
+	}
+
+	// --dir overrides $SYNCD_CONFIG (even when $SYNCD_CONFIG points to a nonexistent file).
+	overrideDir := filepath.Join(home, "dir-override")
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"init", "--dir", overrideDir + "/"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init --dir overriding SYNCD_CONFIG failed (code %d): %s", code, stderr.String())
+	}
+	overrideID := strings.TrimSpace(stdout.String())
+	if !strings.Contains(stderr.String(), overrideDir+"\n") {
+		t.Fatalf("init --dir did not print cleaned directory path: %q", stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"id", "--dir", overrideDir + "/"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("id --dir overriding SYNCD_CONFIG failed (code %d): %s", code, stderr.String())
+	}
+	if got := strings.TrimSpace(stdout.String()); got != overrideID {
+		t.Fatalf("id --dir overriding SYNCD_CONFIG = %q, want %q", got, overrideID)
 	}
 }

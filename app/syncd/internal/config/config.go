@@ -232,8 +232,8 @@ func (ref *FolderPeerRef) UnmarshalYAML(node *yaml.Node) error {
 	node = derefAlias(node)
 	switch node.Kind {
 	case yaml.ScalarNode:
-		if node.Tag != "!!str" {
-			return fmt.Errorf("folder peer entry must be a string or mapping (got %s)", node.Tag)
+		if node.ShortTag() != "!!str" {
+			return fmt.Errorf("folder peer entry must be a string or mapping (got %s)", node.ShortTag())
 		}
 		ref.Peer = strings.TrimSpace(node.Value)
 		if ref.Peer == "" {
@@ -253,7 +253,7 @@ func (ref *FolderPeerRef) UnmarshalYAML(node *yaml.Node) error {
 				if seenPeer {
 					return errors.New("duplicate key \"peer\" in folder peer entry")
 				}
-				if valNode.Kind != yaml.ScalarNode || valNode.Tag != "!!str" {
+				if valNode.Kind != yaml.ScalarNode || valNode.ShortTag() != "!!str" {
 					return errors.New("folder peer \"peer\" must be a string")
 				}
 				ref.Peer = strings.TrimSpace(valNode.Value)
@@ -262,12 +262,12 @@ func (ref *FolderPeerRef) UnmarshalYAML(node *yaml.Node) error {
 				if seenPassword {
 					return errors.New("duplicate key \"password_file\" in folder peer entry")
 				}
-				if valNode.Kind == yaml.ScalarNode && valNode.Tag == "!!null" {
+				if valNode.Kind == yaml.ScalarNode && valNode.ShortTag() == "!!null" {
 					ref.PasswordFile = ""
 					seenPassword = true
 					continue
 				}
-				if valNode.Kind != yaml.ScalarNode || valNode.Tag != "!!str" {
+				if valNode.Kind != yaml.ScalarNode || valNode.ShortTag() != "!!str" {
 					return errors.New("folder peer \"password_file\" must be a string")
 				}
 				ref.PasswordFile = strings.TrimSpace(valNode.Value)
@@ -286,7 +286,15 @@ func (ref *FolderPeerRef) UnmarshalYAML(node *yaml.Node) error {
 }
 
 func derefAlias(node *yaml.Node) *yaml.Node {
+	var seen map[*yaml.Node]struct{}
 	for node != nil && node.Kind == yaml.AliasNode && node.Alias != nil {
+		if seen == nil {
+			seen = make(map[*yaml.Node]struct{}, 4)
+		}
+		if _, dup := seen[node]; dup {
+			break
+		}
+		seen[node] = struct{}{}
 		node = node.Alias
 	}
 	return node
@@ -373,8 +381,7 @@ func LoadExpected(path string, expected Kind) (Document, error) {
 	}
 	doc, err := ParseExpected(raw, expected)
 	if err != nil {
-		var mismatch *KindMismatchError
-		if errors.As(err, &mismatch) {
+		if mismatch, ok := errors.AsType[*KindMismatchError](err); ok {
 			mismatch.Path = path
 		}
 		return Document{}, err
@@ -389,6 +396,14 @@ func Parse(raw []byte) (Document, error) {
 
 // ParseExpected parses discriminated YAML bytes and enforces expected kind when non-empty.
 func ParseExpected(raw []byte, expected Kind) (Document, error) {
+	if expected != "" {
+		normalizedExpected, err := ParseKind(string(expected))
+		if err != nil {
+			return Document{}, err
+		}
+		expected = normalizedExpected
+	}
+
 	kind, err := extractDocumentKind(raw)
 	if err != nil {
 		return Document{}, err
@@ -413,6 +428,7 @@ func ParseExpected(raw []byte, expected Kind) (Document, error) {
 		if err := cfg.Validate(); err != nil {
 			return Document{}, err
 		}
+		cleanNodeDirectoryPaths(&cfg)
 		return Document{Kind: KindNode, Node: &cfg}, nil
 
 	case KindRelay:
@@ -430,6 +446,7 @@ func ParseExpected(raw []byte, expected Kind) (Document, error) {
 		if err := cfg.Validate(); err != nil {
 			return Document{}, err
 		}
+		cfg.Identity = filepath.Clean(cfg.Identity)
 		return Document{Kind: KindRelay, Relay: &cfg}, nil
 
 	default:
@@ -494,39 +511,114 @@ func extractDocumentKind(raw []byte) (Kind, error) {
 	}
 
 	root := derefAlias(doc.Content[0])
-	if root.Kind == yaml.ScalarNode && root.Tag == "!!null" {
+	if root.Kind == yaml.ScalarNode && root.ShortTag() == "!!null" {
 		return "", errors.New("configuration file is empty")
 	}
 	if root.Kind != yaml.MappingNode {
 		return "", errors.New("configuration must be a YAML mapping")
 	}
 
-	var (
-		found   bool
-		rawKind string
-	)
-	for i := 0; i+1 < len(root.Content); i += 2 {
-		keyNode := derefAlias(root.Content[i])
-		valNode := derefAlias(root.Content[i+1])
-		if keyNode.Kind != yaml.ScalarNode || keyNode.Tag != "!!str" || keyNode.Value != "kind" {
-			continue
-		}
-		if found {
-			return "", errors.New("duplicate key \"kind\" in configuration")
-		}
-		if valNode.Kind == yaml.ScalarNode && valNode.Tag == "!!null" {
-			return "", fmt.Errorf("kind is required (must be %q or %q)", KindNode, KindRelay)
-		}
-		if valNode.Kind != yaml.ScalarNode || valNode.Tag != "!!str" {
-			return "", fmt.Errorf("kind must be a string (%q or %q)", KindNode, KindRelay)
-		}
-		found = true
-		rawKind = valNode.Value
+	valNode, found, err := lookupMappingKind(root, make(map[*yaml.Node]struct{}))
+	if err != nil {
+		return "", err
 	}
 	if !found {
 		return "", fmt.Errorf("kind is required (must be %q or %q)", KindNode, KindRelay)
 	}
-	return ParseKind(rawKind)
+	valNode = derefAlias(valNode)
+	if valNode.Kind == yaml.ScalarNode && valNode.ShortTag() == "!!null" {
+		return "", fmt.Errorf("kind is required (must be %q or %q)", KindNode, KindRelay)
+	}
+	if valNode.Kind != yaml.ScalarNode || valNode.ShortTag() != "!!str" {
+		return "", fmt.Errorf("kind must be a string (%q or %q)", KindNode, KindRelay)
+	}
+	return ParseKind(valNode.Value)
+}
+
+func isYAMLMergeKey(node *yaml.Node) bool {
+	return node != nil &&
+		node.Kind == yaml.ScalarNode &&
+		node.Value == "<<" &&
+		(node.Tag == "" || node.Tag == "!" || node.ShortTag() == "!!merge")
+}
+
+func lookupMappingKind(mapping *yaml.Node, visited map[*yaml.Node]struct{}) (*yaml.Node, bool, error) {
+	if mapping == nil || mapping.Kind != yaml.MappingNode {
+		return nil, false, nil
+	}
+	if _, seen := visited[mapping]; seen {
+		return nil, false, errors.New("decode YAML: cyclic merge key in configuration")
+	}
+	visited[mapping] = struct{}{}
+	defer delete(visited, mapping)
+
+	var (
+		directVal   *yaml.Node
+		foundDirect bool
+		mergeVal    *yaml.Node
+		foundMerge  bool
+	)
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		rawKey := mapping.Content[i]
+		if isYAMLMergeKey(rawKey) {
+			if foundMerge {
+				return nil, false, errors.New("decode YAML: duplicate merge key \"<<\" in configuration")
+			}
+			foundMerge = true
+			mergeVal = mapping.Content[i+1]
+			continue
+		}
+		keyNode := derefAlias(rawKey)
+		if keyNode.Kind != yaml.ScalarNode || keyNode.ShortTag() != "!!str" || keyNode.Value != "kind" {
+			continue
+		}
+		if foundDirect {
+			return nil, false, errors.New("duplicate key \"kind\" in configuration")
+		}
+		foundDirect = true
+		directVal = derefAlias(mapping.Content[i+1])
+	}
+	if foundDirect {
+		return directVal, true, nil
+	}
+	if !foundMerge {
+		return nil, false, nil
+	}
+
+	switch mergeVal.Kind {
+	case yaml.MappingNode:
+		return lookupMappingKind(mergeVal, visited)
+	case yaml.AliasNode:
+		target := derefAlias(mergeVal)
+		if target.Kind != yaml.MappingNode {
+			return nil, false, errors.New("decode YAML: map merge requires map or sequence of maps as the value")
+		}
+		return lookupMappingKind(target, visited)
+	case yaml.SequenceNode:
+		var (
+			foundVal *yaml.Node
+			found    bool
+		)
+		for _, elem := range mergeVal.Content {
+			if elem.Kind == yaml.AliasNode {
+				elem = derefAlias(elem)
+			}
+			if elem.Kind != yaml.MappingNode {
+				return nil, false, errors.New("decode YAML: map merge requires map or sequence of maps as the value")
+			}
+			val, ok, err := lookupMappingKind(elem, visited)
+			if err != nil {
+				return nil, false, err
+			}
+			if !found && ok {
+				foundVal = val
+				found = true
+			}
+		}
+		return foundVal, found, nil
+	default:
+		return nil, false, errors.New("decode YAML: map merge requires map or sequence of maps as the value")
+	}
 }
 
 func decodeStrictYAML(raw []byte, dst any) error {
@@ -728,6 +820,21 @@ func expandFieldPath(field, raw string) (string, error) {
 		return "", fmt.Errorf("%s: %w", field, err)
 	}
 	return expanded, nil
+}
+
+func cleanNodeDirectoryPaths(cfg *NodeConfig) {
+	cfg.Identity = filepath.Clean(cfg.Identity)
+	cfg.DataDir = filepath.Clean(cfg.DataDir)
+	if cfg.RuntimeDir != "" {
+		cfg.RuntimeDir = filepath.Clean(cfg.RuntimeDir)
+	}
+	for id, folder := range cfg.Folders {
+		folder.Path = filepath.Clean(folder.Path)
+		if folder.Versioning != nil && folder.Versioning.Path != "" {
+			folder.Versioning.Path = filepath.Clean(folder.Versioning.Path)
+		}
+		cfg.Folders[id] = folder
+	}
 }
 
 // DefaultIdentityDir returns the default persistent identity directory for a node.
@@ -1266,13 +1373,13 @@ func (cfg RelayConfig) Validate() error {
 			return fmt.Errorf("limits.global %q exceeds strelaysrv maximum supported bytes/s", cfg.Limits.Global)
 		}
 	}
-	if cfg.NetworkTimeout != nil && cfg.NetworkTimeout.Std() == 0 {
+	if cfg.NetworkTimeout != nil && cfg.NetworkTimeout.Std() <= 0 {
 		return errors.New("network_timeout must be greater than zero")
 	}
-	if cfg.PingInterval != nil && cfg.PingInterval.Std() == 0 {
+	if cfg.PingInterval != nil && cfg.PingInterval.Std() <= 0 {
 		return errors.New("ping_interval must be greater than zero")
 	}
-	if cfg.MessageTimeout != nil && cfg.MessageTimeout.Std() == 0 {
+	if cfg.MessageTimeout != nil && cfg.MessageTimeout.Std() <= 0 {
 		return errors.New("message_timeout must be greater than zero")
 	}
 	return nil

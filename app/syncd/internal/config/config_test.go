@@ -643,14 +643,12 @@ func TestPolymorphicParseAndKindMismatch(t *testing.T) {
 
 	// Kind mismatch fails fast even if the mismatched document contains unknown fields.
 	_, err = ParseNode([]byte("kind: relay\nbogus_field: true\n"))
-	var mismatch *KindMismatchError
-	if !errors.As(err, &mismatch) || mismatch.Got != KindRelay || mismatch.Expected != KindNode {
+	if mismatch, ok := errors.AsType[*KindMismatchError](err); !ok || mismatch.Got != KindRelay || mismatch.Expected != KindNode {
 		t.Fatalf("ParseNode on relay YAML expected KindMismatchError, got %v", err)
 	}
 
 	_, err = ParseRelay([]byte("kind: node\nbogus_field: true\n"))
-	mismatch = nil
-	if !errors.As(err, &mismatch) || mismatch.Got != KindNode || mismatch.Expected != KindRelay {
+	if mismatch, ok := errors.AsType[*KindMismatchError](err); !ok || mismatch.Got != KindNode || mismatch.Expected != KindRelay {
 		t.Fatalf("ParseRelay on node YAML expected KindMismatchError, got %v", err)
 	}
 
@@ -660,25 +658,140 @@ func TestPolymorphicParseAndKindMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = LoadNode(cfgPath)
-	mismatch = nil
-	if !errors.As(err, &mismatch) || mismatch.Path != cfgPath {
+	if mismatch, ok := errors.AsType[*KindMismatchError](err); !ok || mismatch.Path != cfgPath {
 		t.Fatalf("LoadNode on relay file expected KindMismatchError with Path=%q, got %v", cfgPath, err)
 	}
 
-	// Whitespace around kind value and aliased kind value decode cleanly.
+	// Whitespace around kind value, aliased kind value, and YAML merge keys decode cleanly.
 	if _, err := Parse([]byte("kind: \"  node  \"\n")); err != nil {
 		t.Fatalf("whitespace-padded kind failed: %v", err)
 	}
-	if _, err := Parse([]byte("kind: &k relay\n")); err != nil {
-		t.Fatalf("anchored kind failed: %v", err)
+	if doc, err := Parse([]byte("kind: &k relay\n")); err != nil || doc.Kind != KindRelay {
+		t.Fatalf("anchored kind failed: (%+v, %v)", doc, err)
+	}
+	if doc, err := Parse([]byte("name: &k node\nkind: *k\n")); err != nil || doc.Kind != KindNode || doc.Node.Name != "node" {
+		t.Fatalf("aliased kind failed: (%+v, %v)", doc, err)
+	}
+	if doc, err := Parse([]byte("<<: { kind: node }\nname: merged\n")); err != nil || doc.Kind != KindNode || doc.Node.Name != "merged" {
+		t.Fatalf("merge-key kind failed: (%+v, %v)", doc, err)
+	}
+	if doc, err := Parse([]byte("<<:\n  - { kind: node }\n  - { kind: relay }\n")); err != nil || doc.Kind != KindNode {
+		t.Fatalf("sequence merge-key kind failed: (%+v, %v)", doc, err)
+	}
+	if doc, err := Parse([]byte("<<: { <<: { kind: relay } }\n")); err != nil || doc.Kind != KindRelay {
+		t.Fatalf("nested merge-key kind failed: (%+v, %v)", doc, err)
+	}
+	if doc, err := Parse([]byte("<<:\n  - &m { name: dag }\n  - *m\n  - { kind: node }\n")); err != nil || doc.Kind != KindNode || doc.Node.Name != "dag" {
+		t.Fatalf("DAG merge-key reuse failed: (%+v, %v)", doc, err)
+	}
+	if doc, err := Parse([]byte("kind: relay\n<<: { kind: node }\n")); err != nil || doc.Kind != KindRelay {
+		t.Fatalf("explicit kind overriding merged kind failed: (%+v, %v)", doc, err)
+	}
+	if _, err := Parse([]byte("\"<<\": { kind: node }\n")); err == nil || !strings.Contains(err.Error(), "kind is required") {
+		t.Fatalf("quoted \"<<\" should not be treated as merge key, got %v", err)
+	}
+	if _, err := Parse([]byte("&a\n<<: *a\n")); err == nil {
+		t.Fatal("cyclic merge key unexpectedly succeeded")
 	}
 
-	// Direct Validate() on zero structs rejects missing kind.
+	// Malformed or non-merge YAML constructs must not produce bogus KindMismatchError.
+	for _, tc := range []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name:    "merge_tag_on_non_merge_key",
+			yaml:    "!!merge foo: { kind: relay }\n",
+			wantErr: "kind is required",
+		},
+		{
+			name:    "duplicate_merge_keys",
+			yaml:    "<<: { kind: relay }\n<<: { kind: node }\n",
+			wantErr: "duplicate merge key",
+		},
+		{
+			name:    "alias_to_sequence_merge_target",
+			yaml:    "x: &s [ { kind: relay } ]\n<<: *s\n",
+			wantErr: "map merge requires map or sequence of maps",
+		},
+		{
+			name:    "sequence_merge_with_non_mapping_element",
+			yaml:    "<<: [123, { kind: relay }]\n",
+			wantErr: "map merge requires map or sequence of maps",
+		},
+		{
+			name:    "cyclic_merge_in_sequence",
+			yaml:    "&a\n<<:\n  - *a\n  - { kind: relay }\n",
+			wantErr: "cyclic merge key",
+		},
+	} {
+		_, err := ParseNode([]byte(tc.yaml))
+		if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Fatalf("%s: expected error containing %q, got %v", tc.name, tc.wantErr, err)
+		}
+		if _, ok := errors.AsType[*KindMismatchError](err); ok {
+			t.Fatalf("%s: must not return KindMismatchError, got %v", tc.name, err)
+		}
+	}
+
+	// Validated directory paths are normalized cleanly at the parse boundary.
+	cleanNodeDoc, err := Parse([]byte(`
+kind: node
+identity: /var/lib/syncd/identity/
+data_dir: /var/lib/syncd/data/
+runtime_dir: /run/syncd/runtime/
+folders:
+  notes:
+    path: /srv/notes/
+    versioning:
+      type: simple
+      path: /srv/versions/notes/
+`))
+	if err != nil {
+		t.Fatalf("Parse node with trailing slashes failed: %v", err)
+	}
+	if cleanNodeDoc.IdentityDir() != "/var/lib/syncd/identity" ||
+		cleanNodeDoc.Node.DataDir != "/var/lib/syncd/data" ||
+		cleanNodeDoc.Node.RuntimeDir != "/run/syncd/runtime" ||
+		cleanNodeDoc.Node.Folders["notes"].Path != "/srv/notes" ||
+		cleanNodeDoc.Node.Folders["notes"].Versioning.Path != "/srv/versions/notes" {
+		t.Fatalf("node directory paths were not cleaned: %+v", cleanNodeDoc.Node)
+	}
+	cleanRelayDoc, err := Parse([]byte("kind: relay\nidentity: /var/lib/syncd-relay/identity///\n"))
+	if err != nil {
+		t.Fatalf("Parse relay with trailing slashes failed: %v", err)
+	}
+	if cleanRelayDoc.IdentityDir() != "/var/lib/syncd-relay/identity" {
+		t.Fatalf("relay IdentityDir() = %q, want /var/lib/syncd-relay/identity", cleanRelayDoc.IdentityDir())
+	}
+
+	// ParseExpected rejects invalid expected kind values rather than producing a bogus KindMismatchError.
+	if _, err := ParseExpected([]byte("kind: node\n"), Kind("bogus")); err == nil || !strings.Contains(err.Error(), "unsupported kind") {
+		t.Fatalf("ParseExpected with bogus expected kind got %v", err)
+	} else {
+		if _, ok := errors.AsType[*KindMismatchError](err); ok {
+			t.Fatalf("ParseExpected with bogus expected kind must not return KindMismatchError: %v", err)
+		}
+	}
+
+	// Direct Validate() on zero structs rejects missing kind and negative relay timeouts.
 	if err := (NodeConfig{}).Validate(); err == nil || !strings.Contains(err.Error(), "kind is required") {
 		t.Fatalf("NodeConfig{}.Validate() expected kind error, got %v", err)
 	}
 	if err := (RelayConfig{}).Validate(); err == nil || !strings.Contains(err.Error(), "kind is required") {
 		t.Fatalf("RelayConfig{}.Validate() expected kind error, got %v", err)
+	}
+	negDur := Duration(-5 * time.Second)
+	negRelay := RelayConfig{
+		Kind:           KindRelay,
+		Identity:       "/var/lib/syncd-relay/identity",
+		Listen:         ":22067",
+		Protocol:       "tcp",
+		NetworkTimeout: &negDur,
+	}
+	if err := negRelay.Validate(); err == nil || !strings.Contains(err.Error(), "network_timeout") {
+		t.Fatalf("RelayConfig.Validate() expected negative network_timeout error, got %v", err)
 	}
 }
 

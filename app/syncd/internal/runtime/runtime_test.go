@@ -367,7 +367,7 @@ binary: ` + fakeRelay + `
 	}
 	relayCfg, err := config.ParseRelay([]byte(`
 kind: relay
-identity: ` + relayIdentityDir + `
+identity: ` + relayIdentityDir + `/
 listen: 0.0.0.0:22067
 ext_address: relay.example.com:22067
 protocol: tcp4

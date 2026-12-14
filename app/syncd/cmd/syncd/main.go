@@ -143,7 +143,7 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 	)
 	fs := pflag.NewFlagSet("init", pflag.ContinueOnError)
 	fs.StringVarP(&configPath, "config", "c", "", "Path to YAML configuration file")
-	fs.StringVar(&dirFlag, "dir", "", "Identity directory path (overrides --config)")
+	fs.StringVar(&dirFlag, "dir", "", "Identity directory path (mutually exclusive with --config; overrides $SYNCD_CONFIG)")
 	fs.StringVar(&kindFlag, "kind", "", "Expected or bootstrap kind (node or relay; defaults to node when --dir is set or no config exists)")
 	if code, ok := parseSubcommandFlags(fs, args, stdout, stderr); !ok {
 		return code
@@ -181,7 +181,7 @@ func cmdID(args []string, stdout, stderr io.Writer) int {
 	)
 	fs := pflag.NewFlagSet("id", pflag.ContinueOnError)
 	fs.StringVarP(&configPath, "config", "c", "", "Path to YAML configuration file")
-	fs.StringVar(&dirFlag, "dir", "", "Identity directory path (overrides --config)")
+	fs.StringVar(&dirFlag, "dir", "", "Identity directory path (mutually exclusive with --config; overrides $SYNCD_CONFIG)")
 	fs.StringVar(&kindFlag, "kind", "", "Expected or default kind (node or relay)")
 	if code, ok := parseSubcommandFlags(fs, args, stdout, stderr); !ok {
 		return code
@@ -256,7 +256,7 @@ func cmdValidate(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "configuration invalid: relay identity certificate: %v\n", certErr)
 			return 1
 		}
-		fmt.Fprintf(stdout, "Configuration valid (relay): listen=%s protocol=%s identity=%s\n", cfg.Listen, cfg.Protocol, cfg.Identity)
+		fmt.Fprintf(stdout, "Configuration valid (relay): listen=%s protocol=%s identity=%s\n", cfg.Listen, cfg.Protocol, filepath.Clean(cfg.Identity))
 		return 0
 
 	case config.KindNode:
@@ -524,7 +524,7 @@ func runRelay(cfg config.RelayConfig, dryRun bool, stdout, stderr io.Writer) int
 		redacted := runtime.RedactedArgv(spec.Argv)
 		fmt.Fprintf(stdout, "Kind:      %s\n", config.KindRelay)
 		fmt.Fprintf(stdout, "Device ID: %s\n", relayID)
-		fmt.Fprintf(stdout, "Identity:  %s\n", cfg.Identity)
+		fmt.Fprintf(stdout, "Identity:  %s\n", filepath.Clean(cfg.Identity))
 		fmt.Fprintf(stdout, "Exec:      %s %s\n", spec.Binary, strings.Join(redacted[1:], " "))
 		return 0
 	}
@@ -850,8 +850,7 @@ func commonNameForKind(kind config.Kind) string {
 func loadNodeConfig(path, cmdName string) (config.NodeConfig, error) {
 	cfg, err := config.LoadNode(path)
 	if err != nil {
-		var mismatch *config.KindMismatchError
-		if errors.As(err, &mismatch) {
+		if _, ok := errors.AsType[*config.KindMismatchError](err); ok {
 			return config.NodeConfig{}, fmt.Errorf("%s only supports %q configs: %w", cmdName, config.KindNode, err)
 		}
 		return config.NodeConfig{}, fmt.Errorf("load config: %w", err)
@@ -913,6 +912,10 @@ func resolveIdentityTarget(dirFlag, configPath, kindFlag string) (string, config
 		return "", "", 2, fmt.Errorf("invalid --kind: %w", err)
 	}
 
+	if strings.TrimSpace(dirFlag) != "" && strings.TrimSpace(configPath) != "" {
+		return "", "", 2, errors.New("--dir and --config cannot be used together")
+	}
+
 	targetDir, err := expandCLIPath(dirFlag)
 	if err != nil {
 		return "", "", 2, fmt.Errorf("invalid --dir path: %w", err)
@@ -921,7 +924,7 @@ func resolveIdentityTarget(dirFlag, configPath, kindFlag string) (string, config
 		if expectedKind == "" {
 			expectedKind = config.KindNode
 		}
-		return targetDir, expectedKind, 0, nil
+		return filepath.Clean(targetDir), expectedKind, 0, nil
 	}
 
 	explicitConfig := strings.TrimSpace(configPath) != "" || strings.TrimSpace(os.Getenv(envConfigPath)) != ""
@@ -960,7 +963,7 @@ func resolveIdentityTarget(dirFlag, configPath, kindFlag string) (string, config
 	if err != nil {
 		return "", "", 1, fmt.Errorf("load config: %w", err)
 	}
-	return doc.IdentityDir(), doc.Kind, 0, nil
+	return filepath.Clean(doc.IdentityDir()), doc.Kind, 0, nil
 }
 
 func pathExists(path string) bool {
