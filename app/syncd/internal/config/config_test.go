@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -21,6 +22,7 @@ func TestParseValidFullNodeConfig(t *testing.T) {
 	vpsID := testDeviceID("test-peer-vps")
 
 	yamlText := `
+kind: node
 name: workstation
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
@@ -69,12 +71,15 @@ folders:
     min_disk_free: 2%
 `
 
-	cfg, err := Parse([]byte(yamlText))
+	cfg, err := ParseNode([]byte(yamlText))
 	if err != nil {
-		t.Fatalf("Parse valid config failed: %v", err)
+		t.Fatalf("ParseNode valid config failed: %v", err)
 	}
-	if cfg.SyncthingBin != DefaultSyncthingBin {
-		t.Fatalf("SyncthingBin got %q, want %q", cfg.SyncthingBin, DefaultSyncthingBin)
+	if cfg.Kind != KindNode {
+		t.Fatalf("Kind got %q, want %q", cfg.Kind, KindNode)
+	}
+	if cfg.Binary != DefaultSyncthingBin {
+		t.Fatalf("Binary got %q, want %q", cfg.Binary, DefaultSyncthingBin)
 	}
 	if len(cfg.Folders["notes"].Peers) != 2 {
 		t.Fatalf("expected 2 folder peers, got %d", len(cfg.Folders["notes"].Peers))
@@ -105,8 +110,54 @@ func TestParseRejectsInvalidNodeConfigs(t *testing.T) {
 			wantErr: "empty",
 		},
 		{
+			name:    "empty_mapping_missing_kind",
+			yaml:    "{}\n",
+			wantErr: "kind is required",
+		},
+		{
+			name:    "null_document",
+			yaml:    "null\n",
+			wantErr: "empty",
+		},
+		{
+			name:    "sequence_root_rejected",
+			yaml:    "- a\n- b\n",
+			wantErr: "YAML mapping",
+		},
+		{
+			name:    "missing_kind",
+			yaml:    "identity: /var/lib/syncd/identity\ndata_dir: /var/lib/syncd/data\n",
+			wantErr: "kind is required",
+		},
+		{
+			name:    "null_kind",
+			yaml:    "kind: null\n",
+			wantErr: "kind is required",
+		},
+		{
+			name:    "empty_string_kind",
+			yaml:    "kind: \"\"\n",
+			wantErr: "kind is required",
+		},
+		{
+			name:    "non_string_kind",
+			yaml:    "kind: 123\n",
+			wantErr: "kind must be a string",
+		},
+		{
+			name:    "unsupported_kind",
+			yaml:    "kind: hub\n",
+			wantErr: "unsupported kind",
+		},
+		{
+			name:    "duplicate_kind_key",
+			yaml:    "kind: node\nkind: relay\n",
+			wantErr: "duplicate key \"kind\"",
+		},
+		{
 			name: "unknown_top_level_field",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
 mystery_key: true
@@ -114,11 +165,29 @@ mystery_key: true
 			wantErr: "mystery_key",
 		},
 		{
+			name: "unknown_binary_field_rejected",
+			yaml: `
+kind: node
+syncthing_bin: /usr/bin/syncthing
+`,
+			wantErr: "syncthing_bin",
+		},
+		{
+			name: "relay_field_in_node_rejected",
+			yaml: `
+kind: node
+listen: :22067
+`,
+			wantErr: "listen",
+		},
+		{
 			name: "multi_document_yaml",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
 ---
+kind: node
 identity: /var/lib/syncd/identity2
 `,
 			wantErr: "single YAML document",
@@ -126,6 +195,7 @@ identity: /var/lib/syncd/identity2
 		{
 			name: "relative_identity_path",
 			yaml: `
+kind: node
 identity: var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
 `,
@@ -134,6 +204,7 @@ data_dir: /var/lib/syncd/data
 		{
 			name: "forbidden_default_listen",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
 transport:
@@ -144,6 +215,7 @@ transport:
 		{
 			name: "forbidden_relay_in_listen",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
 transport:
@@ -154,6 +226,7 @@ transport:
 		{
 			name: "bad_device_id_checksum",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
 peers:
@@ -165,6 +238,7 @@ peers:
 		{
 			name: "duplicate_peer_device_id",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
 peers:
@@ -178,6 +252,7 @@ peers:
 		{
 			name: "peer_unknown_relay_ref",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
 peers:
@@ -190,6 +265,7 @@ peers:
 		{
 			name: "untrusted_peer_without_password_file",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
 peers:
@@ -207,6 +283,7 @@ folders:
 		{
 			name: "receive_encrypted_with_password_file",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
 peers:
@@ -225,6 +302,7 @@ folders:
 		{
 			name: "unknown_field_in_folder_peer_mapping",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
 peers:
@@ -242,6 +320,7 @@ folders:
 		{
 			name: "invalid_folder_mode",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
 folders:
@@ -254,6 +333,7 @@ folders:
 		{
 			name: "non_canonical_uppercase_scheme_listen",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
 transport:
@@ -264,6 +344,7 @@ transport:
 		{
 			name: "trailing_slash_in_listen",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
 transport:
@@ -274,6 +355,7 @@ transport:
 		{
 			name: "invalid_relay_host_with_slash",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
 transport:
@@ -287,6 +369,7 @@ transport:
 		{
 			name: "subsecond_rescan_interval",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
 folders:
@@ -299,6 +382,7 @@ folders:
 		{
 			name: "rescan_interval_exceeds_max_and_int32_seconds",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
 folders:
@@ -311,6 +395,7 @@ folders:
 		{
 			name: "multiline_ignore_pattern",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
 folders:
@@ -324,6 +409,7 @@ folders:
 		{
 			name: "duplicate_folder_paths",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
 folders:
@@ -337,6 +423,7 @@ folders:
 		{
 			name: "identity_equals_data_dir",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/same
 data_dir: /var/lib/syncd/same/
 `,
@@ -345,6 +432,7 @@ data_dir: /var/lib/syncd/same/
 		{
 			name: "runtime_equals_data_dir",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 runtime_dir: /var/lib/syncd/data
@@ -354,6 +442,7 @@ runtime_dir: /var/lib/syncd/data
 		{
 			name: "control_socket_dot_dir",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 control:
@@ -364,6 +453,7 @@ control:
 		{
 			name: "folder_overlaps_data_dir",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 folders:
@@ -375,6 +465,7 @@ folders:
 		{
 			name: "relay_signed_port_rejected",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 transport:
@@ -388,6 +479,7 @@ transport:
 		{
 			name: "relay_bracketed_non_ip_rejected",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 transport:
@@ -401,6 +493,7 @@ transport:
 		{
 			name: "relay_bracketed_ipv4_rejected",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 transport:
@@ -414,6 +507,7 @@ transport:
 		{
 			name: "direct_signed_port_rejected",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 transport:
@@ -425,6 +519,7 @@ transport:
 		{
 			name: "direct_bracketed_non_ip_rejected",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 transport:
@@ -437,7 +532,7 @@ transport:
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := Parse([]byte(tc.yaml))
+			_, err := ParseNode([]byte(tc.yaml))
 			if err == nil {
 				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
 			}
@@ -450,13 +545,15 @@ transport:
 
 func TestParseRelayConfig(t *testing.T) {
 	validYAML := `
-keys_dir: /var/lib/syncd-relay/keys
+kind: relay
+identity: /var/lib/syncd-relay/identity
 listen: 0.0.0.0:22067
 ext_address: relay.example.com:22067
 protocol: tcp4
-token_file: /etc/syncd-relay/token
-per_session_rate: 10MB/s
-global_rate: 100MiB/s
+token_file: /etc/syncd/relay.token
+limits:
+  per_session: 10MB/s
+  global: 100MiB/s
 network_timeout: 2m
 ping_interval: 1m
 message_timeout: 45s
@@ -465,22 +562,40 @@ message_timeout: 45s
 	if err != nil {
 		t.Fatalf("ParseRelay failed: %v", err)
 	}
-	if cfg.StrelaysrvBin != DefaultStrelaysrvBin {
-		t.Fatalf("StrelaysrvBin got %q, want %q", cfg.StrelaysrvBin, DefaultStrelaysrvBin)
+	if cfg.Kind != KindRelay {
+		t.Fatalf("Kind got %q, want %q", cfg.Kind, KindRelay)
+	}
+	if cfg.Binary != DefaultStrelaysrvBin {
+		t.Fatalf("Binary got %q, want %q", cfg.Binary, DefaultStrelaysrvBin)
 	}
 
 	// Invalid protocol rejected
-	_, err = ParseRelay([]byte("keys_dir: /var/lib/relay\nprotocol: udp\n"))
+	_, err = ParseRelay([]byte("kind: relay\nidentity: /var/lib/relay\nprotocol: udp\n"))
 	if err == nil || !strings.Contains(err.Error(), "protocol") {
 		t.Fatalf("expected protocol error, got %v", err)
 	}
 
+	// Unknown and node-only fields rejected on kind: relay
+	for _, badYAML := range []string{
+		"kind: relay\nkeys_dir: /var/lib/relay\n",
+		"kind: relay\nstrelaysrv_bin: /usr/bin/strelaysrv\n",
+		"kind: relay\nper_session_rate: 10MB/s\n",
+		"kind: relay\nglobal_rate: 50MB/s\n",
+		"kind: relay\nfolders: {}\n",
+		"kind: relay\npeers: {}\n",
+		"kind: relay\ndata_dir: /var/lib/syncd/data\n",
+	} {
+		if _, err := ParseRelay([]byte(badYAML)); err == nil {
+			t.Fatalf("expected ParseRelay to reject %q", badYAML)
+		}
+	}
+
 	// Invalid relay host:port cases (signed port, bracketed non-IPv6 host).
 	for _, badYAML := range []string{
-		"keys_dir: /var/lib/relay\nlisten: \"10.0.0.1:+22067\"\n",
-		"keys_dir: /var/lib/relay\nlisten: \"[not-an-ip]:22067\"\n",
-		"keys_dir: /var/lib/relay\nlisten: \"[10.0.0.1]:22067\"\n",
-		"keys_dir: /var/lib/relay\next_address: \"[not-an-ip]:22067\"\n",
+		"kind: relay\nidentity: /var/lib/relay\nlisten: \"10.0.0.1:+22067\"\n",
+		"kind: relay\nidentity: /var/lib/relay\nlisten: \"[not-an-ip]:22067\"\n",
+		"kind: relay\nidentity: /var/lib/relay\nlisten: \"[10.0.0.1]:22067\"\n",
+		"kind: relay\nidentity: /var/lib/relay\next_address: \"[not-an-ip]:22067\"\n",
 	} {
 		if _, err := ParseRelay([]byte(badYAML)); err == nil {
 			t.Fatalf("expected ParseRelay to reject %q", badYAML)
@@ -488,20 +603,107 @@ message_timeout: 45s
 	}
 
 	// Valid IPv6 bracketed relay listen address passes.
-	if _, err := ParseRelay([]byte("keys_dir: /var/lib/relay\nlisten: \"[::]:22067\"\n")); err != nil {
+	if _, err := ParseRelay([]byte("kind: relay\nidentity: /var/lib/relay\nlisten: \"[::]:22067\"\n")); err != nil {
 		t.Fatalf("expected valid IPv6 listen address to pass, got %v", err)
 	}
 
 	// Rate exceeding strelaysrv int/2 limit rejected
-	_, err = ParseRelay([]byte("keys_dir: /var/lib/relay\nglobal_rate: 2GB/s\n"))
+	_, err = ParseRelay([]byte("kind: relay\nidentity: /var/lib/relay\nlimits:\n  global: 2GB/s\n"))
 	if err == nil || !strings.Contains(err.Error(), "exceeds strelaysrv maximum") {
-		t.Fatalf("expected global_rate overflow error, got %v", err)
+		t.Fatalf("expected limits.global overflow error, got %v", err)
+	}
+}
+
+func TestPolymorphicParseAndKindMismatch(t *testing.T) {
+	stateRoot := filepath.Join(t.TempDir(), "state")
+	t.Setenv("STATE_DIRECTORY", stateRoot)
+
+	// Minimal all-defaults documents parse cleanly for both kinds.
+	nodeDoc, err := Parse([]byte("kind: node\n"))
+	if err != nil {
+		t.Fatalf("Parse minimal node failed: %v", err)
+	}
+	if nodeDoc.Kind != KindNode || nodeDoc.Node == nil || nodeDoc.Relay != nil {
+		t.Fatalf("unexpected minimal node document: %+v", nodeDoc)
+	}
+	if nodeDoc.IdentityDir() != filepath.Join(stateRoot, "identity") {
+		t.Fatalf("nodeDoc.IdentityDir() = %q", nodeDoc.IdentityDir())
+	}
+
+	relayDoc, err := Parse([]byte("kind: relay\n"))
+	if err != nil {
+		t.Fatalf("Parse minimal relay failed: %v", err)
+	}
+	if relayDoc.Kind != KindRelay || relayDoc.Relay == nil || relayDoc.Node != nil {
+		t.Fatalf("unexpected minimal relay document: %+v", relayDoc)
+	}
+	if relayDoc.IdentityDir() != filepath.Join(stateRoot, "identity") {
+		t.Fatalf("relayDoc.IdentityDir() = %q", relayDoc.IdentityDir())
+	}
+
+	// Kind mismatch fails fast even if the mismatched document contains unknown fields.
+	_, err = ParseNode([]byte("kind: relay\nbogus_field: true\n"))
+	var mismatch *KindMismatchError
+	if !errors.As(err, &mismatch) || mismatch.Got != KindRelay || mismatch.Expected != KindNode {
+		t.Fatalf("ParseNode on relay YAML expected KindMismatchError, got %v", err)
+	}
+
+	_, err = ParseRelay([]byte("kind: node\nbogus_field: true\n"))
+	mismatch = nil
+	if !errors.As(err, &mismatch) || mismatch.Got != KindNode || mismatch.Expected != KindRelay {
+		t.Fatalf("ParseRelay on node YAML expected KindMismatchError, got %v", err)
+	}
+
+	// LoadExpected attaches file path to KindMismatchError.
+	cfgPath := filepath.Join(t.TempDir(), "relay.yaml")
+	if err := os.WriteFile(cfgPath, []byte("kind: relay\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = LoadNode(cfgPath)
+	mismatch = nil
+	if !errors.As(err, &mismatch) || mismatch.Path != cfgPath {
+		t.Fatalf("LoadNode on relay file expected KindMismatchError with Path=%q, got %v", cfgPath, err)
+	}
+
+	// Whitespace around kind value and aliased kind value decode cleanly.
+	if _, err := Parse([]byte("kind: \"  node  \"\n")); err != nil {
+		t.Fatalf("whitespace-padded kind failed: %v", err)
+	}
+	if _, err := Parse([]byte("kind: &k relay\n")); err != nil {
+		t.Fatalf("anchored kind failed: %v", err)
+	}
+
+	// Direct Validate() on zero structs rejects missing kind.
+	if err := (NodeConfig{}).Validate(); err == nil || !strings.Contains(err.Error(), "kind is required") {
+		t.Fatalf("NodeConfig{}.Validate() expected kind error, got %v", err)
+	}
+	if err := (RelayConfig{}).Validate(); err == nil || !strings.Contains(err.Error(), "kind is required") {
+		t.Fatalf("RelayConfig{}.Validate() expected kind error, got %v", err)
+	}
+}
+
+func TestExampleConfigsParseCleanly(t *testing.T) {
+	nodeDoc, err := Load(filepath.Join("..", "..", "node.example.yaml"))
+	if err != nil {
+		t.Fatalf("Load node.example.yaml failed: %v", err)
+	}
+	if nodeDoc.Kind != KindNode || nodeDoc.Node == nil {
+		t.Fatalf("node.example.yaml parsed as unexpected kind: %+v", nodeDoc)
+	}
+
+	relayDoc, err := Load(filepath.Join("..", "..", "relay.example.yaml"))
+	if err != nil {
+		t.Fatalf("Load relay.example.yaml failed: %v", err)
+	}
+	if relayDoc.Kind != KindRelay || relayDoc.Relay == nil {
+		t.Fatalf("relay.example.yaml parsed as unexpected kind: %+v", relayDoc)
 	}
 }
 
 func TestParseYAMLAnchorsAndAliases(t *testing.T) {
 	peerID := testDeviceID("alias-peer")
 	yamlText := `
+kind: node
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
 peers:
@@ -519,7 +721,7 @@ folders:
     peers:
       - *nas_ref
 `
-	cfg, err := Parse([]byte(yamlText))
+	cfg, err := ParseNode([]byte(yamlText))
 	if err != nil {
 		t.Fatalf("Parse YAML with anchors/aliases failed: %v", err)
 	}
@@ -631,6 +833,7 @@ func TestReadSecretFileAndLoadSecrets(t *testing.T) {
 	}
 
 	yamlText := `
+kind: node
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
 transport:
@@ -651,7 +854,7 @@ folders:
       - peer: vps
         password_file: ` + passFile + `
 `
-	cfg, err := Parse([]byte(yamlText))
+	cfg, err := ParseNode([]byte(yamlText))
 	if err != nil {
 		t.Fatalf("Parse failed: %v", err)
 	}
@@ -780,12 +983,13 @@ func TestHomePathExpansionAndValidation(t *testing.T) {
 	peerID := testDeviceID("tilde-peer")
 	relayID := testDeviceID("tilde-relay")
 	yamlText := `
+kind: node
 identity: ~/.local/share/syncd/identity
 data_dir: ~/.local/share/syncd/data
 runtime_dir: ~/.cache/syncd/runtime
 control:
   socket: /tmp/syncd-test.sock
-syncthing_bin: ~/bin/syncthing
+binary: ~/bin/syncthing
 transport:
   relays:
     primary:
@@ -804,9 +1008,9 @@ folders:
       - peer: vps
         password_file: ~/.config/syncd/notes.pass
 `
-	cfg, err := Parse([]byte(yamlText))
+	cfg, err := ParseNode([]byte(yamlText))
 	if err != nil {
-		t.Fatalf("Parse with tilde paths failed: %v", err)
+		t.Fatalf("ParseNode with tilde paths failed: %v", err)
 	}
 	if cfg.Identity != filepath.Join(home, ".local/share/syncd/identity") {
 		t.Fatalf("Identity = %q", cfg.Identity)
@@ -817,8 +1021,8 @@ folders:
 	if cfg.RuntimeDir != filepath.Join(home, ".cache/syncd/runtime") {
 		t.Fatalf("RuntimeDir = %q", cfg.RuntimeDir)
 	}
-	if cfg.SyncthingBin != filepath.Join(home, "bin/syncthing") {
-		t.Fatalf("SyncthingBin = %q", cfg.SyncthingBin)
+	if cfg.Binary != filepath.Join(home, "bin/syncthing") {
+		t.Fatalf("Binary = %q", cfg.Binary)
 	}
 	if cfg.Transport.Relays["primary"].TokenFile != filepath.Join(home, ".config/syncd/relay.token") {
 		t.Fatalf("relay token_file = %q", cfg.Transport.Relays["primary"].TokenFile)
@@ -830,17 +1034,17 @@ folders:
 		t.Fatalf("folder password_file = %q", cfg.Folders["notes"].Peers[0].PasswordFile)
 	}
 
-	relayCfg, err := ParseRelay([]byte("keys_dir: ~/relay-keys\ntoken_file: ~/relay.token\nstrelaysrv_bin: ~/bin/strelaysrv\n"))
+	relayCfg, err := ParseRelay([]byte("kind: relay\nidentity: ~/relay-identity\ntoken_file: ~/relay.token\nbinary: ~/bin/strelaysrv\n"))
 	if err != nil {
 		t.Fatalf("ParseRelay with tilde paths failed: %v", err)
 	}
-	if relayCfg.KeysDir != filepath.Join(home, "relay-keys") || relayCfg.TokenFile != filepath.Join(home, "relay.token") || relayCfg.StrelaysrvBin != filepath.Join(home, "bin/strelaysrv") {
+	if relayCfg.Identity != filepath.Join(home, "relay-identity") || relayCfg.TokenFile != filepath.Join(home, "relay.token") || relayCfg.Binary != filepath.Join(home, "bin/strelaysrv") {
 		t.Fatalf("unexpected relay expanded paths: %+v", relayCfg)
 	}
 
 	// Named-user tilde prefixes (with or without slash) are explicitly rejected.
 	for _, bad := range []string{"~other/id", "~other"} {
-		if _, err := Parse([]byte("identity: " + bad + "\ndata_dir: /var/lib/syncd/data\n")); err == nil || !strings.Contains(err.Error(), "another user") {
+		if _, err := ParseNode([]byte("kind: node\nidentity: " + bad + "\ndata_dir: /var/lib/syncd/data\n")); err == nil || !strings.Contains(err.Error(), "another user") {
 			t.Fatalf("expected named-user tilde rejection for %q, got %v", bad, err)
 		}
 	}
@@ -865,13 +1069,13 @@ folders:
 	t.Setenv("HOME", home)
 
 	// Trailing slash on expanded control.socket is still rejected as directory.
-	if _, err := Parse([]byte("identity: ~/id\ndata_dir: ~/data\ncontrol:\n  socket: ~/run/\n")); err == nil || !strings.Contains(err.Error(), "not a directory") {
+	if _, err := ParseNode([]byte("kind: node\nidentity: ~/id\ndata_dir: ~/data\ncontrol:\n  socket: ~/run/\n")); err == nil || !strings.Contains(err.Error(), "not a directory") {
 		t.Fatalf("expected control.socket directory rejection, got %v", err)
 	}
 
 	// Tilde path colliding with explicit absolute path is caught by collision validation.
-	collisionYAML := "identity: ~/same\ndata_dir: " + filepath.Join(home, "same") + "\n"
-	if _, err := Parse([]byte(collisionYAML)); err == nil || !strings.Contains(err.Error(), "distinct directories") {
+	collisionYAML := "kind: node\nidentity: ~/same\ndata_dir: " + filepath.Join(home, "same") + "\n"
+	if _, err := ParseNode([]byte(collisionYAML)); err == nil || !strings.Contains(err.Error(), "distinct directories") {
 		t.Fatalf("expected identity/data_dir collision error, got %v", err)
 	}
 
@@ -885,20 +1089,20 @@ folders:
 	if maxLen := maxUnixSocketPathLen(runtime.GOOS); maxLen > 0 {
 		exactSock := "/" + strings.Repeat("a", maxLen-1)
 		overSock := "/" + strings.Repeat("a", maxLen)
-		if _, err := Parse([]byte("identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol:\n  socket: " + exactSock + "\n")); err != nil {
+		if _, err := ParseNode([]byte("kind: node\nidentity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol:\n  socket: " + exactSock + "\n")); err != nil {
 			t.Fatalf("expected socket at boundary (len=%d) to pass, got %v", len(exactSock), err)
 		}
-		if _, err := Parse([]byte("identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol:\n  socket: " + overSock + "\n")); err == nil || !strings.Contains(err.Error(), "Unix socket path limit") {
+		if _, err := ParseNode([]byte("kind: node\nidentity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol:\n  socket: " + overSock + "\n")); err == nil || !strings.Contains(err.Error(), "Unix socket path limit") {
 			t.Fatalf("expected Unix socket path limit error for len=%d, got %v", len(overSock), err)
 		}
 	}
 
 	// Unset HOME does not break configs that use explicit absolute paths, but rejects ~ paths.
 	t.Setenv("HOME", "")
-	if _, err := Parse([]byte("identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\n")); err != nil {
+	if _, err := ParseNode([]byte("kind: node\nidentity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\n")); err != nil {
 		t.Fatalf("absolute-path config should not require HOME: %v", err)
 	}
-	if _, err := Parse([]byte("identity: ~/id\ndata_dir: /var/lib/syncd/data\n")); err == nil || !strings.Contains(err.Error(), "cannot determine home directory") {
+	if _, err := ParseNode([]byte("kind: node\nidentity: ~/id\ndata_dir: /var/lib/syncd/data\n")); err == nil || !strings.Contains(err.Error(), "cannot determine home directory") {
 		t.Fatalf("expected missing HOME error for tilde path, got %v", err)
 	}
 }
@@ -1003,64 +1207,64 @@ func TestDefaultStateDirsResolution(t *testing.T) {
 			name:    "systemd_relay_state_dir",
 			systemd: "/var/lib/syncd-relay/primary",
 			goos:    "linux",
-			want:    "/var/lib/syncd-relay/primary/keys",
+			want:    "/var/lib/syncd-relay/primary/identity",
 		},
 		{
-			name:   "linux_root_relay_keys",
+			name:   "linux_root_relay_identity",
 			goos:   "linux",
 			isRoot: true,
-			want:   "/var/lib/syncd-relay/keys",
+			want:   "/var/lib/syncd-relay/identity",
 		},
 		{
-			name: "linux_user_relay_keys_disjoint",
+			name: "linux_user_relay_identity_disjoint",
 			home: "/home/alice",
 			goos: "linux",
-			want: "/home/alice/.local/share/syncd/relay-keys",
+			want: "/home/alice/.local/share/syncd/relay-identity",
 		},
 		{
-			name:    "macos_user_relay_keys",
+			name:    "macos_user_relay_identity",
 			userCfg: "/Users/alice/Library/Application Support",
 			home:    "/Users/alice",
 			goos:    "darwin",
-			want:    "/Users/alice/Library/Application Support/syncd/relay-keys",
+			want:    "/Users/alice/Library/Application Support/syncd/relay-identity",
 		},
 	}
 
 	for _, tc := range relayCases {
 		t.Run("relay_"+tc.name, func(t *testing.T) {
-			got, err := resolveRelayKeysDir(tc.systemd, tc.xdgData, tc.userCfg, tc.home, tc.goos, tc.isRoot)
+			got, err := resolveRelayIdentityDir(tc.systemd, tc.xdgData, tc.userCfg, tc.home, tc.goos, tc.isRoot)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 			if got != tc.want {
-				t.Fatalf("resolveRelayKeysDir() = %q, want %q", got, tc.want)
+				t.Fatalf("resolveRelayIdentityDir() = %q, want %q", got, tc.want)
 			}
 		})
 	}
 
-	// Minimal YAML omitting identity/data_dir and keys_dir populates defaults cleanly.
+	// Minimal YAML omitting identity/data_dir populates defaults cleanly.
 	stateRoot := filepath.Join(t.TempDir(), "state")
 	t.Setenv("STATE_DIRECTORY", stateRoot)
 
-	cfg, err := Parse([]byte("name: laptop\n"))
+	cfg, err := ParseNode([]byte("kind: node\nname: laptop\n"))
 	if err != nil {
-		t.Fatalf("Parse minimal YAML with defaults failed: %v", err)
+		t.Fatalf("ParseNode minimal YAML with defaults failed: %v", err)
 	}
 	if cfg.Identity != filepath.Join(stateRoot, "identity") || cfg.DataDir != filepath.Join(stateRoot, "data") {
 		t.Fatalf("unexpected default node dirs: identity=%q data_dir=%q", cfg.Identity, cfg.DataDir)
 	}
 
 	// Explicit identity colliding with defaulted data_dir is still caught.
-	if _, err := Parse([]byte("identity: " + filepath.Join(stateRoot, "data") + "\n")); err == nil || !strings.Contains(err.Error(), "distinct directories") {
+	if _, err := ParseNode([]byte("kind: node\nidentity: " + filepath.Join(stateRoot, "data") + "\n")); err == nil || !strings.Contains(err.Error(), "distinct directories") {
 		t.Fatalf("expected identity/default data_dir collision error, got %v", err)
 	}
 
-	relayCfg, err := ParseRelay([]byte("listen: :22067\n"))
+	relayCfg, err := ParseRelay([]byte("kind: relay\nlisten: :22067\n"))
 	if err != nil {
 		t.Fatalf("ParseRelay minimal YAML with defaults failed: %v", err)
 	}
-	if relayCfg.KeysDir != filepath.Join(stateRoot, "keys") {
-		t.Fatalf("unexpected default relay keys_dir: %q", relayCfg.KeysDir)
+	if relayCfg.Identity != filepath.Join(stateRoot, "identity") {
+		t.Fatalf("unexpected default relay identity: %q", relayCfg.Identity)
 	}
 }
 
@@ -1137,11 +1341,11 @@ func TestControlConfigResolution(t *testing.T) {
 	// Omitted, null, and enabled: false all disable the control socket without requiring HOME.
 	t.Setenv("HOME", "")
 	for _, disabledYAML := range []string{
-		"identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\n",
-		"identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol: null\n",
-		"identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol:\n  enabled: false\n",
+		"kind: node\nidentity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\n",
+		"kind: node\nidentity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol: null\n",
+		"kind: node\nidentity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol:\n  enabled: false\n",
 	} {
-		cfg, err := Parse([]byte(disabledYAML))
+		cfg, err := ParseNode([]byte(disabledYAML))
 		if err != nil {
 			t.Fatalf("disabled control YAML failed: %v\n%s", err, disabledYAML)
 		}
@@ -1155,13 +1359,13 @@ func TestControlConfigResolution(t *testing.T) {
 		t.Setenv("RUNTIME_DIRECTORY", "/run/syncd/ignored-instance")
 		t.Setenv("XDG_RUNTIME_DIR", "/run/user/5000")
 		for _, enabledDefaultYAML := range []string{
-			"identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol: {}\n",
-			"identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol:\n  enabled: true\n",
-			"identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol:\n  socket: null\n",
+			"kind: node\nidentity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol: {}\n",
+			"kind: node\nidentity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol:\n  enabled: true\n",
+			"kind: node\nidentity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol:\n  socket: null\n",
 		} {
-			cfg, err := Parse([]byte(enabledDefaultYAML))
+			cfg, err := ParseNode([]byte(enabledDefaultYAML))
 			if err != nil {
-				t.Fatalf("Parse default control socket failed: %v\n%s", err, enabledDefaultYAML)
+				t.Fatalf("ParseNode default control socket failed: %v\n%s", err, enabledDefaultYAML)
 			}
 			if cfg.ControlSocketPath() != "/run/user/5000/syncd/api.sock" {
 				t.Fatalf("ControlSocketPath = %q, want /run/user/5000/syncd/api.sock", cfg.ControlSocketPath())
@@ -1170,18 +1374,18 @@ func TestControlConfigResolution(t *testing.T) {
 
 		if maxUnixSocketPathLen(runtime.GOOS) > 0 {
 			t.Setenv("XDG_RUNTIME_DIR", "/"+strings.Repeat("x", 110))
-			if _, err := Parse([]byte("identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol:\n  enabled: true\n")); err == nil || !strings.Contains(err.Error(), "Unix socket path limit") {
+			if _, err := ParseNode([]byte("kind: node\nidentity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol:\n  enabled: true\n")); err == nil || !strings.Contains(err.Error(), "Unix socket path limit") {
 				t.Fatalf("expected Unix socket path limit error for overlong default socket, got %v", err)
 			}
 		}
 	}
 
 	// Contradictory enabled: false + socket, magic strings, and relative paths are rejected.
-	if _, err := Parse([]byte("identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol:\n  enabled: false\n  socket: /run/syncd/api.sock\n")); err == nil || !strings.Contains(err.Error(), "must not be set when control.enabled is false") {
+	if _, err := ParseNode([]byte("kind: node\nidentity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol:\n  enabled: false\n  socket: /run/syncd/api.sock\n")); err == nil || !strings.Contains(err.Error(), "must not be set when control.enabled is false") {
 		t.Fatalf("expected contradictory control.enabled=false + socket error, got %v", err)
 	}
 	for _, bad := range []string{"auto", "none", "relative.sock"} {
-		if _, err := Parse([]byte("identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol:\n  socket: " + bad + "\n")); err == nil {
+		if _, err := ParseNode([]byte("kind: node\nidentity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\ncontrol:\n  socket: " + bad + "\n")); err == nil {
 			t.Fatalf("expected error for control.socket: %s", bad)
 		}
 	}
@@ -1192,6 +1396,7 @@ func TestFolderVersioningValidation(t *testing.T) {
 	t.Setenv("HOME", home)
 
 	validYAML := `
+kind: node
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 folders:
@@ -1218,9 +1423,9 @@ folders:
       max_age_days: 0
       cleanup_interval: 0
 `
-	cfg, err := Parse([]byte(validYAML))
+	cfg, err := ParseNode([]byte(validYAML))
 	if err != nil {
-		t.Fatalf("Parse valid versioning configs failed: %v", err)
+		t.Fatalf("ParseNode valid versioning configs failed: %v", err)
 	}
 	if cfg.Folders["simple"].Versioning.Path != filepath.Join(home, "versions/simple") {
 		t.Fatalf("versioning.path did not expand tilde: %q", cfg.Folders["simple"].Versioning.Path)
@@ -1234,6 +1439,7 @@ folders:
 		{
 			name: "receive_encrypted_disallows_versioning",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 folders:
@@ -1248,6 +1454,7 @@ folders:
 		{
 			name: "send_disallows_versioning",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 folders:
@@ -1262,6 +1469,7 @@ folders:
 		{
 			name: "unsupported_versioning_type",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 folders:
@@ -1275,6 +1483,7 @@ folders:
 		{
 			name: "keep_rejected_for_trashcan",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 folders:
@@ -1289,6 +1498,7 @@ folders:
 		{
 			name: "cleanout_days_rejected_for_staggered",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 folders:
@@ -1303,6 +1513,7 @@ folders:
 		{
 			name: "max_age_days_rejected_for_simple",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 folders:
@@ -1317,6 +1528,7 @@ folders:
 		{
 			name: "simple_keep_zero_rejected",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 folders:
@@ -1331,6 +1543,7 @@ folders:
 		{
 			name: "negative_cleanout_days_rejected",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 folders:
@@ -1345,6 +1558,7 @@ folders:
 		{
 			name: "negative_max_age_days_rejected",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 folders:
@@ -1359,6 +1573,7 @@ folders:
 		{
 			name: "subsecond_cleanup_interval_rejected",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 folders:
@@ -1373,6 +1588,7 @@ folders:
 		{
 			name: "cleanup_interval_over_365d_rejected",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 folders:
@@ -1387,6 +1603,7 @@ folders:
 		{
 			name: "relative_versioning_path_rejected",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 folders:
@@ -1401,6 +1618,7 @@ folders:
 		{
 			name: "versioning_path_equals_folder_root_rejected",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 folders:
@@ -1415,6 +1633,7 @@ folders:
 		{
 			name: "versioning_path_equals_other_folder_path_rejected",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 folders:
@@ -1431,6 +1650,7 @@ folders:
 		{
 			name: "duplicate_versioning_paths_across_folders_rejected",
 			yaml: `
+kind: node
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 folders:
@@ -1451,7 +1671,7 @@ folders:
 
 	for _, tc := range invalidCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := Parse([]byte(tc.yaml)); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			if _, err := ParseNode([]byte(tc.yaml)); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
 			}
 		})
@@ -1460,6 +1680,7 @@ folders:
 	// password_file: null in structured folder peer entries decodes cleanly as unset.
 	peerID := testDeviceID("null-pass-peer")
 	nullPassYAML := `
+kind: node
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 peers:
@@ -1472,7 +1693,7 @@ folders:
       - peer: nas
         password_file: null
 `
-	if cfg, err := Parse([]byte(nullPassYAML)); err != nil || cfg.Folders["notes"].Peers[0].PasswordFile != "" {
+	if cfg, err := ParseNode([]byte(nullPassYAML)); err != nil || cfg.Folders["notes"].Peers[0].PasswordFile != "" {
 		t.Fatalf("expected password_file: null to parse as empty, got (%+v, %v)", cfg.Folders["notes"].Peers, err)
 	}
 
@@ -1488,8 +1709,8 @@ folders:
 		{"ignore_patterns", "ignore:\n      - '*.tmp'", "ignore"},
 	} {
 		t.Run("receive_encrypted_"+tc.name, func(t *testing.T) {
-			y := "identity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\nfolders:\n  vault:\n    path: /srv/vault\n    mode: receive_encrypted\n    " + tc.snippet + "\n"
-			if _, err := Parse([]byte(y)); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			y := "kind: node\nidentity: /var/lib/syncd/id\ndata_dir: /var/lib/syncd/data\nfolders:\n  vault:\n    path: /srv/vault\n    mode: receive_encrypted\n    " + tc.snippet + "\n"
+			if _, err := ParseNode([]byte(y)); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
 			}
 		})

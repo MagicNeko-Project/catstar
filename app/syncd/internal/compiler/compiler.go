@@ -33,8 +33,8 @@ type Options struct {
 	RedactSecrets bool
 }
 
-// Render compiles a validated declarative Config into a hardened Syncthing config.xml.
-func Render(cfg config.Config, opts Options) ([]byte, error) {
+// Render compiles a validated declarative NodeConfig into a hardened Syncthing config.xml.
+func Render(cfg config.NodeConfig, opts Options) ([]byte, error) {
 	if opts.LocalDeviceID.IsZero() {
 		return nil, errors.New("local device ID is required")
 	}
@@ -131,7 +131,7 @@ func compileRelayURIs(relays map[string]config.RelayTarget, tokens map[string]st
 }
 
 func buildDevices(
-	cfg config.Config,
+	cfg config.NodeConfig,
 	localID identity.DeviceID,
 	localName string,
 	peerIDs map[string]identity.DeviceID,
@@ -210,7 +210,7 @@ func buildDevices(
 }
 
 func buildFolders(
-	cfg config.Config,
+	cfg config.NodeConfig,
 	localID identity.DeviceID,
 	peerIDs map[string]identity.DeviceID,
 	folderPasswords map[string]map[string]string,
@@ -359,7 +359,7 @@ func buildGUI(controlSocket string) xmlGUI {
 	}
 }
 
-func buildOptions(cfg config.Config, relayURIs map[string]string) (xmlOptions, error) {
+func buildOptions(cfg config.NodeConfig, relayURIs map[string]string) (xmlOptions, error) {
 	listenAddrs := make([]string, 0, len(cfg.Transport.Listen)+len(relayURIs))
 	for _, addr := range cfg.Transport.Listen {
 		listenAddrs = append(listenAddrs, strings.TrimSpace(addr))

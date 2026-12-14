@@ -61,7 +61,8 @@ func TestPrepareRuntimeMountSafetyAndIdempotentStignore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cfg, err := config.Parse([]byte(`
+	cfg, err := config.ParseNode([]byte(`
+kind: node
 identity: ` + identDir + `
 data_dir: ` + dataDir + `
 runtime_dir: ` + runtimeDir + `
@@ -184,7 +185,8 @@ func TestPrepareRuntimeRejectsRuntimeEqualIdentity(t *testing.T) {
 	if _, _, err := identity.EnsureIdentity(dir, identity.DefaultNodeCommonName); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := config.Parse([]byte(`
+	cfg, err := config.ParseNode([]byte(`
+kind: node
 identity: ` + dir + `
 data_dir: ` + dataDir + `
 `))
@@ -223,7 +225,8 @@ func TestInitFoldersCreatesMarkersAndStignore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cfg, err := config.Parse([]byte(`
+	cfg, err := config.ParseNode([]byte(`
+kind: node
 identity: ` + filepath.Join(base, "id") + `
 data_dir: ` + filepath.Join(base, "data") + `
 folders:
@@ -272,10 +275,11 @@ func TestBuildSyncthingExecAndRelayExec(t *testing.T) {
 	fakeSyncthing := createStubExecutable(t, binDir, "syncthing")
 	fakeRelay := createStubExecutable(t, binDir, "strelaysrv")
 
-	cfg, err := config.Parse([]byte(`
+	cfg, err := config.ParseNode([]byte(`
+kind: node
 identity: ` + filepath.Join(base, "id") + `
 data_dir: ` + filepath.Join(base, "data") + `
-syncthing_bin: ` + fakeSyncthing + `
+binary: ` + fakeSyncthing + `
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -337,22 +341,24 @@ syncthing_bin: ` + fakeSyncthing + `
 		}
 	}
 
-	// Missing relay keys error must recommend the real `--relay` flag (not nonexistent `--cn`).
+	// Missing relay identity error must recommend `syncd init --kind relay --dir`.
 	missingRelayCfg, err := config.ParseRelay([]byte(`
-keys_dir: ` + filepath.Join(base, "missing-relay-keys") + `
-strelaysrv_bin: ` + fakeRelay + `
+kind: relay
+identity: ` + filepath.Join(base, "missing-relay-identity") + `
+binary: ` + fakeRelay + `
 `))
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = BuildRelayExec(missingRelayCfg, []string{"PATH=/usr/bin"})
-	if err == nil || !strings.Contains(err.Error(), "syncd init --relay --dir") || strings.Contains(err.Error(), "--cn") {
-		t.Fatalf("unexpected missing relay keys error: %v", err)
+	_, _, err = BuildRelayExec(missingRelayCfg, []string{"PATH=/usr/bin"})
+	if err == nil || !strings.Contains(err.Error(), "syncd init --kind relay --dir") || strings.Contains(err.Error(), "--cn") || strings.Contains(err.Error(), "--relay") {
+		t.Fatalf("unexpected missing relay identity error: %v", err)
 	}
 
 	// Relay exec verification
-	relayKeys := filepath.Join(base, "relay-keys")
-	if _, _, err := identity.EnsureIdentity(relayKeys, identity.RelayCommonName); err != nil {
+	relayIdentityDir := filepath.Join(base, "relay-identity")
+	wantRelayID, _, err := identity.EnsureIdentity(relayIdentityDir, identity.RelayCommonName)
+	if err != nil {
 		t.Fatal(err)
 	}
 	tokenFile := filepath.Join(base, "relay.token")
@@ -360,23 +366,29 @@ strelaysrv_bin: ` + fakeRelay + `
 		t.Fatal(err)
 	}
 	relayCfg, err := config.ParseRelay([]byte(`
-keys_dir: ` + relayKeys + `
+kind: relay
+identity: ` + relayIdentityDir + `
 listen: 0.0.0.0:22067
 ext_address: relay.example.com:22067
 protocol: tcp4
 token_file: ` + tokenFile + `
-per_session_rate: 10MB/s
-global_rate: 50MB/s
-strelaysrv_bin: ` + fakeRelay + `
+limits:
+  per_session: 10MB/s
+  global: 50MB/s
+binary: ` + fakeRelay + `
 `))
 	if err != nil {
 		t.Fatal(err)
 	}
-	relaySpec, err := BuildRelayExec(relayCfg, []string{"PATH=/usr/bin"})
+	relaySpec, gotRelayID, err := BuildRelayExec(relayCfg, []string{"PATH=/usr/bin"})
 	if err != nil {
 		t.Fatalf("BuildRelayExec: %v", err)
 	}
+	if gotRelayID != wantRelayID {
+		t.Fatalf("BuildRelayExec relay ID = %s, want %s", gotRelayID, wantRelayID)
+	}
 	for _, mustHave := range []string{
+		"-keys=" + relayIdentityDir,
 		"-pools=",
 		"-status-srv=",
 		"-nat=false",
@@ -415,7 +427,8 @@ func TestPlanRuntimeHasZeroSideEffects(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cfg, err := config.Parse([]byte(`
+	cfg, err := config.ParseNode([]byte(`
+kind: node
 identity: ` + identDir + `
 data_dir: ` + dataDir + `
 runtime_dir: ` + runtimeDir + `

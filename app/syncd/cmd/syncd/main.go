@@ -26,10 +26,9 @@ import (
 )
 
 const (
-	defaultNodeConfigPath  = config.DefaultConfigDir + "/config.yaml"
-	defaultRelayConfigPath = config.DefaultConfigDir + "/relay.yaml"
-	envNodeConfigPath      = config.AppEnvPrefix + "_CONFIG"
-	envRelayConfigPath     = config.AppEnvPrefix + "_RELAY_CONFIG"
+	defaultConfigFilename = "config.yaml"
+	defaultConfigPath     = config.DefaultConfigDir + "/" + defaultConfigFilename
+	envConfigPath         = config.AppEnvPrefix + "_CONFIG"
 )
 
 var (
@@ -83,19 +82,15 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 	case "init":
 		return cmdInit(args[1:], stdout, stderr)
 	case "id":
-		return cmdID(args[1:], false, stdout, stderr)
-	case "relay-id":
-		return cmdID(args[1:], true, stdout, stderr)
+		return cmdID(args[1:], stdout, stderr)
 	case "validate":
 		return cmdValidate(args[1:], stdout, stderr)
+	case "run":
+		return cmdRun(args[1:], stdout, stderr)
 	case "render":
 		return cmdRender(args[1:], stdout, stderr)
 	case "init-folders":
 		return cmdInitFolders(args[1:], stdout, stderr)
-	case "run":
-		return cmdRun(args[1:], stdout, stderr)
-	case "relay":
-		return cmdRelay(args[1:], stdout, stderr)
 	case "status":
 		return cmdStatus(args[1:], stdout, stderr)
 	case "peers":
@@ -121,19 +116,21 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 func printUsage(w io.Writer) {
 	fmt.Fprintf(w, `Usage: %s <subcommand> [flags]
 
-Subcommands:
+Core Commands (node or relay, dispatched by YAML kind):
   init           Generate persistent ECDSA P-384 cert.pem/key.pem (if absent) and print Device ID
-  id             Print local node Device ID from identity/cert.pem
-  relay-id       Print relay Device ID from relay keys_dir/cert.pem
+  id             Print Device ID from identity/cert.pem
   validate       Strictly parse and validate a YAML configuration and its secret files
+  run            Run the configured service (syncthing serve or private strelaysrv) via execve
+
+Node Commands (kind: node):
   render         Compile and print hardened Syncthing config.xml (secrets redacted by default)
   init-folders   Explicitly create missing folder directories and .stfolder markers
-  run            Compile ephemeral runtime config, sync .stignore, and exec syncthing serve
-  relay          Exec private strelaysrv with public pools, status server, and NAT disabled
   status         Inspect live node and folder status via control socket
   peers          Inspect peer connection status via control socket
   conflicts      Scan mounted folders for Syncthing conflict copies
   rescan         Trigger a folder rescan via control socket
+
+Other:
   version        Print version and build metadata
 `, config.AppName)
 }
@@ -142,12 +139,12 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 	var (
 		configPath string
 		dirFlag    string
-		isRelay    bool
+		kindFlag   string
 	)
 	fs := pflag.NewFlagSet("init", pflag.ContinueOnError)
 	fs.StringVarP(&configPath, "config", "c", "", "Path to YAML configuration file")
 	fs.StringVar(&dirFlag, "dir", "", "Identity directory path (overrides --config)")
-	fs.BoolVar(&isRelay, "relay", false, "Initialize a relay identity (CN=strelaysrv; reads relay YAML when --dir is unset)")
+	fs.StringVar(&kindFlag, "kind", "", "Expected or bootstrap kind (node or relay; defaults to node when --dir is set or no config exists)")
 	if code, ok := parseSubcommandFlags(fs, args, stdout, stderr); !ok {
 		return code
 	}
@@ -156,43 +153,36 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	commonName := identity.DefaultNodeCommonName
-	if isRelay {
-		commonName = identity.RelayCommonName
-	}
-
-	targetDir, errCode, err := resolveIdentityDir(dirFlag, configPath, isRelay)
+	targetDir, kind, errCode, err := resolveIdentityTarget(dirFlag, configPath, kindFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "%v\n", err)
 		return errCode
 	}
 
-	id, created, err := identity.EnsureIdentity(targetDir, commonName)
+	id, created, err := identity.EnsureIdentity(targetDir, commonNameForKind(kind))
 	if err != nil {
 		fmt.Fprintf(stderr, "initialize identity: %v\n", err)
 		return 1
 	}
 	if created {
-		fmt.Fprintf(stderr, "generated identity in %s\n", targetDir)
+		fmt.Fprintf(stderr, "generated %s identity in %s\n", kind, targetDir)
 	} else {
-		fmt.Fprintf(stderr, "using existing identity in %s\n", targetDir)
+		fmt.Fprintf(stderr, "using existing %s identity in %s\n", kind, targetDir)
 	}
 	fmt.Fprintln(stdout, id.String())
 	return 0
 }
 
-func cmdID(args []string, isRelay bool, stdout, stderr io.Writer) int {
-	name := "id"
-	if isRelay {
-		name = "relay-id"
-	}
+func cmdID(args []string, stdout, stderr io.Writer) int {
 	var (
 		configPath string
 		dirFlag    string
+		kindFlag   string
 	)
-	fs := pflag.NewFlagSet(name, pflag.ContinueOnError)
+	fs := pflag.NewFlagSet("id", pflag.ContinueOnError)
 	fs.StringVarP(&configPath, "config", "c", "", "Path to YAML configuration file")
 	fs.StringVar(&dirFlag, "dir", "", "Identity directory path (overrides --config)")
+	fs.StringVar(&kindFlag, "kind", "", "Expected or default kind (node or relay)")
 	if code, ok := parseSubcommandFlags(fs, args, stdout, stderr); !ok {
 		return code
 	}
@@ -201,7 +191,7 @@ func cmdID(args []string, isRelay bool, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	targetDir, errCode, err := resolveIdentityDir(dirFlag, configPath, isRelay)
+	targetDir, _, errCode, err := resolveIdentityTarget(dirFlag, configPath, kindFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "%v\n", err)
 		return errCode
@@ -219,12 +209,12 @@ func cmdID(args []string, isRelay bool, stdout, stderr io.Writer) int {
 func cmdValidate(args []string, stdout, stderr io.Writer) int {
 	var (
 		configPath  string
-		isRelay     bool
+		kindFlag    string
 		skipSecrets bool
 	)
 	fs := pflag.NewFlagSet("validate", pflag.ContinueOnError)
 	fs.StringVarP(&configPath, "config", "c", "", "Path to YAML configuration file")
-	fs.BoolVar(&isRelay, "relay", false, "Validate a relay YAML configuration")
+	fs.StringVar(&kindFlag, "kind", "", "Require configuration kind (node or relay)")
 	fs.BoolVar(&skipSecrets, "skip-secrets", false, "Skip checking secret file readability on disk")
 	if code, ok := parseSubcommandFlags(fs, args, stdout, stderr); !ok {
 		return code
@@ -234,59 +224,74 @@ func cmdValidate(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	resolvedCfg, err := resolveConfigPath(configPath, isRelay)
+	expectedKind, err := parseOptionalKindFlag(kindFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "invalid --kind: %v\n", err)
+		return 2
+	}
+
+	resolvedCfg, err := resolveConfigPath(configPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "resolve config path: %v\n", err)
 		return 2
 	}
 
-	if isRelay {
-		cfg, err := config.LoadRelay(resolvedCfg)
-		if err != nil {
-			fmt.Fprintf(stderr, "relay configuration invalid: %v\n", err)
-			return 1
-		}
-		if !skipSecrets && cfg.TokenFile != "" {
-			if _, err := config.ReadSecretFile(cfg.TokenFile); err != nil {
-				fmt.Fprintf(stderr, "relay configuration invalid: token_file: %v\n", err)
-				return 1
-			}
-		}
-		fmt.Fprintf(stdout, "Relay configuration valid: listen=%s protocol=%s keys=%s\n", cfg.Listen, cfg.Protocol, cfg.KeysDir)
-		return 0
-	}
-
-	cfg, err := config.Load(resolvedCfg)
+	doc, err := config.LoadExpected(resolvedCfg, expectedKind)
 	if err != nil {
 		fmt.Fprintf(stderr, "configuration invalid: %v\n", err)
 		return 1
 	}
-	if !skipSecrets {
-		if _, err := cfg.LoadSecrets(); err != nil {
-			fmt.Fprintf(stderr, "configuration invalid: %v\n", err)
-			return 1
-		}
-	}
 
-	// If local cert.pem already exists, verify it is valid and no peer duplicates local identity.
-	certPath := filepath.Join(cfg.Identity, identity.CertFilename)
-	localID, certErr := identity.LoadDeviceIDFromCert(certPath)
-	if certErr != nil && !errors.Is(certErr, os.ErrNotExist) {
-		fmt.Fprintf(stderr, "configuration invalid: local identity certificate: %v\n", certErr)
-		return 1
-	}
-	if certErr == nil {
-		for name, peer := range cfg.Peers {
-			if peerID, pErr := identity.ParseDeviceID(peer.ID); pErr == nil && peerID == localID {
-				fmt.Fprintf(stderr, "configuration invalid: peers.%s.id matches local identity (%s)\n", name, localID)
+	switch doc.Kind {
+	case config.KindRelay:
+		cfg := *doc.Relay
+		if !skipSecrets && cfg.TokenFile != "" {
+			if _, err := config.ReadSecretFile(cfg.TokenFile); err != nil {
+				fmt.Fprintf(stderr, "configuration invalid: token_file: %v\n", err)
 				return 1
 			}
 		}
-	}
+		certPath := filepath.Join(cfg.Identity, identity.CertFilename)
+		if _, certErr := identity.LoadDeviceIDFromCert(certPath); certErr != nil && !errors.Is(certErr, os.ErrNotExist) {
+			fmt.Fprintf(stderr, "configuration invalid: relay identity certificate: %v\n", certErr)
+			return 1
+		}
+		fmt.Fprintf(stdout, "Configuration valid (relay): listen=%s protocol=%s identity=%s\n", cfg.Listen, cfg.Protocol, cfg.Identity)
+		return 0
 
-	fmt.Fprintf(stdout, "Configuration valid: %d listener(s), %d relay(s), %d peer(s), %d folder(s)\n",
-		len(cfg.Transport.Listen), len(cfg.Transport.Relays), len(cfg.Peers), len(cfg.Folders))
-	return 0
+	case config.KindNode:
+		cfg := *doc.Node
+		if !skipSecrets {
+			if _, err := cfg.LoadSecrets(); err != nil {
+				fmt.Fprintf(stderr, "configuration invalid: %v\n", err)
+				return 1
+			}
+		}
+
+		// If local cert.pem already exists, verify it is valid and no peer duplicates local identity.
+		certPath := filepath.Join(cfg.Identity, identity.CertFilename)
+		localID, certErr := identity.LoadDeviceIDFromCert(certPath)
+		if certErr != nil && !errors.Is(certErr, os.ErrNotExist) {
+			fmt.Fprintf(stderr, "configuration invalid: local identity certificate: %v\n", certErr)
+			return 1
+		}
+		if certErr == nil {
+			for name, peer := range cfg.Peers {
+				if peerID, pErr := identity.ParseDeviceID(peer.ID); pErr == nil && peerID == localID {
+					fmt.Fprintf(stderr, "configuration invalid: peers.%s.id matches local identity (%s)\n", name, localID)
+					return 1
+				}
+			}
+		}
+
+		fmt.Fprintf(stdout, "Configuration valid (node): %d listener(s), %d relay(s), %d peer(s), %d folder(s)\n",
+			len(cfg.Transport.Listen), len(cfg.Transport.Relays), len(cfg.Peers), len(cfg.Folders))
+		return 0
+
+	default:
+		fmt.Fprintf(stderr, "configuration invalid: unsupported kind %q\n", doc.Kind)
+		return 1
+	}
 }
 
 func cmdRender(args []string, stdout, stderr io.Writer) int {
@@ -305,15 +310,15 @@ func cmdRender(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	resolvedCfg, err := resolveConfigPath(configPath, false)
+	resolvedCfg, err := resolveConfigPath(configPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "resolve config path: %v\n", err)
 		return 2
 	}
 
-	cfg, err := config.Load(resolvedCfg)
+	cfg, err := loadNodeConfig(resolvedCfg, "render")
 	if err != nil {
-		fmt.Fprintf(stderr, "load config: %v\n", err)
+		fmt.Fprintf(stderr, "%v\n", err)
 		return 1
 	}
 
@@ -364,15 +369,15 @@ func cmdInitFolders(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	resolvedCfg, err := resolveConfigPath(configPath, false)
+	resolvedCfg, err := resolveConfigPath(configPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "resolve config path: %v\n", err)
 		return 2
 	}
 
-	cfg, err := config.Load(resolvedCfg)
+	cfg, err := loadNodeConfig(resolvedCfg, "init-folders")
 	if err != nil {
-		fmt.Fprintf(stderr, "load config: %v\n", err)
+		fmt.Fprintf(stderr, "%v\n", err)
 		return 1
 	}
 
@@ -408,11 +413,13 @@ func cmdInitFolders(args []string, stdout, stderr io.Writer) int {
 func cmdRun(args []string, stdout, stderr io.Writer) int {
 	var (
 		configPath string
+		kindFlag   string
 		dryRun     bool
 	)
 	fs := pflag.NewFlagSet("run", pflag.ContinueOnError)
-	fs.StringVarP(&configPath, "config", "c", "", "Path to node YAML configuration file")
-	fs.BoolVar(&dryRun, "dry-run", false, "Validate config and print exec command without writing files or starting syncthing")
+	fs.StringVarP(&configPath, "config", "c", "", "Path to YAML configuration file")
+	fs.StringVar(&kindFlag, "kind", "", "Require configuration kind before launching (node or relay)")
+	fs.BoolVar(&dryRun, "dry-run", false, "Validate config and print redacted exec command without writing files or launching")
 	if code, ok := parseSubcommandFlags(fs, args, stdout, stderr); !ok {
 		return code
 	}
@@ -421,18 +428,36 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	resolvedCfg, err := resolveConfigPath(configPath, false)
+	expectedKind, err := parseOptionalKindFlag(kindFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "invalid --kind: %v\n", err)
+		return 2
+	}
+
+	resolvedCfg, err := resolveConfigPath(configPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "resolve config path: %v\n", err)
 		return 2
 	}
 
-	cfg, err := config.Load(resolvedCfg)
+	doc, err := config.LoadExpected(resolvedCfg, expectedKind)
 	if err != nil {
 		fmt.Fprintf(stderr, "load config: %v\n", err)
 		return 1
 	}
 
+	switch doc.Kind {
+	case config.KindNode:
+		return runNode(*doc.Node, dryRun, stdout, stderr)
+	case config.KindRelay:
+		return runRelay(*doc.Relay, dryRun, stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "load config: unsupported kind %q\n", doc.Kind)
+		return 1
+	}
+}
+
+func runNode(cfg config.NodeConfig, dryRun bool, stdout, stderr io.Writer) int {
 	runtimeDir := config.ResolveRuntimeDir(cfg.RuntimeDir, os.Getenv("RUNTIME_DIRECTORY"))
 
 	if dryRun {
@@ -446,6 +471,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "build syncthing command: %v\n", err)
 			return 1
 		}
+		fmt.Fprintf(stdout, "Kind:        %s\n", config.KindNode)
 		fmt.Fprintf(stdout, "Device ID:   %s\n", planned.LocalDeviceID)
 		fmt.Fprintf(stdout, "Runtime Dir: %s\n", planned.RuntimeDir)
 		fmt.Fprintf(stdout, "Config XML:  %s\n", planned.ConfigXMLPath)
@@ -487,35 +513,8 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func cmdRelay(args []string, stdout, stderr io.Writer) int {
-	var (
-		configPath string
-		dryRun     bool
-	)
-	fs := pflag.NewFlagSet("relay", pflag.ContinueOnError)
-	fs.StringVarP(&configPath, "config", "c", "", "Path to relay YAML configuration file")
-	fs.BoolVar(&dryRun, "dry-run", false, "Verify relay keys and print redacted exec command without starting strelaysrv")
-	if code, ok := parseSubcommandFlags(fs, args, stdout, stderr); !ok {
-		return code
-	}
-	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "unexpected positional arguments: %v\n", fs.Args())
-		return 2
-	}
-
-	resolvedCfg, err := resolveConfigPath(configPath, true)
-	if err != nil {
-		fmt.Fprintf(stderr, "resolve relay config path: %v\n", err)
-		return 2
-	}
-
-	cfg, err := config.LoadRelay(resolvedCfg)
-	if err != nil {
-		fmt.Fprintf(stderr, "load relay config: %v\n", err)
-		return 1
-	}
-
-	spec, err := runtime.BuildRelayExec(cfg, os.Environ())
+func runRelay(cfg config.RelayConfig, dryRun bool, stdout, stderr io.Writer) int {
+	spec, relayID, err := runtime.BuildRelayExec(cfg, os.Environ())
 	if err != nil {
 		fmt.Fprintf(stderr, "build relay command: %v\n", err)
 		return 1
@@ -523,7 +522,10 @@ func cmdRelay(args []string, stdout, stderr io.Writer) int {
 
 	if dryRun {
 		redacted := runtime.RedactedArgv(spec.Argv)
-		fmt.Fprintf(stdout, "Exec: %s %s\n", spec.Binary, strings.Join(redacted[1:], " "))
+		fmt.Fprintf(stdout, "Kind:      %s\n", config.KindRelay)
+		fmt.Fprintf(stdout, "Device ID: %s\n", relayID)
+		fmt.Fprintf(stdout, "Identity:  %s\n", cfg.Identity)
+		fmt.Fprintf(stdout, "Exec:      %s %s\n", spec.Binary, strings.Join(redacted[1:], " "))
 		return 0
 	}
 
@@ -552,7 +554,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	c, errCode, err := openControlClient(configPath, socketFlag)
+	c, errCode, err := openControlClient(configPath, socketFlag, "status")
 	if err != nil {
 		fmt.Fprintf(stderr, "control client: %v\n", err)
 		return errCode
@@ -568,7 +570,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if asJSON {
-		return writeJSON(stdout, report)
+		return writeJSON(stdout, stderr, report)
 	}
 
 	fmt.Fprintf(stdout, "Device ID: %s\n", report.DeviceID)
@@ -612,7 +614,7 @@ func cmdPeers(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	c, errCode, err := openControlClient(configPath, socketFlag)
+	c, errCode, err := openControlClient(configPath, socketFlag, "peers")
 	if err != nil {
 		fmt.Fprintf(stderr, "control client: %v\n", err)
 		return errCode
@@ -628,7 +630,7 @@ func cmdPeers(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if asJSON {
-		return writeJSON(stdout, peers)
+		return writeJSON(stdout, stderr, peers)
 	}
 
 	if len(peers) == 0 {
@@ -709,14 +711,14 @@ func cmdConflicts(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 	} else {
-		resolvedCfg, err := resolveConfigPath(configPath, false)
+		resolvedCfg, err := resolveConfigPath(configPath)
 		if err != nil {
 			fmt.Fprintf(stderr, "resolve config path: %v\n", err)
 			return 2
 		}
-		cfg, err := config.Load(resolvedCfg)
+		cfg, err := loadNodeConfig(resolvedCfg, "conflicts")
 		if err != nil {
-			fmt.Fprintf(stderr, "load config: %v\n", err)
+			fmt.Fprintf(stderr, "%v\n", err)
 			return 1
 		}
 		ids := make([]string, 0, len(cfg.Folders))
@@ -739,7 +741,7 @@ func cmdConflicts(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if asJSON {
-		return writeJSON(stdout, report)
+		return writeJSON(stdout, stderr, report)
 	}
 
 	for _, s := range report.Skipped {
@@ -780,7 +782,7 @@ func cmdRescan(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	c, errCode, err := openControlClient(configPath, socketFlag)
+	c, errCode, err := openControlClient(configPath, socketFlag, "rescan")
 	if err != nil {
 		fmt.Fprintf(stderr, "control client: %v\n", err)
 		return errCode
@@ -831,22 +833,40 @@ func expandCLIPath(raw string) (string, error) {
 	return config.ExpandHomePath(trimmed)
 }
 
-func resolveConfigPath(flagValue string, isRelay bool) (string, error) {
-	envName := envNodeConfigPath
-	systemPath := defaultNodeConfigPath
-	filename := "config.yaml"
-	if isRelay {
-		envName = envRelayConfigPath
-		systemPath = defaultRelayConfigPath
-		filename = "relay.yaml"
+func parseOptionalKindFlag(raw string) (config.Kind, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", nil
 	}
+	return config.ParseKind(raw)
+}
+
+func commonNameForKind(kind config.Kind) string {
+	if kind == config.KindRelay {
+		return identity.RelayCommonName
+	}
+	return identity.DefaultNodeCommonName
+}
+
+func loadNodeConfig(path, cmdName string) (config.NodeConfig, error) {
+	cfg, err := config.LoadNode(path)
+	if err != nil {
+		var mismatch *config.KindMismatchError
+		if errors.As(err, &mismatch) {
+			return config.NodeConfig{}, fmt.Errorf("%s only supports %q configs: %w", cmdName, config.KindNode, err)
+		}
+		return config.NodeConfig{}, fmt.Errorf("load config: %w", err)
+	}
+	return cfg, nil
+}
+
+func resolveConfigPath(flagValue string) (string, error) {
 	userConfigDir, _ := os.UserConfigDir()
 	return resolveConfigPathWith(
 		flagValue,
-		os.Getenv(envName),
+		os.Getenv(envConfigPath),
 		userConfigDir,
-		systemPath,
-		filename,
+		defaultConfigPath,
+		defaultConfigFilename,
 		os.Geteuid() == 0,
 		pathExists,
 	)
@@ -887,59 +907,60 @@ func resolveConfigPathWith(flagValue, envValue, userConfigDir, systemPath, filen
 	return systemPath, nil
 }
 
-func resolveIdentityDir(dirFlag, configPath string, isRelay bool) (string, int, error) {
+func resolveIdentityTarget(dirFlag, configPath, kindFlag string) (string, config.Kind, int, error) {
+	expectedKind, err := parseOptionalKindFlag(kindFlag)
+	if err != nil {
+		return "", "", 2, fmt.Errorf("invalid --kind: %w", err)
+	}
+
 	targetDir, err := expandCLIPath(dirFlag)
 	if err != nil {
-		return "", 2, fmt.Errorf("invalid --dir path: %w", err)
+		return "", "", 2, fmt.Errorf("invalid --dir path: %w", err)
 	}
 	if targetDir != "" {
-		return targetDir, 0, nil
+		if expectedKind == "" {
+			expectedKind = config.KindNode
+		}
+		return targetDir, expectedKind, 0, nil
 	}
 
-	envName := envNodeConfigPath
-	if isRelay {
-		envName = envRelayConfigPath
-	}
-	explicitConfig := strings.TrimSpace(configPath) != "" || strings.TrimSpace(os.Getenv(envName)) != ""
+	explicitConfig := strings.TrimSpace(configPath) != "" || strings.TrimSpace(os.Getenv(envConfigPath)) != ""
 
-	resolvedCfg, err := resolveConfigPath(configPath, isRelay)
+	resolvedCfg, err := resolveConfigPath(configPath)
 	if err != nil {
-		return "", 2, fmt.Errorf("resolve config path: %w", err)
+		return "", "", 2, fmt.Errorf("resolve config path: %w", err)
 	}
 
 	if !explicitConfig {
 		_, statErr := os.Stat(resolvedCfg)
 		if errors.Is(statErr, os.ErrNotExist) {
-			if isRelay {
-				dir, defErr := config.DefaultRelayKeysDir()
+			bootstrapKind := expectedKind
+			if bootstrapKind == "" {
+				bootstrapKind = config.KindNode
+			}
+			if bootstrapKind == config.KindRelay {
+				dir, defErr := config.DefaultRelayIdentityDir()
 				if defErr != nil {
-					return "", 1, fmt.Errorf("resolve default relay keys_dir: %w", defErr)
+					return "", "", 1, fmt.Errorf("resolve default relay identity dir: %w", defErr)
 				}
-				return dir, 0, nil
+				return dir, config.KindRelay, 0, nil
 			}
 			dir, defErr := config.DefaultIdentityDir()
 			if defErr != nil {
-				return "", 1, fmt.Errorf("resolve default identity dir: %w", defErr)
+				return "", "", 1, fmt.Errorf("resolve default identity dir: %w", defErr)
 			}
-			return dir, 0, nil
+			return dir, config.KindNode, 0, nil
 		}
 		if statErr != nil {
-			return "", 1, fmt.Errorf("stat config %q: %w", resolvedCfg, statErr)
+			return "", "", 1, fmt.Errorf("stat config %q: %w", resolvedCfg, statErr)
 		}
 	}
 
-	if isRelay {
-		cfg, err := config.LoadRelay(resolvedCfg)
-		if err != nil {
-			return "", 1, fmt.Errorf("load relay config: %w", err)
-		}
-		return cfg.KeysDir, 0, nil
-	}
-	cfg, err := config.Load(resolvedCfg)
+	doc, err := config.LoadExpected(resolvedCfg, expectedKind)
 	if err != nil {
-		return "", 1, fmt.Errorf("load config: %w", err)
+		return "", "", 1, fmt.Errorf("load config: %w", err)
 	}
-	return cfg.Identity, 0, nil
+	return doc.IdentityDir(), doc.Kind, 0, nil
 }
 
 func pathExists(path string) bool {
@@ -947,19 +968,19 @@ func pathExists(path string) bool {
 	return err == nil
 }
 
-func openControlClient(configPath, socketFlag string) (*client.Client, int, error) {
+func openControlClient(configPath, socketFlag, cmdName string) (*client.Client, int, error) {
 	socketPath, err := expandCLIPath(socketFlag)
 	if err != nil {
 		return nil, 2, fmt.Errorf("invalid --socket path: %w", err)
 	}
 	if socketPath == "" {
-		resolvedCfg, err := resolveConfigPath(configPath, false)
+		resolvedCfg, err := resolveConfigPath(configPath)
 		if err != nil {
 			return nil, 2, fmt.Errorf("resolve config path: %w", err)
 		}
-		cfg, err := config.Load(resolvedCfg)
+		cfg, err := loadNodeConfig(resolvedCfg, cmdName)
 		if err != nil {
-			return nil, 1, fmt.Errorf("load config %q: %w", resolvedCfg, err)
+			return nil, 1, err
 		}
 		socketPath = cfg.ControlSocketPath()
 		if socketPath == "" {
@@ -973,10 +994,11 @@ func openControlClient(configPath, socketFlag string) (*client.Client, int, erro
 	return c, 0, nil
 }
 
-func writeJSON(w io.Writer, v any) int {
-	enc := json.NewEncoder(w)
+func writeJSON(stdout, stderr io.Writer, v any) int {
+	enc := json.NewEncoder(stdout)
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(v); err != nil {
+		fmt.Fprintf(stderr, "encode json: %v\n", err)
 		return 1
 	}
 	return 0

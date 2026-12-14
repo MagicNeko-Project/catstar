@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"net"
 	"net/http"
 	"os"
@@ -62,13 +64,14 @@ func TestCLIEndToEndNodeAndRelayWorkflow(t *testing.T) {
 
 	nodeCfgPath := filepath.Join(base, "config.yaml")
 	nodeYAML := `
+kind: node
 name: test-node
 identity: ` + identDir + `
 data_dir: ` + dataDir + `
 runtime_dir: ` + runtimeDir + `
 control:
   socket: ` + socketPath + `
-syncthing_bin: ` + fakeSyncthing + `
+binary: ` + fakeSyncthing + `
 transport:
   listen:
     - tcp://0.0.0.0:22000
@@ -189,42 +192,133 @@ folders:
 		t.Fatalf("run --dry-run unexpectedly created api.key %q", config.APIKeyPath(socketPath))
 	}
 
-	// 9. relay workflow: init --relay, relay-id, validate --relay, relay --dry-run
-	relayKeysDir := filepath.Join(base, "relay-keys")
+	// 9. polymorphic relay workflow: init, id, validate, run --dry-run
+	relayIdentityDir := filepath.Join(base, "relay-identity")
 	relayCfgPath := filepath.Join(base, "relay.yaml")
 	relayYAML := `
-keys_dir: ` + relayKeysDir + `
+kind: relay
+identity: ` + relayIdentityDir + `
 listen: :22067
 token_file: ` + tokenFile + `
-strelaysrv_bin: ` + fakeRelay + `
+limits:
+  per_session: 5MB/s
+  global: 20MB/s
+binary: ` + fakeRelay + `
 `
 	if err := os.WriteFile(relayCfgPath, []byte(relayYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	stdout.Reset()
 	stderr.Reset()
-	if code := runCLI([]string{"init", "--relay", "-c", relayCfgPath}, &stdout, &stderr); code != 0 {
-		t.Fatalf("init --relay failed (code %d): %s", code, stderr.String())
+	if code := runCLI([]string{"init", "-c", relayCfgPath}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init on relay YAML failed (code %d): %s", code, stderr.String())
 	}
 	gotRelayID := strings.TrimSpace(stdout.String())
 
-	stdout.Reset()
-	stderr.Reset()
-	if code := runCLI([]string{"relay-id", "-c", relayCfgPath}, &stdout, &stderr); code != 0 {
-		t.Fatalf("relay-id failed (code %d): %s", code, stderr.String())
-	}
-	if strings.TrimSpace(stdout.String()) != gotRelayID {
-		t.Fatalf("relay-id mismatch: got %q, want %q", strings.TrimSpace(stdout.String()), gotRelayID)
+	// Verify generated relay certificate has CN=strelaysrv.
+	if gotCN := readCertCommonName(t, filepath.Join(relayIdentityDir, identity.CertFilename)); gotCN != identity.RelayCommonName {
+		t.Fatalf("relay cert CN = %q, want %q", gotCN, identity.RelayCommonName)
 	}
 
 	stdout.Reset()
 	stderr.Reset()
-	if code := runCLI([]string{"relay", "-c", relayCfgPath, "--dry-run"}, &stdout, &stderr); code != 0 {
-		t.Fatalf("relay --dry-run failed (code %d): %s", code, stderr.String())
+	if code := runCLI([]string{"id", "-c", relayCfgPath}, &stdout, &stderr); code != 0 {
+		t.Fatalf("id on relay YAML failed (code %d): %s", code, stderr.String())
 	}
-	if strings.Contains(stdout.String(), "relay-secret-token") || !strings.Contains(stdout.String(), "-token=REDACTED") {
-		t.Fatalf("relay --dry-run did not redact token:\n%s", stdout.String())
+	if strings.TrimSpace(stdout.String()) != gotRelayID {
+		t.Fatalf("id mismatch on relay YAML: got %q, want %q", strings.TrimSpace(stdout.String()), gotRelayID)
 	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"validate", "-c", relayCfgPath}, &stdout, &stderr); code != 0 {
+		t.Fatalf("validate on relay YAML failed (code %d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Configuration valid (relay)") {
+		t.Fatalf("unexpected relay validate output: %q", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"run", "-c", relayCfgPath, "--kind", "relay", "--dry-run"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("run --dry-run on relay YAML failed (code %d): %s", code, stderr.String())
+	}
+	if strings.Contains(stdout.String(), "relay-secret-token") || !strings.Contains(stdout.String(), "-token=REDACTED") || !strings.Contains(stdout.String(), gotRelayID) {
+		t.Fatalf("relay run --dry-run output mismatch:\n%s", stdout.String())
+	}
+
+	// 10. Node-only commands fail fast with clear kind-mismatch error on kind: relay configs.
+	for _, cmd := range [][]string{
+		{"render", "-c", relayCfgPath},
+		{"init-folders", "-c", relayCfgPath},
+		{"status", "-c", relayCfgPath},
+		{"peers", "-c", relayCfgPath},
+		{"conflicts", "-c", relayCfgPath},
+		{"rescan", "-c", relayCfgPath},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI(cmd, &stdout, &stderr); code != 1 {
+			t.Fatalf("node-only command %v on relay YAML got code %d, want 1 (stderr=%q)", cmd, code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), `only supports "node" configs`) || !strings.Contains(stderr.String(), `has kind "relay", expected "node"`) {
+			t.Fatalf("node-only command %v unexpected error: %q", cmd, stderr.String())
+		}
+	}
+
+	// 11. --kind guardrails reject mismatched configs on polymorphic commands.
+	for _, cmd := range [][]string{
+		{"init", "--kind", "node", "-c", relayCfgPath},
+		{"id", "--kind", "node", "-c", relayCfgPath},
+		{"validate", "--kind", "node", "-c", relayCfgPath},
+		{"run", "--kind", "node", "-c", relayCfgPath, "--dry-run"},
+		{"init", "--kind", "relay", "-c", nodeCfgPath},
+		{"id", "--kind", "relay", "-c", nodeCfgPath},
+		{"validate", "--kind", "relay", "-c", nodeCfgPath},
+		{"run", "--kind", "relay", "-c", nodeCfgPath, "--dry-run"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI(cmd, &stdout, &stderr); code != 1 {
+			t.Fatalf("mismatched --kind command %v got code %d, want 1 (stderr=%q)", cmd, code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "expected") {
+			t.Fatalf("mismatched --kind command %v unexpected stderr: %q", cmd, stderr.String())
+		}
+	}
+
+	// 12. Unknown subcommands and invalid --kind return exit code 2.
+	for _, cmd := range [][]string{
+		{"relay", "-c", relayCfgPath},
+		{"relay-id", "-c", relayCfgPath},
+		{"init", "--kind", "bogus"},
+		{"id", "--kind", "bogus"},
+		{"validate", "--kind", "bogus"},
+		{"run", "--kind", "bogus"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI(cmd, &stdout, &stderr); code != 2 {
+			t.Fatalf("invalid CLI invocation %v got code %d, want 2 (stderr=%q)", cmd, code, stderr.String())
+		}
+	}
+}
+
+func readCertCommonName(t *testing.T, certPath string) string {
+	t.Helper()
+	raw, err := os.ReadFile(certPath)
+	if err != nil {
+		t.Fatalf("read cert %q: %v", certPath, err)
+	}
+	block, _ := pem.Decode(raw)
+	if block == nil {
+		t.Fatalf("cert %q missing PEM block", certPath)
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatalf("parse cert %q: %v", certPath, err)
+	}
+	return cert.Subject.CommonName
 }
 
 func TestCLIControlSocketSubcommands(t *testing.T) {
@@ -360,14 +454,25 @@ func TestValidateRejectsCorruptedCertPEM(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(identDir, identity.CertFilename), []byte("not-a-pem"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cfgPath := filepath.Join(base, "config.yaml")
-	cfgYAML := "identity: " + identDir + "\ndata_dir: " + filepath.Join(base, "data") + "\n"
-	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o644); err != nil {
+	nodeCfgPath := filepath.Join(base, "node.yaml")
+	nodeYAML := "kind: node\nidentity: " + identDir + "\ndata_dir: " + filepath.Join(base, "data") + "\n"
+	if err := os.WriteFile(nodeCfgPath, []byte(nodeYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	var stdout, stderr bytes.Buffer
-	if code := runCLI([]string{"validate", "-c", cfgPath}, &stdout, &stderr); code == 0 {
-		t.Fatalf("expected validate to fail on corrupted cert.pem, got code 0 (stdout=%q)", stdout.String())
+	if code := runCLI([]string{"validate", "-c", nodeCfgPath}, &stdout, &stderr); code == 0 {
+		t.Fatalf("expected validate to fail on corrupted node cert.pem, got code 0 (stdout=%q)", stdout.String())
+	}
+
+	relayCfgPath := filepath.Join(base, "relay.yaml")
+	relayYAML := "kind: relay\nidentity: " + identDir + "\n"
+	if err := os.WriteFile(relayCfgPath, []byte(relayYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI([]string{"validate", "-c", relayCfgPath}, &stdout, &stderr); code == 0 {
+		t.Fatalf("expected validate to fail on corrupted relay cert.pem, got code 0 (stdout=%q)", stdout.String())
 	}
 }
 
@@ -408,18 +513,19 @@ printf 'STAUDIT=%s\n' "${STAUDIT:-}"
 
 	nodeCfgPath := filepath.Join(base, "node.yaml")
 	nodeYAML := strings.Join([]string{
+		"kind: node",
 		"identity: " + identDir,
 		"data_dir: " + dataDir,
 		"runtime_dir: " + runtimeDir,
 		"control:",
 		"  socket: " + socketPath,
-		"syncthing_bin: " + stubBin,
+		"binary: " + stubBin,
 	}, "\n") + "\n"
 	if err := os.WriteFile(nodeCfgPath, []byte(nodeYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	cmd := exec.Command(binPath, "run", "-c", nodeCfgPath)
+	cmd := exec.Command(binPath, "run", "--kind", "node", "-c", nodeCfgPath)
 	cmd.Env = append(os.Environ(), "STCONFDIR=/hijack", "STPAUSED=1", "STGUIAPIKEY=stale", "STAUDIT=1")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -445,9 +551,9 @@ printf 'STAUDIT=%s\n' "${STAUDIT:-}"
 		t.Fatalf("ambient STCONFDIR/STPAUSED/STAUDIT leaked across execve:\n%s", outStr)
 	}
 
-	// Real relay execve handoff
-	relayKeys := filepath.Join(base, "relay-keys")
-	if _, _, err := identity.EnsureIdentity(relayKeys, identity.RelayCommonName); err != nil {
+	// Real relay execve handoff via unified `syncd run --kind relay`
+	relayIdentity := filepath.Join(base, "relay-identity")
+	if _, _, err := identity.EnsureIdentity(relayIdentity, identity.RelayCommonName); err != nil {
 		t.Fatal(err)
 	}
 	tokenFile := filepath.Join(base, "relay.token")
@@ -456,18 +562,19 @@ printf 'STAUDIT=%s\n' "${STAUDIT:-}"
 	}
 	relayCfgPath := filepath.Join(base, "relay.yaml")
 	relayYAML := strings.Join([]string{
-		"keys_dir: " + relayKeys,
+		"kind: relay",
+		"identity: " + relayIdentity,
 		"listen: :22067",
 		"token_file: " + tokenFile,
-		"strelaysrv_bin: " + stubBin,
+		"binary: " + stubBin,
 	}, "\n") + "\n"
 	if err := os.WriteFile(relayCfgPath, []byte(relayYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	relayCmd := exec.Command(binPath, "relay", "-c", relayCfgPath)
+	relayCmd := exec.Command(binPath, "run", "--kind", "relay", "-c", relayCfgPath)
 	relayOut, err := relayCmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("real syncd relay execve failed: %v\n%s", err, string(relayOut))
+		t.Fatalf("real syncd run (relay) execve failed: %v\n%s", err, string(relayOut))
 	}
 	relayOutStr := string(relayOut)
 	if !strings.Contains(relayOutStr, "-pools= -status-srv= -nat=false -token=exec-relay-secret") {
@@ -488,13 +595,13 @@ func TestConfigPathDiscoveryAndLongFlag(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(userCfg), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	userYAML := "identity: ~/.local/share/syncd/id\ndata_dir: ~/.local/share/syncd/data\n"
+	userYAML := "kind: node\nidentity: ~/.local/share/syncd/id\ndata_dir: ~/.local/share/syncd/data\n"
 	if err := os.WriteFile(userCfg, []byte(userYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
 	// Non-root discovery finds user config automatically without -c/--config.
-	t.Setenv(envNodeConfigPath, "")
+	t.Setenv(envConfigPath, "")
 	if os.Geteuid() != 0 {
 		var stdout, stderr bytes.Buffer
 		if code := runCLI([]string{"validate"}, &stdout, &stderr); code != 0 {
@@ -502,76 +609,76 @@ func TestConfigPathDiscoveryAndLongFlag(t *testing.T) {
 		}
 	}
 
-	// SYNCD_CONFIG env var overrides default discovery and supports ~ expansion.
+	// SYNCD_CONFIG env var overrides default discovery for both node and relay configs and supports ~ expansion.
 	envCfg := filepath.Join(home, "custom.yaml")
 	if err := os.WriteFile(envCfg, []byte(userYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv(envNodeConfigPath, "~/custom.yaml")
+	t.Setenv(envConfigPath, "~/custom.yaml")
 	var stdout, stderr bytes.Buffer
 	if code := runCLI([]string{"validate"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("validate via SYNCD_CONFIG failed (code %d): %s", code, stderr.String())
 	}
 
-	// SYNCD_RELAY_CONFIG env var works for relay commands.
 	relayCfg := filepath.Join(home, "relay.yaml")
-	if err := os.WriteFile(relayCfg, []byte("keys_dir: ~/relay-keys\n"), 0o644); err != nil {
+	if err := os.WriteFile(relayCfg, []byte("kind: relay\nidentity: ~/relay-identity\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv(envRelayConfigPath, "~/relay.yaml")
+	t.Setenv(envConfigPath, "~/relay.yaml")
 	stdout.Reset()
 	stderr.Reset()
-	if code := runCLI([]string{"validate", "--relay"}, &stdout, &stderr); code != 0 {
-		t.Fatalf("validate --relay via SYNCD_RELAY_CONFIG failed (code %d): %s", code, stderr.String())
+	if code := runCLI([]string{"validate"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("validate relay via SYNCD_CONFIG failed (code %d): %s", code, stderr.String())
 	}
 
 	// Explicit --config long flag overrides SYNCD_CONFIG.
-	t.Setenv(envNodeConfigPath, "/nonexistent/env.yaml")
+	t.Setenv(envConfigPath, "/nonexistent/env.yaml")
 	stdout.Reset()
 	stderr.Reset()
 	if code := runCLI([]string{"validate", "--config", envCfg}, &stdout, &stderr); code != 0 {
 		t.Fatalf("validate via --config failed (code %d): %s", code, stderr.String())
 	}
 
-	// CLI --dir supports tilde expansion.
+	// CLI --dir supports tilde expansion and --kind relay sets CN=strelaysrv.
 	stdout.Reset()
 	stderr.Reset()
-	if code := runCLI([]string{"init", "--dir", "~/cli-init-id"}, &stdout, &stderr); code != 0 {
-		t.Fatalf("init --dir ~/cli-init-id failed (code %d): %s", code, stderr.String())
+	if code := runCLI([]string{"init", "--dir", "~/cli-init-id", "--kind", "relay"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init --dir ~/cli-init-id --kind relay failed (code %d): %s", code, stderr.String())
 	}
-	if _, err := os.Stat(filepath.Join(home, "cli-init-id", identity.CertFilename)); err != nil {
-		t.Fatalf("init --dir did not expand tilde: %v", err)
+	certPath := filepath.Join(home, "cli-init-id", identity.CertFilename)
+	if gotCN := readCertCommonName(t, certPath); gotCN != identity.RelayCommonName {
+		t.Fatalf("init --dir --kind relay CN = %q, want %q", gotCN, identity.RelayCommonName)
 	}
 
 	// Unit-test all precedence branches of resolveConfigPathWith.
 	existing := map[string]bool{}
 	exists := func(p string) bool { return existing[p] }
 
-	got, err := resolveConfigPathWith("", "", "/Users/alice/Library/Application Support", defaultNodeConfigPath, "config.yaml", false, exists)
+	got, err := resolveConfigPathWith("", "", "/Users/alice/Library/Application Support", defaultConfigPath, defaultConfigFilename, false, exists)
 	if err != nil || got != "/Users/alice/Library/Application Support/syncd/config.yaml" {
 		t.Fatalf("non-root missing fallback = (%q, %v)", got, err)
 	}
-	got, err = resolveConfigPathWith("", "", "relative/cfg", defaultNodeConfigPath, "config.yaml", false, exists)
-	if err != nil || got != defaultNodeConfigPath {
+	got, err = resolveConfigPathWith("", "", "relative/cfg", defaultConfigPath, defaultConfigFilename, false, exists)
+	if err != nil || got != defaultConfigPath {
 		t.Fatalf("relative userConfigDir should fall back to systemPath, got (%q, %v)", got, err)
 	}
-	existing[defaultNodeConfigPath] = true
-	got, err = resolveConfigPathWith("", "", "/Users/alice/Library/Application Support", defaultNodeConfigPath, "config.yaml", false, exists)
-	if err != nil || got != defaultNodeConfigPath {
+	existing[defaultConfigPath] = true
+	got, err = resolveConfigPathWith("", "", "/Users/alice/Library/Application Support", defaultConfigPath, defaultConfigFilename, false, exists)
+	if err != nil || got != defaultConfigPath {
 		t.Fatalf("non-root system fallback when present = (%q, %v)", got, err)
 	}
 	existing["/Users/alice/Library/Application Support/syncd/config.yaml"] = true
-	got, err = resolveConfigPathWith("", "", "/Users/alice/Library/Application Support", defaultNodeConfigPath, "config.yaml", false, exists)
+	got, err = resolveConfigPathWith("", "", "/Users/alice/Library/Application Support", defaultConfigPath, defaultConfigFilename, false, exists)
 	if err != nil || got != "/Users/alice/Library/Application Support/syncd/config.yaml" {
 		t.Fatalf("non-root prefers user config over system = (%q, %v)", got, err)
 	}
-	got, err = resolveConfigPathWith("", "", "/root/.config", defaultNodeConfigPath, "config.yaml", true, exists)
-	if err != nil || got != defaultNodeConfigPath {
+	got, err = resolveConfigPathWith("", "", "/root/.config", defaultConfigPath, defaultConfigFilename, true, exists)
+	if err != nil || got != defaultConfigPath {
 		t.Fatalf("root prefers system config = (%q, %v)", got, err)
 	}
-	delete(existing, defaultNodeConfigPath)
+	delete(existing, defaultConfigPath)
 	existing["/root/.config/syncd/config.yaml"] = true
-	got, err = resolveConfigPathWith("", "", "/root/.config", defaultNodeConfigPath, "config.yaml", true, exists)
+	got, err = resolveConfigPathWith("", "", "/root/.config", defaultConfigPath, defaultConfigFilename, true, exists)
 	if err != nil || got != "/root/.config/syncd/config.yaml" {
 		t.Fatalf("root falls back to user config when system missing = (%q, %v)", got, err)
 	}
@@ -610,12 +717,13 @@ func TestRunDryRunAndDuplicateRunPreserveLiveDaemonFiles(t *testing.T) {
 
 	nodeCfgPath := filepath.Join(base, "node.yaml")
 	nodeYAML := strings.Join([]string{
+		"kind: node",
 		"identity: " + identDir,
 		"data_dir: " + dataDir,
 		"runtime_dir: " + runtimeDir,
 		"control:",
 		"  socket: " + socketPath,
-		"syncthing_bin: " + stubBin,
+		"binary: " + stubBin,
 		"folders:",
 		"  notes:",
 		"    path: " + folderPath,
@@ -741,16 +849,16 @@ func TestRunDryRunAndDuplicateRunPreserveLiveDaemonFiles(t *testing.T) {
 
 func TestZeroConfigInitAndIDBootstrap(t *testing.T) {
 	home := t.TempDir()
-	stateRoot := filepath.Join(home, "state")
+	nodeStateRoot := filepath.Join(home, "node-state")
+	relayStateRoot := filepath.Join(home, "relay-state")
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
-	t.Setenv("STATE_DIRECTORY", stateRoot)
-	t.Setenv(envNodeConfigPath, "")
-	t.Setenv(envRelayConfigPath, "")
+	t.Setenv(envConfigPath, "")
 
 	// Zero-flag node init -> id works before any YAML exists (skip live no-config test only if host /etc/syncd/config.yaml exists).
-	if _, err := os.Stat(defaultNodeConfigPath); os.IsNotExist(err) {
+	if _, err := os.Stat(defaultConfigPath); os.IsNotExist(err) {
+		t.Setenv("STATE_DIRECTORY", nodeStateRoot)
 		var stdout, stderr bytes.Buffer
 		if code := runCLI([]string{"init"}, &stdout, &stderr); code != 0 {
 			t.Fatalf("zero-flag init failed (code %d): %s", code, stderr.String())
@@ -771,7 +879,7 @@ func TestZeroConfigInitAndIDBootstrap(t *testing.T) {
 
 		// Writing a minimal YAML omitting identity/data_dir uses the same bootstrapped identity.
 		minimalCfg := filepath.Join(home, "minimal.yaml")
-		if err := os.WriteFile(minimalCfg, []byte("name: laptop\n"), 0o644); err != nil {
+		if err := os.WriteFile(minimalCfg, []byte("kind: node\nname: laptop\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		stdout.Reset()
@@ -782,22 +890,25 @@ func TestZeroConfigInitAndIDBootstrap(t *testing.T) {
 		if !strings.Contains(stdout.String(), nodeID) {
 			t.Fatalf("rendered XML missing bootstrapped Device ID %s:\n%s", nodeID, stdout.String())
 		}
-	}
 
-	// Zero-flag relay init --relay -> relay-id works before any relay YAML exists.
-	if _, err := os.Stat(defaultRelayConfigPath); os.IsNotExist(err) {
-		var stdout, stderr bytes.Buffer
-		if code := runCLI([]string{"init", "--relay"}, &stdout, &stderr); code != 0 {
-			t.Fatalf("zero-flag init --relay failed (code %d): %s", code, stderr.String())
-		}
-		relayID := strings.TrimSpace(stdout.String())
+		// Zero-config relay init --kind relay -> id --kind relay works before any YAML exists.
+		t.Setenv("STATE_DIRECTORY", relayStateRoot)
 		stdout.Reset()
 		stderr.Reset()
-		if code := runCLI([]string{"relay-id"}, &stdout, &stderr); code != 0 {
-			t.Fatalf("zero-flag relay-id failed (code %d): %s", code, stderr.String())
+		if code := runCLI([]string{"init", "--kind", "relay"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("zero-flag init --kind relay failed (code %d): %s", code, stderr.String())
+		}
+		relayID := strings.TrimSpace(stdout.String())
+		if gotCN := readCertCommonName(t, filepath.Join(relayStateRoot, "identity", identity.CertFilename)); gotCN != identity.RelayCommonName {
+			t.Fatalf("zero-config relay CN = %q, want %q", gotCN, identity.RelayCommonName)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI([]string{"id", "--kind", "relay"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("zero-flag id --kind relay failed (code %d): %s", code, stderr.String())
 		}
 		if got := strings.TrimSpace(stdout.String()); got != relayID {
-			t.Fatalf("zero-flag relay-id = %q, want %q", got, relayID)
+			t.Fatalf("zero-flag id --kind relay = %q, want %q", got, relayID)
 		}
 	}
 
@@ -811,7 +922,7 @@ func TestZeroConfigInitAndIDBootstrap(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(corruptCfg), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(corruptCfg, []byte("unknown_key: true\n"), 0o644); err != nil {
+		if err := os.WriteFile(corruptCfg, []byte("kind: node\nunknown_key: true\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		var stdout, stderr bytes.Buffer
@@ -821,24 +932,23 @@ func TestZeroConfigInitAndIDBootstrap(t *testing.T) {
 		_ = os.Remove(corruptCfg)
 	}
 
-	// Explicit nonexistent -c or SYNCD_CONFIG / SYNCD_RELAY_CONFIG must still fail loudly instead of falling back.
+	// Explicit nonexistent -c or SYNCD_CONFIG must still fail loudly instead of falling back.
 	var stdout, stderr bytes.Buffer
 	if code := runCLI([]string{"init", "-c", filepath.Join(home, "missing.yaml")}, &stdout, &stderr); code != 1 {
 		t.Fatalf("init with explicit missing -c got code %d, want 1", code)
 	}
-	if code := runCLI([]string{"init", "--relay", "-c", filepath.Join(home, "missing-relay.yaml")}, &stdout, &stderr); code != 1 {
-		t.Fatalf("init --relay with explicit missing -c got code %d, want 1", code)
+	if code := runCLI([]string{"init", "--kind", "relay", "-c", filepath.Join(home, "missing-relay.yaml")}, &stdout, &stderr); code != 1 {
+		t.Fatalf("init --kind relay with explicit missing -c got code %d, want 1", code)
 	}
-	t.Setenv(envNodeConfigPath, filepath.Join(home, "missing-env.yaml"))
+	t.Setenv(envConfigPath, filepath.Join(home, "missing-env.yaml"))
 	stdout.Reset()
 	stderr.Reset()
 	if code := runCLI([]string{"init"}, &stdout, &stderr); code != 1 {
 		t.Fatalf("init with explicit missing SYNCD_CONFIG got code %d, want 1", code)
 	}
-	t.Setenv(envRelayConfigPath, filepath.Join(home, "missing-relay-env.yaml"))
 	stdout.Reset()
 	stderr.Reset()
-	if code := runCLI([]string{"relay-id"}, &stdout, &stderr); code != 1 {
-		t.Fatalf("relay-id with explicit missing SYNCD_RELAY_CONFIG got code %d, want 1", code)
+	if code := runCLI([]string{"id"}, &stdout, &stderr); code != 1 {
+		t.Fatalf("id with explicit missing SYNCD_CONFIG got code %d, want 1", code)
 	}
 }

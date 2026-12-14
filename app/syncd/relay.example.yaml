@@ -1,15 +1,19 @@
-# Private strelaysrv configuration for `syncd relay`.
+# Private strelaysrv configuration (`kind: relay`).
+# Keep this file read-only (0640) in /etc/syncd/<instance>.yaml.
 # Always enforces -pools="", -status-srv="", and -nat=false.
 
-keys_dir: /var/lib/syncd-relay/default/keys
+kind: relay
+identity: /var/lib/syncd-relay/default/identity
+# binary: strelaysrv
 listen: :22067
 # ext_address: relay.example.com:22067
 protocol: tcp # tcp | tcp4 | tcp6
 token_file: /etc/syncd/relay.token
 
 # Optional bandwidth caps (converted to bytes/s for strelaysrv).
-# per_session_rate: 10MB/s
-# global_rate: 100MB/s
+# limits:
+#   per_session: 10MB/s
+#   global: 100MB/s
 
 network_timeout: 2m
 ping_interval: 1m

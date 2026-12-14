@@ -60,7 +60,8 @@ func TestRenderOutboundOnlyOverridesSyncthingDefaults(t *testing.T) {
 	localID := testID("local-laptop")
 	hubID := testID("hub-nas")
 
-	cfg, err := config.Parse([]byte(`
+	cfg, err := config.ParseNode([]byte(`
+kind: node
 name: laptop
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
@@ -151,7 +152,8 @@ func TestRenderPrivateRelaysUntrustedE2EAndRedaction(t *testing.T) {
 	vpsID := testID("peer-vps")
 	roamID := testID("peer-roaming")
 
-	cfg, err := config.Parse([]byte(`
+	cfg, err := config.ParseNode([]byte(`
+kind: node
 name: workstation
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
@@ -298,7 +300,8 @@ folders:
 
 func TestRenderRejectsSelfPeer(t *testing.T) {
 	localID := testID("self-node")
-	cfg, err := config.Parse([]byte(`
+	cfg, err := config.ParseNode([]byte(`
+kind: node
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
 peers:
@@ -315,7 +318,8 @@ peers:
 
 func TestRenderBandwidthLimitLANOptOut(t *testing.T) {
 	localID := testID("local-lan-optout")
-	cfg, err := config.Parse([]byte(`
+	cfg, err := config.ParseNode([]byte(`
+kind: node
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
 transport:
@@ -341,7 +345,8 @@ transport:
 
 func TestRenderFolderVersioning(t *testing.T) {
 	localID := testID("versioning-node")
-	cfg, err := config.Parse([]byte(`
+	cfg, err := config.ParseNode([]byte(`
+kind: node
 identity: /var/lib/syncd/id
 data_dir: /var/lib/syncd/data
 folders:
@@ -433,7 +438,8 @@ func TestRenderLocalDiscoveryAddsDynamicToPeers(t *testing.T) {
 	epOnlyID := testID("local-disc-ep-only")
 	roamingID := testID("local-disc-roaming")
 
-	cfg, err := config.Parse([]byte(`
+	cfg, err := config.ParseNode([]byte(`
+kind: node
 identity: /var/lib/syncd/identity
 data_dir: /var/lib/syncd/data
 transport:

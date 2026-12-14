@@ -52,17 +52,78 @@ const (
 	DefaultVersioningCleanupInterval = time.Hour
 )
 
-// Config is the declarative per-host node configuration.
-type Config struct {
-	Name         string                  `yaml:"name"`
-	Identity     string                  `yaml:"identity"`
-	DataDir      string                  `yaml:"data_dir"`
-	RuntimeDir   string                  `yaml:"runtime_dir"`
-	Control      *ControlConfig          `yaml:"control"`
-	SyncthingBin string                  `yaml:"syncthing_bin"`
-	Transport    TransportConfig         `yaml:"transport"`
-	Peers        map[string]PeerConfig   `yaml:"peers"`
-	Folders      map[string]FolderConfig `yaml:"folders"`
+// Kind identifies the service role declared by a configuration document.
+type Kind string
+
+const (
+	KindNode  Kind = "node"
+	KindRelay Kind = "relay"
+)
+
+// ParseKind validates and normalizes a raw configuration kind value.
+func ParseKind(raw string) (Kind, error) {
+	trimmed := strings.TrimSpace(raw)
+	switch Kind(trimmed) {
+	case KindNode:
+		return KindNode, nil
+	case KindRelay:
+		return KindRelay, nil
+	case "":
+		return "", fmt.Errorf("kind is required (must be %q or %q)", KindNode, KindRelay)
+	default:
+		return "", fmt.Errorf("unsupported kind %q (must be %q or %q)", trimmed, KindNode, KindRelay)
+	}
+}
+
+// KindMismatchError reports that a configuration document has a different kind
+// than required by the caller or command.
+type KindMismatchError struct {
+	Path     string
+	Got      Kind
+	Expected Kind
+}
+
+func (e *KindMismatchError) Error() string {
+	if e.Path != "" {
+		return fmt.Sprintf("config %q has kind %q, expected %q", e.Path, e.Got, e.Expected)
+	}
+	return fmt.Sprintf("config has kind %q, expected %q", e.Got, e.Expected)
+}
+
+// Document is a parsed, validated configuration of either kind "node" or "relay".
+type Document struct {
+	Kind  Kind
+	Node  *NodeConfig
+	Relay *RelayConfig
+}
+
+// IdentityDir returns the resolved persistent identity directory for the document.
+func (d Document) IdentityDir() string {
+	switch d.Kind {
+	case KindNode:
+		if d.Node != nil {
+			return d.Node.Identity
+		}
+	case KindRelay:
+		if d.Relay != nil {
+			return d.Relay.Identity
+		}
+	}
+	return ""
+}
+
+// NodeConfig is the declarative per-instance Syncthing node configuration (`kind: node`).
+type NodeConfig struct {
+	Kind       Kind                    `yaml:"kind"`
+	Name       string                  `yaml:"name"`
+	Identity   string                  `yaml:"identity"`
+	DataDir    string                  `yaml:"data_dir"`
+	RuntimeDir string                  `yaml:"runtime_dir"`
+	Binary     string                  `yaml:"binary"`
+	Control    *ControlConfig          `yaml:"control"`
+	Transport  TransportConfig         `yaml:"transport"`
+	Peers      map[string]PeerConfig   `yaml:"peers"`
+	Folders    map[string]FolderConfig `yaml:"folders"`
 }
 
 // ControlConfig configures Syncthing's local Unix-socket control API.
@@ -85,7 +146,7 @@ func (c *ControlConfig) IsEnabled() bool {
 }
 
 // ControlSocketPath returns the resolved control Unix socket path, or "" when control is disabled.
-func (cfg Config) ControlSocketPath() string {
+func (cfg NodeConfig) ControlSocketPath() string {
 	if !cfg.Control.IsEnabled() {
 		return ""
 	}
@@ -231,20 +292,26 @@ func derefAlias(node *yaml.Node) *yaml.Node {
 	return node
 }
 
-// RelayConfig drives `syncd relay` wrapping private strelaysrv instances.
+// RelayConfig configures a private strelaysrv instance (`kind: relay`).
 type RelayConfig struct {
-	KeysDir        string    `yaml:"keys_dir"`
-	Listen         string    `yaml:"listen"`
-	ExtAddress     string    `yaml:"ext_address"`
-	Protocol       string    `yaml:"protocol"`
-	TokenFile      string    `yaml:"token_file"`
-	PerSessionRate string    `yaml:"per_session_rate"`
-	GlobalRate     string    `yaml:"global_rate"`
-	NetworkTimeout *Duration `yaml:"network_timeout"`
-	PingInterval   *Duration `yaml:"ping_interval"`
-	MessageTimeout *Duration `yaml:"message_timeout"`
-	Debug          bool      `yaml:"debug"`
-	StrelaysrvBin  string    `yaml:"strelaysrv_bin"`
+	Kind           Kind                 `yaml:"kind"`
+	Identity       string               `yaml:"identity"`
+	Binary         string               `yaml:"binary"`
+	Listen         string               `yaml:"listen"`
+	ExtAddress     string               `yaml:"ext_address"`
+	Protocol       string               `yaml:"protocol"`
+	TokenFile      string               `yaml:"token_file"`
+	Limits         RelayBandwidthLimits `yaml:"limits"`
+	NetworkTimeout *Duration            `yaml:"network_timeout"`
+	PingInterval   *Duration            `yaml:"ping_interval"`
+	MessageTimeout *Duration            `yaml:"message_timeout"`
+	Debug          bool                 `yaml:"debug"`
+}
+
+// RelayBandwidthLimits specifies optional per-session and global caps (e.g. "10MB/s").
+type RelayBandwidthLimits struct {
+	PerSession string `yaml:"per_session"`
+	Global     string `yaml:"global"`
 }
 
 // Duration is a YAML-decodable Go time.Duration supporting duration strings and "0".
@@ -286,66 +353,180 @@ type DiskSize struct {
 	Unit  string
 }
 
-// Secrets holds loaded secret material resolved from file paths referenced in Config.
+// Secrets holds loaded secret material resolved from file paths referenced in NodeConfig.
 type Secrets struct {
 	RelayTokens     map[string]string            // relay name -> token
 	FolderPasswords map[string]map[string]string // folder ID -> peer name -> password
 }
 
-// Load reads, strictly decodes, normalizes defaults, and validates a node YAML config.
-func Load(path string) (Config, error) {
+// Load reads, strictly decodes, normalizes defaults, and validates a discriminated YAML config.
+func Load(path string) (Document, error) {
+	return LoadExpected(path, "")
+}
+
+// LoadExpected reads and parses a YAML config, failing fast with KindMismatchError when
+// expected is non-empty and differs from the document's declared kind.
+func LoadExpected(path string, expected Kind) (Document, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return Config{}, fmt.Errorf("read config %q: %w", path, err)
+		return Document{}, fmt.Errorf("read config %q: %w", path, err)
 	}
-	return Parse(raw)
+	doc, err := ParseExpected(raw, expected)
+	if err != nil {
+		var mismatch *KindMismatchError
+		if errors.As(err, &mismatch) {
+			mismatch.Path = path
+		}
+		return Document{}, err
+	}
+	return doc, nil
 }
 
-// Parse strictly decodes, normalizes defaults, expands home paths, and validates node YAML bytes.
-func Parse(raw []byte) (Config, error) {
-	var cfg Config
-	if err := decodeStrictYAML(raw, &cfg); err != nil {
-		return Config{}, err
-	}
-	applyNodeDefaults(&cfg)
-	if err := expandNodePaths(&cfg); err != nil {
-		return Config{}, err
-	}
-	if err := populateDefaultNodeStateDirs(&cfg); err != nil {
-		return Config{}, err
-	}
-	if err := cfg.Validate(); err != nil {
-		return Config{}, err
-	}
-	return cfg, nil
+// Parse strictly decodes, normalizes defaults, expands home paths, and validates discriminated YAML bytes.
+func Parse(raw []byte) (Document, error) {
+	return ParseExpected(raw, "")
 }
 
-// LoadRelay reads, strictly decodes, normalizes defaults, and validates a relay YAML config.
+// ParseExpected parses discriminated YAML bytes and enforces expected kind when non-empty.
+func ParseExpected(raw []byte, expected Kind) (Document, error) {
+	kind, err := extractDocumentKind(raw)
+	if err != nil {
+		return Document{}, err
+	}
+	if expected != "" && kind != expected {
+		return Document{}, &KindMismatchError{Got: kind, Expected: expected}
+	}
+
+	switch kind {
+	case KindNode:
+		var cfg NodeConfig
+		if err := decodeStrictYAML(raw, &cfg); err != nil {
+			return Document{}, err
+		}
+		applyNodeDefaults(&cfg)
+		if err := expandNodePaths(&cfg); err != nil {
+			return Document{}, err
+		}
+		if err := populateDefaultNodeStateDirs(&cfg); err != nil {
+			return Document{}, err
+		}
+		if err := cfg.Validate(); err != nil {
+			return Document{}, err
+		}
+		return Document{Kind: KindNode, Node: &cfg}, nil
+
+	case KindRelay:
+		var cfg RelayConfig
+		if err := decodeStrictYAML(raw, &cfg); err != nil {
+			return Document{}, err
+		}
+		applyRelayDefaults(&cfg)
+		if err := expandRelayPaths(&cfg); err != nil {
+			return Document{}, err
+		}
+		if err := populateDefaultRelayIdentityDir(&cfg); err != nil {
+			return Document{}, err
+		}
+		if err := cfg.Validate(); err != nil {
+			return Document{}, err
+		}
+		return Document{Kind: KindRelay, Relay: &cfg}, nil
+
+	default:
+		return Document{}, fmt.Errorf("unsupported kind %q (must be %q or %q)", kind, KindNode, KindRelay)
+	}
+}
+
+// LoadNode reads and validates a `kind: node` YAML configuration.
+func LoadNode(path string) (NodeConfig, error) {
+	doc, err := LoadExpected(path, KindNode)
+	if err != nil {
+		return NodeConfig{}, err
+	}
+	return *doc.Node, nil
+}
+
+// ParseNode strictly decodes and validates `kind: node` YAML bytes.
+func ParseNode(raw []byte) (NodeConfig, error) {
+	doc, err := ParseExpected(raw, KindNode)
+	if err != nil {
+		return NodeConfig{}, err
+	}
+	return *doc.Node, nil
+}
+
+// LoadRelay reads and validates a `kind: relay` YAML configuration.
 func LoadRelay(path string) (RelayConfig, error) {
-	raw, err := os.ReadFile(path)
+	doc, err := LoadExpected(path, KindRelay)
 	if err != nil {
-		return RelayConfig{}, fmt.Errorf("read relay config %q: %w", path, err)
+		return RelayConfig{}, err
 	}
-	return ParseRelay(raw)
+	return *doc.Relay, nil
 }
 
-// ParseRelay strictly decodes, normalizes defaults, expands home paths, and validates relay YAML bytes.
+// ParseRelay strictly decodes and validates `kind: relay` YAML bytes.
 func ParseRelay(raw []byte) (RelayConfig, error) {
-	var cfg RelayConfig
-	if err := decodeStrictYAML(raw, &cfg); err != nil {
+	doc, err := ParseExpected(raw, KindRelay)
+	if err != nil {
 		return RelayConfig{}, err
 	}
-	applyRelayDefaults(&cfg)
-	if err := expandRelayPaths(&cfg); err != nil {
-		return RelayConfig{}, err
+	return *doc.Relay, nil
+}
+
+func extractDocumentKind(raw []byte) (Kind, error) {
+	var doc yaml.Node
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(&doc); err != nil {
+		if errors.Is(err, io.EOF) {
+			return "", errors.New("configuration file is empty")
+		}
+		return "", fmt.Errorf("decode YAML: %w", err)
 	}
-	if err := populateDefaultRelayKeysDir(&cfg); err != nil {
-		return RelayConfig{}, err
+	var trailing yaml.Node
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return "", errors.New("configuration must contain a single YAML document")
+		}
+		return "", fmt.Errorf("unexpected trailing YAML content: %w", err)
 	}
-	if err := cfg.Validate(); err != nil {
-		return RelayConfig{}, err
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
+		return "", errors.New("configuration file is empty")
 	}
-	return cfg, nil
+
+	root := derefAlias(doc.Content[0])
+	if root.Kind == yaml.ScalarNode && root.Tag == "!!null" {
+		return "", errors.New("configuration file is empty")
+	}
+	if root.Kind != yaml.MappingNode {
+		return "", errors.New("configuration must be a YAML mapping")
+	}
+
+	var (
+		found   bool
+		rawKind string
+	)
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		keyNode := derefAlias(root.Content[i])
+		valNode := derefAlias(root.Content[i+1])
+		if keyNode.Kind != yaml.ScalarNode || keyNode.Tag != "!!str" || keyNode.Value != "kind" {
+			continue
+		}
+		if found {
+			return "", errors.New("duplicate key \"kind\" in configuration")
+		}
+		if valNode.Kind == yaml.ScalarNode && valNode.Tag == "!!null" {
+			return "", fmt.Errorf("kind is required (must be %q or %q)", KindNode, KindRelay)
+		}
+		if valNode.Kind != yaml.ScalarNode || valNode.Tag != "!!str" {
+			return "", fmt.Errorf("kind must be a string (%q or %q)", KindNode, KindRelay)
+		}
+		found = true
+		rawKind = valNode.Value
+	}
+	if !found {
+		return "", fmt.Errorf("kind is required (must be %q or %q)", KindNode, KindRelay)
+	}
+	return ParseKind(rawKind)
 }
 
 func decodeStrictYAML(raw []byte, dst any) error {
@@ -367,7 +548,8 @@ func decodeStrictYAML(raw []byte, dst any) error {
 	return nil
 }
 
-func applyNodeDefaults(cfg *Config) {
+func applyNodeDefaults(cfg *NodeConfig) {
+	cfg.Kind = Kind(strings.TrimSpace(string(cfg.Kind)))
 	cfg.Name = strings.TrimSpace(cfg.Name)
 	cfg.Identity = strings.TrimSpace(cfg.Identity)
 	cfg.DataDir = strings.TrimSpace(cfg.DataDir)
@@ -375,9 +557,9 @@ func applyNodeDefaults(cfg *Config) {
 	if cfg.Control != nil {
 		cfg.Control.Socket = strings.TrimSpace(cfg.Control.Socket)
 	}
-	cfg.SyncthingBin = strings.TrimSpace(cfg.SyncthingBin)
-	if cfg.SyncthingBin == "" {
-		cfg.SyncthingBin = DefaultSyncthingBin
+	cfg.Binary = strings.TrimSpace(cfg.Binary)
+	if cfg.Binary == "" {
+		cfg.Binary = DefaultSyncthingBin
 	}
 
 	for i, addr := range cfg.Transport.Listen {
@@ -430,14 +612,15 @@ func applyNodeDefaults(cfg *Config) {
 }
 
 func applyRelayDefaults(cfg *RelayConfig) {
-	cfg.KeysDir = strings.TrimSpace(cfg.KeysDir)
+	cfg.Kind = Kind(strings.TrimSpace(string(cfg.Kind)))
+	cfg.Identity = strings.TrimSpace(cfg.Identity)
+	cfg.Binary = strings.TrimSpace(cfg.Binary)
 	cfg.Listen = strings.TrimSpace(cfg.Listen)
 	cfg.ExtAddress = strings.TrimSpace(cfg.ExtAddress)
 	cfg.Protocol = strings.TrimSpace(cfg.Protocol)
 	cfg.TokenFile = strings.TrimSpace(cfg.TokenFile)
-	cfg.PerSessionRate = strings.TrimSpace(cfg.PerSessionRate)
-	cfg.GlobalRate = strings.TrimSpace(cfg.GlobalRate)
-	cfg.StrelaysrvBin = strings.TrimSpace(cfg.StrelaysrvBin)
+	cfg.Limits.PerSession = strings.TrimSpace(cfg.Limits.PerSession)
+	cfg.Limits.Global = strings.TrimSpace(cfg.Limits.Global)
 
 	if cfg.Listen == "" {
 		cfg.Listen = DefaultRelayListen
@@ -445,8 +628,8 @@ func applyRelayDefaults(cfg *RelayConfig) {
 	if cfg.Protocol == "" {
 		cfg.Protocol = DefaultRelayProtocol
 	}
-	if cfg.StrelaysrvBin == "" {
-		cfg.StrelaysrvBin = DefaultStrelaysrvBin
+	if cfg.Binary == "" {
+		cfg.Binary = DefaultStrelaysrvBin
 	}
 }
 
@@ -478,7 +661,7 @@ func ExpandHomePath(raw string) (string, error) {
 	return trimmedHome + filepath.FromSlash(raw[1:]), nil
 }
 
-func expandNodePaths(cfg *Config) error {
+func expandNodePaths(cfg *NodeConfig) error {
 	var err error
 	if cfg.Identity, err = expandFieldPath("identity", cfg.Identity); err != nil {
 		return err
@@ -494,7 +677,7 @@ func expandNodePaths(cfg *Config) error {
 			return err
 		}
 	}
-	if cfg.SyncthingBin, err = expandFieldPath("syncthing_bin", cfg.SyncthingBin); err != nil {
+	if cfg.Binary, err = expandFieldPath("binary", cfg.Binary); err != nil {
 		return err
 	}
 	for _, name := range sortedKeys(cfg.Transport.Relays) {
@@ -527,13 +710,13 @@ func expandNodePaths(cfg *Config) error {
 
 func expandRelayPaths(cfg *RelayConfig) error {
 	var err error
-	if cfg.KeysDir, err = expandFieldPath("keys_dir", cfg.KeysDir); err != nil {
+	if cfg.Identity, err = expandFieldPath("identity", cfg.Identity); err != nil {
 		return err
 	}
 	if cfg.TokenFile, err = expandFieldPath("token_file", cfg.TokenFile); err != nil {
 		return err
 	}
-	if cfg.StrelaysrvBin, err = expandFieldPath("strelaysrv_bin", cfg.StrelaysrvBin); err != nil {
+	if cfg.Binary, err = expandFieldPath("binary", cfg.Binary); err != nil {
 		return err
 	}
 	return nil
@@ -565,11 +748,11 @@ func DefaultDataDir() (string, error) {
 	return filepath.Join(base, "data"), nil
 }
 
-// DefaultRelayKeysDir returns the default persistent keys directory for a private relay.
-func DefaultRelayKeysDir() (string, error) {
+// DefaultRelayIdentityDir returns the default persistent identity directory for a private relay.
+func DefaultRelayIdentityDir() (string, error) {
 	userCfgDir, _ := os.UserConfigDir()
 	homeDir, _ := os.UserHomeDir()
-	return resolveRelayKeysDir(
+	return resolveRelayIdentityDir(
 		os.Getenv("STATE_DIRECTORY"),
 		os.Getenv("XDG_DATA_HOME"),
 		userCfgDir,
@@ -618,7 +801,7 @@ func resolveDefaultControlSocket(xdgRuntimeDir, userCacheDir, goos string, isRoo
 	return "", errors.New("cannot determine default control.socket path; set an explicit absolute path")
 }
 
-func populateDefaultNodeStateDirs(cfg *Config) error {
+func populateDefaultNodeStateDirs(cfg *NodeConfig) error {
 	if cfg.Identity == "" {
 		dir, err := DefaultIdentityDir()
 		if err != nil {
@@ -643,13 +826,13 @@ func populateDefaultNodeStateDirs(cfg *Config) error {
 	return nil
 }
 
-func populateDefaultRelayKeysDir(cfg *RelayConfig) error {
-	if cfg.KeysDir == "" {
-		dir, err := DefaultRelayKeysDir()
+func populateDefaultRelayIdentityDir(cfg *RelayConfig) error {
+	if cfg.Identity == "" {
+		dir, err := DefaultRelayIdentityDir()
 		if err != nil {
-			return fmt.Errorf("keys_dir: %w", err)
+			return fmt.Errorf("identity: %w", err)
 		}
-		cfg.KeysDir = dir
+		cfg.Identity = dir
 	}
 	return nil
 }
@@ -677,24 +860,33 @@ func resolveNodeStateDir(systemdStateDir, xdgDataHome, userConfigDir, homeDir, g
 	return "", errors.New("cannot determine default state directory; set path explicitly or configure HOME")
 }
 
-func resolveRelayKeysDir(systemdStateDir, xdgDataHome, userConfigDir, homeDir, goos string, isRoot bool) (string, error) {
+func resolveRelayIdentityDir(systemdStateDir, xdgDataHome, userConfigDir, homeDir, goos string, isRoot bool) (string, error) {
 	for _, entry := range filepath.SplitList(systemdStateDir) {
 		if trimmed := strings.TrimSpace(entry); trimmed != "" && filepath.IsAbs(trimmed) {
-			return filepath.Join(filepath.Clean(trimmed), "keys"), nil
+			return filepath.Join(filepath.Clean(trimmed), "identity"), nil
 		}
 	}
 	if goos == "linux" && isRoot {
-		return filepath.Join("/var/lib", AppName+"-relay", "keys"), nil
+		return filepath.Join("/var/lib", AppName+"-relay", "identity"), nil
 	}
 	base, err := resolveNodeStateDir("", xdgDataHome, userConfigDir, homeDir, goos, isRoot)
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(base, "relay-keys"), nil
+	return filepath.Join(base, "relay-identity"), nil
 }
 
-// Validate checks all structural, addressing, reference, and security invariants of Config.
-func (cfg Config) Validate() error {
+// Validate checks all structural, addressing, reference, and security invariants of NodeConfig.
+func (cfg NodeConfig) Validate() error {
+	if cfg.Kind != KindNode {
+		if cfg.Kind == "" {
+			return fmt.Errorf("kind is required (must be %q)", KindNode)
+		}
+		return &KindMismatchError{Got: cfg.Kind, Expected: KindNode}
+	}
+	if strings.ContainsRune(cfg.Binary, 0) {
+		return errors.New("binary must not contain NUL bytes")
+	}
 	if err := validateAbsPath("identity", cfg.Identity); err != nil {
 		return err
 	}
@@ -749,7 +941,7 @@ func (cfg Config) Validate() error {
 	return nil
 }
 
-func (cfg Config) validateTransport() error {
+func (cfg NodeConfig) validateTransport() error {
 	seenListen := make(map[string]struct{}, len(cfg.Transport.Listen))
 	for _, rawAddr := range cfg.Transport.Listen {
 		addr := strings.TrimSpace(rawAddr)
@@ -793,7 +985,7 @@ func (cfg Config) validateTransport() error {
 	return nil
 }
 
-func (cfg Config) validatePeers() error {
+func (cfg NodeConfig) validatePeers() error {
 	seenDeviceIDs := make(map[identity.DeviceID]string, len(cfg.Peers))
 	for _, name := range sortedKeys(cfg.Peers) {
 		peer := cfg.Peers[name]
@@ -841,7 +1033,7 @@ func (cfg Config) validatePeers() error {
 	return nil
 }
 
-func (cfg Config) validateFolders() error {
+func (cfg NodeConfig) validateFolders() error {
 	cleanIdentity := filepath.Clean(cfg.Identity)
 	cleanDataDir := filepath.Clean(cfg.DataDir)
 	var cleanRuntimeDir string
@@ -1026,7 +1218,16 @@ func validateFolderVersioning(id string, folder FolderConfig, cleanFolderPath, c
 
 // Validate checks all structural and transport invariants of RelayConfig.
 func (cfg RelayConfig) Validate() error {
-	if err := validateAbsPath("keys_dir", cfg.KeysDir); err != nil {
+	if cfg.Kind != KindRelay {
+		if cfg.Kind == "" {
+			return fmt.Errorf("kind is required (must be %q)", KindRelay)
+		}
+		return &KindMismatchError{Got: cfg.Kind, Expected: KindRelay}
+	}
+	if strings.ContainsRune(cfg.Binary, 0) {
+		return errors.New("binary must not contain NUL bytes")
+	}
+	if err := validateAbsPath("identity", cfg.Identity); err != nil {
 		return err
 	}
 	if err := validateHostPort(cfg.Listen, true); err != nil {
@@ -1047,22 +1248,22 @@ func (cfg RelayConfig) Validate() error {
 			return err
 		}
 	}
-	if cfg.PerSessionRate != "" {
-		bps, err := ParseByteRate(cfg.PerSessionRate)
+	if cfg.Limits.PerSession != "" {
+		bps, err := ParseByteRate(cfg.Limits.PerSession)
 		if err != nil {
-			return fmt.Errorf("per_session_rate: %w", err)
+			return fmt.Errorf("limits.per_session: %w", err)
 		}
 		if bps > math.MaxInt32/2 {
-			return fmt.Errorf("per_session_rate %q exceeds strelaysrv maximum supported bytes/s", cfg.PerSessionRate)
+			return fmt.Errorf("limits.per_session %q exceeds strelaysrv maximum supported bytes/s", cfg.Limits.PerSession)
 		}
 	}
-	if cfg.GlobalRate != "" {
-		bps, err := ParseByteRate(cfg.GlobalRate)
+	if cfg.Limits.Global != "" {
+		bps, err := ParseByteRate(cfg.Limits.Global)
 		if err != nil {
-			return fmt.Errorf("global_rate: %w", err)
+			return fmt.Errorf("limits.global: %w", err)
 		}
 		if bps > math.MaxInt32/2 {
-			return fmt.Errorf("global_rate %q exceeds strelaysrv maximum supported bytes/s", cfg.GlobalRate)
+			return fmt.Errorf("limits.global %q exceeds strelaysrv maximum supported bytes/s", cfg.Limits.Global)
 		}
 	}
 	if cfg.NetworkTimeout != nil && cfg.NetworkTimeout.Std() == 0 {
@@ -1077,8 +1278,8 @@ func (cfg RelayConfig) Validate() error {
 	return nil
 }
 
-// LoadSecrets reads and validates every secret file referenced by Config.
-func (cfg Config) LoadSecrets() (Secrets, error) {
+// LoadSecrets reads and validates every secret file referenced by NodeConfig.
+func (cfg NodeConfig) LoadSecrets() (Secrets, error) {
 	secrets := Secrets{
 		RelayTokens:     make(map[string]string),
 		FolderPasswords: make(map[string]map[string]string),

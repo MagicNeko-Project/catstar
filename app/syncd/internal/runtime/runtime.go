@@ -66,7 +66,7 @@ type runtimePlan struct {
 
 // PlanRuntime validates identity, secrets, XML rendering, and folder mount status
 // completely in memory without creating directories or writing any files.
-func PlanRuntime(cfg config.Config, runtimeDir string, warn io.Writer) (PreparedRuntime, error) {
+func PlanRuntime(cfg config.NodeConfig, runtimeDir string, warn io.Writer) (PreparedRuntime, error) {
 	plan, err := buildRuntimePlan(cfg, runtimeDir, warn)
 	if err != nil {
 		return PreparedRuntime{}, err
@@ -82,7 +82,7 @@ func PlanRuntime(cfg config.Config, runtimeDir string, warn io.Writer) (Prepared
 // PrepareRuntime validates identity and secrets, materializes the ephemeral
 // Syncthing --config directory (config.xml + identity symlinks + optional API key),
 // and reconciles managed .stignore files only on mounted folders with .stfolder.
-func PrepareRuntime(cfg config.Config, runtimeDir string, warn io.Writer) (PreparedRuntime, error) {
+func PrepareRuntime(cfg config.NodeConfig, runtimeDir string, warn io.Writer) (PreparedRuntime, error) {
 	plan, err := buildRuntimePlan(cfg, runtimeDir, warn)
 	if err != nil {
 		return PreparedRuntime{}, err
@@ -144,7 +144,7 @@ func PrepareRuntime(cfg config.Config, runtimeDir string, warn io.Writer) (Prepa
 	}, nil
 }
 
-func buildRuntimePlan(cfg config.Config, runtimeDir string, warn io.Writer) (runtimePlan, error) {
+func buildRuntimePlan(cfg config.NodeConfig, runtimeDir string, warn io.Writer) (runtimePlan, error) {
 	cleanRuntime := filepath.Clean(runtimeDir)
 	cleanIdentity := filepath.Clean(cfg.Identity)
 	cleanData := filepath.Clean(cfg.DataDir)
@@ -209,7 +209,7 @@ func buildRuntimePlan(cfg config.Config, runtimeDir string, warn io.Writer) (run
 
 // InitFolders explicitly creates missing folder root directories and Syncthing-compatible
 // .stfolder markers, then reconciles managed .stignore files.
-func InitFolders(cfg config.Config) ([]FolderInitResult, error) {
+func InitFolders(cfg config.NodeConfig) ([]FolderInitResult, error) {
 	ids := sortedFolderIDs(cfg.Folders)
 	results := make([]FolderInitResult, 0, len(ids))
 
@@ -256,14 +256,14 @@ func InitFolders(cfg config.Config) ([]FolderInitResult, error) {
 
 // BuildSyncthingExec constructs the exact binary path, argv, and sanitized environment
 // for replacing the wrapper process with `syncthing serve`.
-func BuildSyncthingExec(cfg config.Config, prepared PreparedRuntime, baseEnv []string) (ExecSpec, error) {
-	binPath, err := exec.LookPath(cfg.SyncthingBin)
+func BuildSyncthingExec(cfg config.NodeConfig, prepared PreparedRuntime, baseEnv []string) (ExecSpec, error) {
+	binPath, err := exec.LookPath(cfg.Binary)
 	if err != nil {
-		return ExecSpec{}, fmt.Errorf("locate syncthing binary %q: %w", cfg.SyncthingBin, err)
+		return ExecSpec{}, fmt.Errorf("locate syncthing binary %q: %w", cfg.Binary, err)
 	}
 
 	argv := []string{
-		cfg.SyncthingBin,
+		cfg.Binary,
 		"serve",
 		"--config=" + prepared.RuntimeDir,
 		"--data=" + filepath.Clean(cfg.DataDir),
@@ -286,21 +286,22 @@ func BuildSyncthingExec(cfg config.Config, prepared PreparedRuntime, baseEnv []s
 	}, nil
 }
 
-// BuildRelayExec verifies relay keys, reads any configured token_file, and constructs
-// the locked-down private strelaysrv ExecSpec.
-func BuildRelayExec(cfg config.RelayConfig, baseEnv []string) (ExecSpec, error) {
-	if _, err := identity.LoadKeyPairDeviceID(cfg.KeysDir); err != nil {
-		return ExecSpec{}, fmt.Errorf("verify relay keys in %q (run `%s init --relay --dir %s` first): %w", cfg.KeysDir, config.AppName, cfg.KeysDir, err)
+// BuildRelayExec verifies relay identity, reads any configured token_file, and constructs
+// the locked-down private strelaysrv ExecSpec along with the verified relay Device ID.
+func BuildRelayExec(cfg config.RelayConfig, baseEnv []string) (ExecSpec, identity.DeviceID, error) {
+	relayID, err := identity.LoadKeyPairDeviceID(cfg.Identity)
+	if err != nil {
+		return ExecSpec{}, identity.EmptyDeviceID, fmt.Errorf("verify relay identity in %q (run `%s init --kind relay --dir %s` first): %w", cfg.Identity, config.AppName, cfg.Identity, err)
 	}
 
-	binPath, err := exec.LookPath(cfg.StrelaysrvBin)
+	binPath, err := exec.LookPath(cfg.Binary)
 	if err != nil {
-		return ExecSpec{}, fmt.Errorf("locate strelaysrv binary %q: %w", cfg.StrelaysrvBin, err)
+		return ExecSpec{}, identity.EmptyDeviceID, fmt.Errorf("locate strelaysrv binary %q: %w", cfg.Binary, err)
 	}
 
 	argv := []string{
-		cfg.StrelaysrvBin,
-		"-keys=" + cfg.KeysDir,
+		cfg.Binary,
+		"-keys=" + cfg.Identity,
 		"-listen=" + cfg.Listen,
 		"-protocol=" + cfg.Protocol,
 		"-pools=",
@@ -314,23 +315,23 @@ func BuildRelayExec(cfg config.RelayConfig, baseEnv []string) (ExecSpec, error) 
 	if cfg.TokenFile != "" {
 		token, err := config.ReadSecretFile(cfg.TokenFile)
 		if err != nil {
-			return ExecSpec{}, fmt.Errorf("token_file: %w", err)
+			return ExecSpec{}, identity.EmptyDeviceID, fmt.Errorf("token_file: %w", err)
 		}
 		argv = append(argv, "-token="+token)
 	}
-	if cfg.PerSessionRate != "" {
-		bps, err := config.ParseByteRate(cfg.PerSessionRate)
+	if cfg.Limits.PerSession != "" {
+		bps, err := config.ParseByteRate(cfg.Limits.PerSession)
 		if err != nil {
-			return ExecSpec{}, fmt.Errorf("per_session_rate: %w", err)
+			return ExecSpec{}, identity.EmptyDeviceID, fmt.Errorf("limits.per_session: %w", err)
 		}
 		if bps > 0 {
 			argv = append(argv, "-per-session-rate="+strconv.FormatInt(bps, 10))
 		}
 	}
-	if cfg.GlobalRate != "" {
-		bps, err := config.ParseByteRate(cfg.GlobalRate)
+	if cfg.Limits.Global != "" {
+		bps, err := config.ParseByteRate(cfg.Limits.Global)
 		if err != nil {
-			return ExecSpec{}, fmt.Errorf("global_rate: %w", err)
+			return ExecSpec{}, identity.EmptyDeviceID, fmt.Errorf("limits.global: %w", err)
 		}
 		if bps > 0 {
 			argv = append(argv, "-global-rate="+strconv.FormatInt(bps, 10))
@@ -354,7 +355,7 @@ func BuildRelayExec(cfg config.RelayConfig, baseEnv []string) (ExecSpec, error) 
 		Binary: binPath,
 		Argv:   argv,
 		Env:    env,
-	}, nil
+	}, relayID, nil
 }
 
 // RedactedArgv returns a copy of argv safe for logging or --dry-run output.

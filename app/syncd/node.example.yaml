@@ -1,9 +1,11 @@
-# Declarative node configuration for syncd.
+# Declarative node configuration (`kind: node`).
 # Keep this file read-only (0640) in /etc/syncd/<instance>.yaml.
 
+kind: node
 name: workstation
 identity: /var/lib/syncd/default/identity
 data_dir: /var/lib/syncd/default/data
+# binary: syncthing
 
 # Optional local-only control socket for CLI inspection (status/peers/rescan).
 # Omit (or set enabled: false) to disable Syncthing's HTTP/GUI stack (<gui enabled="false">).
