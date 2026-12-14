@@ -73,7 +73,7 @@ jobs:
     strategy:
       matrix:
         go-version: ["1.27"]
-        app: ["app/catstar-backup", "app/netheal", "app/rcrypt", "app/segproxy"]
+        app: ["app/catstar-backup", "app/netheal", "app/rcrypt", "app/segproxy", "app/syncd"]
         include:
           - app: app/segproxy
             apt-packages: restic rclone
