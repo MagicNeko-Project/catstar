@@ -238,7 +238,7 @@ func generateSelfSignedECDSA(commonName string) (certPEM, keyPEM, der []byte, er
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".syncd-tmp-*")
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
 		return err
 	}

@@ -23,9 +23,13 @@ import (
 )
 
 const (
+	AppName      = "syncd"
+	AppEnvPrefix = "SYNCD"
+
 	DefaultSyncthingBin    = "syncthing"
 	DefaultStrelaysrvBin   = "strelaysrv"
-	DefaultRuntimeDir      = "/run/syncd/runtime"
+	DefaultConfigDir       = "/etc/" + AppName
+	DefaultRuntimeDir      = "/run/" + AppName + "/runtime"
 	DefaultRelayListen     = ":22067"
 	DefaultRelayProtocol   = "tcp"
 	DefaultRescanInterval  = time.Hour
@@ -842,13 +846,13 @@ func resolveRuntimeDir(cfgRuntimeDir, systemdRuntimeDir, xdgRuntimeDir, userCach
 		}
 	}
 	if trimmed := strings.TrimSpace(xdgRuntimeDir); trimmed != "" && filepath.IsAbs(trimmed) {
-		return filepath.Join(filepath.Clean(trimmed), "syncd", "runtime")
+		return filepath.Join(filepath.Clean(trimmed), AppName, "runtime")
 	}
 	if goos == "linux" && isRoot {
 		return DefaultRuntimeDir
 	}
 	if trimmed := strings.TrimSpace(userCacheDir); trimmed != "" && filepath.IsAbs(trimmed) {
-		return filepath.Join(filepath.Clean(trimmed), "syncd", "runtime")
+		return filepath.Join(filepath.Clean(trimmed), AppName, "runtime")
 	}
 	return DefaultRuntimeDir
 }

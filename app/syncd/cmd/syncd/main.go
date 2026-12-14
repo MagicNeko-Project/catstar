@@ -26,10 +26,10 @@ import (
 )
 
 const (
-	defaultNodeConfigPath  = "/etc/syncd/config.yaml"
-	defaultRelayConfigPath = "/etc/syncd/relay.yaml"
-	envNodeConfigPath      = "SYNCD_CONFIG"
-	envRelayConfigPath     = "SYNCD_RELAY_CONFIG"
+	defaultNodeConfigPath  = config.DefaultConfigDir + "/config.yaml"
+	defaultRelayConfigPath = config.DefaultConfigDir + "/relay.yaml"
+	envNodeConfigPath      = config.AppEnvPrefix + "_CONFIG"
+	envRelayConfigPath     = config.AppEnvPrefix + "_RELAY_CONFIG"
 )
 
 var (
@@ -119,7 +119,7 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, `Usage: syncd <subcommand> [flags]
+	fmt.Fprintf(w, `Usage: %s <subcommand> [flags]
 
 Subcommands:
   init           Generate persistent ECDSA P-384 cert.pem/key.pem (if absent) and print Device ID
@@ -134,7 +134,8 @@ Subcommands:
   peers          Inspect peer connection status via control_socket
   conflicts      Scan mounted folders for Syncthing conflict copies
   rescan         Trigger a folder rescan via control_socket
-  version        Print version and build metadata`)
+  version        Print version and build metadata
+`, config.AppName)
 }
 
 func cmdInit(args []string, stdout, stderr io.Writer) int {
@@ -362,7 +363,7 @@ func cmdRender(args []string, stdout, stderr io.Writer) int {
 
 	localID, err := identity.LoadDeviceIDFromCert(filepath.Join(cfg.Identity, identity.CertFilename))
 	if err != nil {
-		fmt.Fprintf(stderr, "load local identity (run `syncd init -c %s` first): %v\n", resolvedCfg, err)
+		fmt.Fprintf(stderr, "load local identity (run `%s init -c %s` first): %v\n", config.AppName, resolvedCfg, err)
 		return 1
 	}
 
@@ -905,7 +906,7 @@ func resolveConfigPathWith(flagValue, envValue, userConfigDir, systemPath, filen
 
 	var userPath string
 	if trimmed := strings.TrimSpace(userConfigDir); trimmed != "" && filepath.IsAbs(trimmed) {
-		userPath = filepath.Join(filepath.Clean(trimmed), "syncd", filename)
+		userPath = filepath.Join(filepath.Clean(trimmed), config.AppName, filename)
 	}
 
 	if isRoot {

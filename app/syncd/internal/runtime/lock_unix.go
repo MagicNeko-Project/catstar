@@ -8,10 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"github.com/MagicNeko-Project/syncd/internal/config"
 )
 
 const (
-	syncdLockFilename     = ".syncd.lock"
+	runLockFilename       = "." + config.AppName + ".lock"
 	syncthingLockFilename = "syncthing.lock"
 )
 
@@ -33,7 +35,7 @@ func AcquireRunLock(dataDir string) (*RunLock, error) {
 		return nil, fmt.Errorf("create data directory %q: %w", cleanData, err)
 	}
 
-	lockPath := filepath.Join(cleanData, syncdLockFilename)
+	lockPath := filepath.Join(cleanData, runLockFilename)
 	// Intentionally omit O_CLOEXEC so the lock remains held by the execve'd syncthing
 	// process and is released automatically by the kernel on exit (including SIGKILL).
 	fd, err := syscall.Open(lockPath, syscall.O_CREAT|syscall.O_RDWR, 0o600)
@@ -43,7 +45,7 @@ func AcquireRunLock(dataDir string) (*RunLock, error) {
 	if err := flockRetry(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = syscall.Close(fd)
 		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, fmt.Errorf("another syncd instance is already running for data_dir %q (lock held on %s)", cleanData, lockPath)
+			return nil, fmt.Errorf("another %s instance is already running for data_dir %q (lock held on %s)", config.AppName, cleanData, lockPath)
 		}
 		return nil, fmt.Errorf("acquire run lock %q: %w", lockPath, err)
 	}

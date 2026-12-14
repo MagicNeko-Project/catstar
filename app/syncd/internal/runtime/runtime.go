@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	managedIgnoreHeader = "// Managed by syncd; do not edit manually.\n"
+	managedIgnoreHeader = "// Managed by " + config.AppName + "; do not edit manually.\n"
 	stignoreFilename    = ".stignore"
 	stfolderMarker      = ".stfolder"
 	configXMLFilename   = "config.xml"
@@ -160,7 +160,7 @@ func buildRuntimePlan(cfg config.Config, runtimeDir string, warn io.Writer) (run
 
 	localID, err := identity.LoadKeyPairDeviceID(cleanIdentity)
 	if err != nil {
-		return runtimePlan{}, fmt.Errorf("verify local identity (run `syncd init` first): %w", err)
+		return runtimePlan{}, fmt.Errorf("verify local identity (run `%s init` first): %w", config.AppName, err)
 	}
 
 	secrets, err := cfg.LoadSecrets()
@@ -290,7 +290,7 @@ func BuildSyncthingExec(cfg config.Config, prepared PreparedRuntime, baseEnv []s
 // the locked-down private strelaysrv ExecSpec.
 func BuildRelayExec(cfg config.RelayConfig, baseEnv []string) (ExecSpec, error) {
 	if _, err := identity.LoadKeyPairDeviceID(cfg.KeysDir); err != nil {
-		return ExecSpec{}, fmt.Errorf("verify relay keys in %q (run `syncd init --relay --dir %s` first): %w", cfg.KeysDir, cfg.KeysDir, err)
+		return ExecSpec{}, fmt.Errorf("verify relay keys in %q (run `%s init --relay --dir %s` first): %w", cfg.KeysDir, config.AppName, cfg.KeysDir, err)
 	}
 
 	binPath, err := exec.LookPath(cfg.StrelaysrvBin)
@@ -485,7 +485,7 @@ func ensureSymlink(target, linkPath string) error {
 	if err != nil {
 		return err
 	}
-	tmpLink := filepath.Join(dir, ".syncd-link-"+suffix)
+	tmpLink := filepath.Join(dir, "."+config.AppName+"-link-"+suffix)
 	if err := os.Symlink(target, tmpLink); err != nil {
 		return err
 	}
@@ -498,7 +498,7 @@ func ensureSymlink(target, linkPath string) error {
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".syncd-tmp-*")
+	tmp, err := os.CreateTemp(dir, "."+config.AppName+"-tmp-*")
 	if err != nil {
 		return err
 	}
