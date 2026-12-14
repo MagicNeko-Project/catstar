@@ -424,3 +424,77 @@ folders:
 		t.Fatalf("unexpected staggered-forever versioning: %+v", stagInf)
 	}
 }
+
+func TestRenderLocalDiscoveryAddsDynamicToPeers(t *testing.T) {
+	localID := testID("local-disc-self")
+	relayID := testID("local-disc-relay")
+	relayOnlyID := testID("local-disc-relay-only")
+	epAndRelayID := testID("local-disc-ep-relay")
+	epOnlyID := testID("local-disc-ep-only")
+	roamingID := testID("local-disc-roaming")
+
+	cfg, err := config.Parse([]byte(`
+identity: /var/lib/syncd/identity
+data_dir: /var/lib/syncd/data
+transport:
+  listen:
+    - tcp://0.0.0.0:22000
+  local_discovery: true
+  relays:
+    primary:
+      address: relay.example.com:22067
+      id: ` + relayID.String() + `
+peers:
+  relay-only:
+    id: ` + relayOnlyID.String() + `
+    relays: [primary]
+  endpoint-and-relay:
+    id: ` + epAndRelayID.String() + `
+    endpoints:
+      - tcp://10.10.0.2:22000
+    relays: [primary]
+  endpoint-only:
+    id: ` + epOnlyID.String() + `
+    endpoints:
+      - tcp://vps.example.com:22000
+  roaming:
+    id: ` + roamingID.String() + `
+`))
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+
+	rendered, err := Render(cfg, Options{LocalDeviceID: localID})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	doc := decodeWithSyncthingDefaults(t, rendered)
+
+	if !doc.Options.LocalAnnounceEnabled || !doc.Options.AnnounceLANAddresses {
+		t.Fatalf("expected local discovery enabled in options: %+v", doc.Options)
+	}
+	if doc.Options.GlobalAnnounceEnabled || doc.Options.NATEnabled || doc.Options.StunKeepaliveStartS != 0 || doc.Options.StunKeepaliveMinS != 0 {
+		t.Fatalf("local_discovery must not relax global/NAT/STUN lockdown: %+v", doc.Options)
+	}
+	if !slices.Equal(doc.Options.GlobalAnnounceServers, []string{""}) || !slices.Equal(doc.Options.StunServers, []string{""}) {
+		t.Fatalf("expected explicit empty globalAnnounceServer/stunServer: %+v", doc.Options)
+	}
+
+	wantRelayURI := "relay://relay.example.com:22067/?id=" + relayID.String()
+	devByName := make(map[string]xmlDevice, len(doc.Devices))
+	for _, d := range doc.Devices {
+		devByName[d.Name] = d
+	}
+
+	wantAddrs := map[string][]string{
+		"relay-only":         {wantRelayURI, "dynamic"},
+		"endpoint-and-relay": {"tcp://10.10.0.2:22000", wantRelayURI, "dynamic"},
+		"endpoint-only":      {"tcp://vps.example.com:22000", "dynamic"},
+		"roaming":            {"dynamic"},
+	}
+	for name, want := range wantAddrs {
+		if got := devByName[name].Addresses; !slices.Equal(got, want) {
+			t.Fatalf("peer %q addresses = %v, want %v", name, got, want)
+		}
+	}
+}

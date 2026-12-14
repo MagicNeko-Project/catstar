@@ -163,18 +163,22 @@ func buildDevices(
 		peer := cfg.Peers[name]
 		peerID := peerIDs[name]
 
-		addresses := make([]string, 0, len(peer.Endpoints)+len(peer.Relays))
+		extra := 0
+		if cfg.Transport.LocalDiscovery || (len(peer.Endpoints) == 0 && len(peer.Relays) == 0) {
+			extra = 1
+		}
+		addresses := make([]string, 0, len(peer.Endpoints)+len(peer.Relays)+extra)
 		for _, ep := range peer.Endpoints {
 			addresses = append(addresses, strings.TrimSpace(ep))
 		}
 		for _, relayName := range peer.Relays {
 			addresses = append(addresses, relayURIs[relayName])
 		}
-		// Roaming NAT peer with no direct endpoint or relay falls back to "dynamic";
-		// with discovery disabled this performs zero outbound network I/O while
-		// still accepting inbound connections authenticated by Device ID.
-		if len(addresses) == 0 {
-			addresses = []string{"dynamic"}
+		// Include "dynamic" when local_discovery is enabled (Syncthing's resolveDeviceAddrs
+		// only queries local discovery for peers with "dynamic") or for roaming peers with
+		// no static addresses (zero outbound I/O when all discovery is disabled).
+		if cfg.Transport.LocalDiscovery || len(addresses) == 0 {
+			addresses = append(addresses, "dynamic")
 		}
 
 		entries = append(entries, deviceWithID{

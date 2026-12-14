@@ -8,7 +8,7 @@ Stateless declarative compiler and `execve` launcher for hardened, private Synct
 
 - **Traffic lockdown enforced on every render:**
   - Global discovery disabled (`globalAnnounceEnabled=false`, explicit empty `<globalAnnounceServer>`).
-  - Local LAN discovery disabled by default (`localAnnounceEnabled=false`; opt-in via `transport.local_discovery: true`).
+  - Local LAN discovery disabled by default (`localAnnounceEnabled=false`; opt-in via `transport.local_discovery: true`, which also includes `dynamic` on peer device addresses so Syncthing discovers and upgrades to direct LAN links alongside private relays while global discovery remains disabled; direct LAN connections require `transport.listen` on at least one peer).
   - UPnP/NAT-PMP disabled (`natEnabled=false`).
   - STUN disabled (`stunKeepaliveStartS=0`, `stunKeepaliveMinS=0`, explicit empty `<stunServer>`).
   - Public relay pool impossible: `<relaysEnabled>` is enabled only when explicit private `transport.relays` are configured, and `"default"`/`dynamic+...` addresses are rejected during YAML validation.
