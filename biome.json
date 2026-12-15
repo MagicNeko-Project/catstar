@@ -4,17 +4,6 @@
     "includes": ["scripts/**/*", "tests/node/**/*"]
   },
   "formatter": {
-    "enabled": true,
-    "indentStyle": "space",
-    "indentWidth": 2
-  },
-  "linter": {
-    "enabled": true,
-    "rules": {
-      "preset": "recommended"
-    }
-  },
-  "assist": {
-    "enabled": true
+    "indentStyle": "space"
   }
 }
