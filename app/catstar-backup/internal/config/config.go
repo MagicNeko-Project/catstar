@@ -527,7 +527,7 @@ var allowedOpenSSLCiphers = map[string]struct{}{
 	"aes-128-cfb": {}, "aes-192-cfb": {}, "aes-256-cfb": {},
 	"aes-128-ofb": {}, "aes-192-ofb": {}, "aes-256-ofb": {},
 	"aes128": {}, "aes192": {}, "aes256": {},
-	"chacha20": {},
+	"chacha20":         {},
 	"camellia-128-cbc": {}, "camellia-192-cbc": {}, "camellia-256-cbc": {},
 	"camellia-128-ctr": {}, "camellia-192-ctr": {}, "camellia-256-ctr": {},
 	"camellia-128-cfb": {}, "camellia-192-cfb": {}, "camellia-256-cfb": {},
