@@ -918,14 +918,10 @@ def archive_single_repository(
                         f"  Creating bundle: {target_bundle_path.relative_to(destination_root)}..."
                     )
 
-                bundle_arguments = [
-                    "bundle",
-                    "create",
-                    str(target_bundle_path),
-                    "--all",
-                ]
+                bundle_arguments = ["bundle", "create"]
                 if verbose:
                     bundle_arguments.append("--progress")
+                bundle_arguments.extend([str(target_bundle_path), "--all"])
                 run_git_command(
                     bundle_arguments,
                     working_directory=working_git_path,

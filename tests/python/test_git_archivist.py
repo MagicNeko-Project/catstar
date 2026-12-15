@@ -674,6 +674,22 @@ class TestGitArchivist(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertFalse(target_list.exists())
 
+    def test_verbose_bundle_creation(self) -> None:
+        """Tests that -v/--verbose succeeds with real git bundle create --progress."""
+        exit_code = main(
+            [
+                "-v",
+                "-d",
+                str(self.destination_directory),
+                str(self.repo_directory),
+            ]
+        )
+        self.assertEqual(exit_code, 0)
+
+        symlink_path = self.destination_directory / "test_repo.bundle"
+        self.assertTrue(symlink_path.is_symlink())
+        self.assertTrue(symlink_path.resolve().exists())
+
 
 if __name__ == "__main__":
     unittest.main()
