@@ -17,5 +17,7 @@ node_modules/
 
 app/*/bin/
 worktree_test_head/
+tests/
+AGENTS.md
 
 .dockerignore
