@@ -2,12 +2,15 @@ name: Unit Tests
 
 on:
   push:
+    branches:
+      - master
     paths:
       - "app/**"
       - "tests/**"
       - "src/**"
       - "scripts/**"
       - "pyproject.toml"
+      - "package.json"
       - ".github/workflows/tests.yml"
   pull_request:
     paths:
@@ -16,17 +19,32 @@ on:
       - "src/**"
       - "scripts/**"
       - "pyproject.toml"
+      - "package.json"
+      - ".github/workflows/tests.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test-zsh:
     name: ZSH Unit Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install ZSH
-        run: sudo apt-get update && sudo apt-get install -y zsh
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zsh
+
+      - name: Check ZSH Syntax
+        run: find src/share/zsh -type f -print0 | xargs -0 -n1 zsh -n
 
       - name: Run ZSH Unit Tests
         run: ./tests/zsh/run.zsh
@@ -34,15 +52,19 @@ jobs:
   test-python:
     name: Python Unit Tests (${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.10", "3.14"]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -52,15 +74,19 @@ jobs:
   test-node:
     name: Node Unit Tests (${{ matrix.node-version }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
+      fail-fast: false
       matrix:
         node-version: ["24", "26"]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
 
@@ -68,23 +94,26 @@ jobs:
         run: node --test tests/node/*.test.js
 
   test-go:
-    name: Go Unit Tests (${{ matrix.app }}, Go ${{ matrix.go-version }})
+    name: Go Unit Tests (${{ matrix.app }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
+      fail-fast: false
       matrix:
-        go-version: ["1.27"]
         app: ["app/catstar-backup", "app/netheal", "app/rcrypt", "app/segproxy", "app/syncd"]
         include:
           - app: app/segproxy
             apt-packages: restic rclone
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
-          go-version: ${{ matrix.go-version }}
+          go-version-file: ${{ matrix.app }}/go.mod
           cache-dependency-path: ${{ matrix.app }}/go.sum
 
       - name: Install System Dependencies

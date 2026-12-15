@@ -3,22 +3,35 @@ name: Ansible CI
 
 on:
   push:
+    branches:
+      - master
     paths:
       - "ansible/**"
       - ".github/workflows/ansible.yml"
   pull_request:
     paths:
       - "ansible/**"
+      - ".github/workflows/ansible.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   ci:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 

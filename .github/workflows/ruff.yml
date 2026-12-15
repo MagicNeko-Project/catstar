@@ -3,15 +3,27 @@ name: Ruff CI
 
 on:
   push:
+    branches:
+      - master
   pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   ruff:
     name: Run Ruff CI
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Run Ruff Linter
         uses: astral-sh/ruff-action@v4.1.0
