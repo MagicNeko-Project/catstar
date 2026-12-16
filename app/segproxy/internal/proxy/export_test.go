@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/MagicNeko-Project/segproxy/internal/format"
@@ -580,4 +581,35 @@ func TestExportAllReposAcrossModesAndResume(t *testing.T) {
 	assertFileBytes(t, filepath.Join(destRaw, "alice", "config"), aliceCfg)
 	assertFileBytes(t, filepath.Join(destRaw, "alice", "laptop", "config"), laptopCfg)
 	assertFileBytes(t, filepath.Join(destRaw, "retired", "config"), retiredCfg)
+}
+
+func TestExportAllReposResumeEmptyRepoRejectsExistingConfig(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	st, err := store.Open(srcDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.EnsureRepo(ctx, "empty-repo", 10); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	destDir := filepath.Join(t.TempDir(), "dest")
+	if err := os.MkdirAll(filepath.Join(destDir, "empty-repo"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(destDir, "empty-repo", "config"), []byte(`{"id":"foreign"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = Export(ctx, ExportConfig{
+		DestDir:  destDir,
+		DataDir:  srcDir,
+		AllRepos: true,
+		Resume:   true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "has no config") {
+		t.Fatalf("expected fail-closed config error for empty registered repo, got: %v", err)
+	}
 }

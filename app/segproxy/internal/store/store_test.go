@@ -825,3 +825,69 @@ func TestStoreDeleteRepoAndUndeleteRoundtrip(t *testing.T) {
 		t.Fatalf("ListRepos after reviving root = %+v, err=%v", repos, err)
 	}
 }
+
+func TestStoreDeleteRepoWhileFlushing(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	if err := st.EnsureRepo(ctx, "flushing-repo", 10); err != nil {
+		t.Fatal(err)
+	}
+	dataSHA := sha256.Sum256([]byte("inflight-data"))
+	dataName := hex.EncodeToString(dataSHA[:])
+	if _, err := st.UpsertStagedObject(ctx, "flushing-repo", format.TypeData, dataName, 13, dataSHA, "stg-inflight", 11); err != nil {
+		t.Fatal(err)
+	}
+
+	// Claim object into FLUSHING state (simulating an in-flight segment upload).
+	batch, err := st.ClaimStagedBatch(ctx, 0, 1<<20, false)
+	if err != nil || len(batch) != 1 {
+		t.Fatalf("ClaimStagedBatch = (%d, %v), want 1", len(batch), err)
+	}
+
+	// Delete the repo while the object is FLUSHING.
+	delRes, err := st.DeleteRepo(ctx, "flushing-repo", 50)
+	if err != nil || delRes.Tombstoned != 1 {
+		t.Fatalf("DeleteRepo = (%+v, %v), want Tombstoned=1", delRes, err)
+	}
+	if exists, _ := st.RepoExists(ctx, "flushing-repo"); exists {
+		t.Fatal("flushing-repo should not exist after DeleteRepo")
+	}
+
+	// Complete the in-flight flush: CommitFlushedSegment must preserve TOMBSTONED live_state.
+	outcomes, err := st.CommitFlushedSegment(ctx, "01ARZ3NDEKTSV4RRFFQ69G5FAV", 256, 55, []FlushedItemPlacement{
+		{
+			Repo:          batch[0].Repo,
+			Type:          batch[0].Type,
+			Name:          batch[0].Name,
+			SHA256:        batch[0].SHA256,
+			Gen:           batch[0].Gen,
+			StagingName:   batch[0].StagingName,
+			PayloadOffset: 48,
+		},
+	})
+	if err != nil || len(outcomes) != 1 || outcomes[0].LiveState != "TOMBSTONED" {
+		t.Fatalf("CommitFlushedSegment outcomes = (%+v, %v), want 1 TOMBSTONED", outcomes, err)
+	}
+	if exists, _ := st.RepoExists(ctx, "flushing-repo"); exists {
+		t.Fatal("flushing-repo must remain deleted after in-flight segment commits")
+	}
+
+	// Undelete revives the flushed object and re-registers the repo.
+	repoName := "flushing-repo"
+	revived, err := st.Undelete(ctx, &repoName, 40, nil)
+	if err != nil || revived != 1 {
+		t.Fatalf("Undelete = (%d, %v), want 1", revived, err)
+	}
+	if exists, _ := st.RepoExists(ctx, "flushing-repo"); !exists {
+		t.Fatal("flushing-repo must exist again after Undelete")
+	}
+	rec, ok, err := st.LookupActiveObject(ctx, "flushing-repo", format.TypeData, dataName)
+	if err != nil || !ok || rec.SyncState != "REMOTE" {
+		t.Fatalf("LookupActiveObject after Undelete = (%+v, ok=%v, err=%v), want REMOTE", rec, ok, err)
+	}
+}

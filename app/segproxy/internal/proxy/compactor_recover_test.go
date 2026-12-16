@@ -2421,13 +2421,27 @@ func TestDeleteRepoHandler404AndCompactorReclaim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(10 * time.Millisecond)
+	// Ensure at least 1 integer Unix second elapses so s.created_at <= minSegCreatedAt.
+	time.Sleep(1100 * time.Millisecond)
 	rep, err := comp.CompactOnceReport(ctx)
 	if err != nil {
 		t.Fatalf("CompactOnceReport failed: %v", err)
 	}
-	if rep.TombstonesPurged != 2 || rep.SegmentsRepacked != 1 || rep.DrainingDeleted != 1 {
-		t.Fatalf("CompactOnceReport = %+v, want TombstonesPurged=2 SegmentsRepacked=1 DrainingDeleted=1", rep)
+	if rep.TombstonesPurged != 2 || rep.SegmentsRepacked != 1 {
+		t.Fatalf("CompactOnceReport = %+v, want TombstonesPurged=2 SegmentsRepacked=1", rep)
+	}
+	drainingDeleted := rep.DrainingDeleted
+	if drainingDeleted == 0 {
+		// If drain_until crossed an integer Unix second boundary during CompactOnceReport, wait one second and sweep again.
+		time.Sleep(1100 * time.Millisecond)
+		rep2, err := comp.CompactOnceReport(ctx)
+		if err != nil {
+			t.Fatalf("second CompactOnceReport failed: %v", err)
+		}
+		drainingDeleted += rep2.DrainingDeleted
+	}
+	if drainingDeleted != 1 {
+		t.Fatalf("total DrainingDeleted = %d, want 1", drainingDeleted)
 	}
 	activeSegs, err := st.ActiveSegments(ctx)
 	if err != nil || len(activeSegs) != 1 {

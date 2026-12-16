@@ -793,6 +793,89 @@ func TestE2EMultiRepoPrivateReposAndExport(t *testing.T) {
 	verifyRestoredTree(t, restoreAlice, srcAlice, aliceFiles)
 }
 
+func TestE2EAllReposExportAndDeleteRepoLifecycle(t *testing.T) {
+	if _, err := exec.LookPath("restic"); err != nil {
+		t.Skip("restic not installed")
+	}
+
+	binPath := buildSegproxyBinary(t)
+	dav := newFaultWebDAVServer()
+	defer dav.Close()
+
+	dataDir := filepath.Join(t.TempDir(), "segdata")
+	proc := startSegproxy(t, binPath, dataDir, dav.URL(), "")
+	defer proc.stopGraceful(t)
+
+	rootPass := filepath.Join(t.TempDir(), "root.pass")
+	alicePass := filepath.Join(t.TempDir(), "alice.pass")
+	_ = os.WriteFile(rootPass, []byte("root-repo-pw\n"), 0o600)
+	_ = os.WriteFile(alicePass, []byte("alice-repo-pw\n"), 0o600)
+
+	rootRepo := fmt.Sprintf("rest:http://%s/", proc.listen)
+	aliceRepo := fmt.Sprintf("rest:http://%s/alice/laptop/", proc.listen)
+	rootCache := filepath.Join(t.TempDir(), "rc-root")
+	aliceCache := filepath.Join(t.TempDir(), "rc-alice")
+
+	runRestic(t, rootRepo, rootPass, rootCache, "init")
+	runRestic(t, aliceRepo, alicePass, aliceCache, "init")
+
+	srcRoot := filepath.Join(t.TempDir(), "src-root")
+	rootFiles := map[string][]byte{"root.txt": []byte("root repo payload")}
+	writeSampleTree(t, srcRoot, rootFiles)
+	runRestic(t, rootRepo, rootPass, rootCache, "backup", srcRoot)
+
+	srcAlice := filepath.Join(t.TempDir(), "src-alice")
+	aliceFiles := map[string][]byte{"laptop.txt": []byte("alice laptop payload")}
+	writeSampleTree(t, srcAlice, aliceFiles)
+	runRestic(t, aliceRepo, alicePass, aliceCache, "backup", srcAlice)
+
+	if out, err := exec.Command(binPath, "flush", "--admin-sock", proc.adminSock).CombinedOutput(); err != nil {
+		t.Fatalf("flush failed: %v\n%s", err, out)
+	}
+
+	// Export coexisting root "" and named "alice/laptop" in a single --all-repos pass.
+	exportAll := filepath.Join(t.TempDir(), "exported-all")
+	if out, err := exec.Command(binPath, "export", "--all-repos", "--dest", exportAll, "--data-remote", dav.URL()).CombinedOutput(); err != nil {
+		t.Fatalf("export --all-repos failed: %v\n%s", err, out)
+	}
+
+	// Verify real restic CLI checks both root (with sibling alice/ dir) and alice/laptop cleanly.
+	runRestic(t, exportAll, rootPass, filepath.Join(t.TempDir(), "rc-exp-root"), "check", "--read-data")
+	runRestic(t, filepath.Join(exportAll, "alice", "laptop"), alicePass, filepath.Join(t.TempDir(), "rc-exp-alice"), "check", "--read-data")
+
+	// Verify --all-repos --resume is idempotent.
+	outResume, err := exec.Command(binPath, "export", "--all-repos", "--resume", "--dest", exportAll, "--data-remote", dav.URL()).Output()
+	if err != nil {
+		t.Fatalf("export --all-repos --resume failed: %v\n%s", err, outResume)
+	}
+	var resumeReport struct {
+		ObjectsExported int64 `json:"objects_exported"`
+		SkippedExisting int64 `json:"skipped_existing"`
+	}
+	if err := json.Unmarshal(outResume, &resumeReport); err != nil {
+		t.Fatalf("parse resume report: %v\n%s", err, outResume)
+	}
+	if resumeReport.ObjectsExported != 0 || resumeReport.SkippedExisting == 0 {
+		t.Fatalf("resume report = %+v, want ObjectsExported=0 SkippedExisting>0", resumeReport)
+	}
+
+	// Delete alice/laptop via admin socket: alice/laptop becomes unavailable while root remains intact.
+	if out, err := exec.Command(binPath, "delete-repo", "--admin-sock", proc.adminSock, "--repo", "alice/laptop").CombinedOutput(); err != nil {
+		t.Fatalf("delete-repo failed: %v\n%s", err, out)
+	}
+	cmdFail := exec.Command("restic", "-r", aliceRepo, "--password-file", alicePass, "--cache-dir", filepath.Join(t.TempDir(), "rc-alice-del"), "snapshots")
+	if out, err := cmdFail.CombinedOutput(); err == nil {
+		t.Fatalf("expected restic snapshots on deleted repo to fail, got:\n%s", out)
+	}
+	runRestic(t, rootRepo, rootPass, rootCache, "check", "--read-data")
+
+	// Undelete alice/laptop restores full restic check --read-data integrity.
+	if out, err := exec.Command(binPath, "undelete", "--admin-sock", proc.adminSock, "--repo", "alice/laptop").CombinedOutput(); err != nil {
+		t.Fatalf("undelete failed: %v\n%s", err, out)
+	}
+	runRestic(t, aliceRepo, alicePass, filepath.Join(t.TempDir(), "rc-alice-revived"), "check", "--read-data")
+}
+
 func TestSDNotifyServeLifecycle(t *testing.T) {
 	binPath := buildSegproxyBinary(t)
 	dav := newFaultWebDAVServer()
