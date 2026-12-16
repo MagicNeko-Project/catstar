@@ -833,6 +833,7 @@ func runExport(args []string) int {
 	var (
 		destDir       string
 		repo          string
+		allRepos      bool
 		dataDir       string
 		dataRemoteURL string
 		metaRemoteURL string
@@ -843,6 +844,7 @@ func runExport(args []string) int {
 	fs := flag.NewFlagSet("export", flag.ContinueOnError)
 	fs.StringVar(&destDir, "dest", "", "Destination directory for the exported standard restic repository (must be empty unless --resume is set)")
 	fs.StringVar(&repo, "repo", "", "Repository subpath to export (empty string selects root repo when specified)")
+	fs.BoolVar(&allRepos, "all-repos", false, "Export all active repositories under --dest (root repo at --dest, named repos at --dest/<repo>)")
 	fs.StringVar(&dataRemoteURL, "data-remote", "", "Remote store for .seg files (http://, https://, unix:///path/to.sock, file:///abs/path, or /abs/path)")
 	fs.StringVar(&metaRemoteURL, "meta-remote", "", "Optional remote store for meta-{seq} snapshots (http://, https://, unix:///path/to.sock, file:///abs/path, or /abs/path)")
 	fs.StringVar(&metaKeyFile, "meta-key-file", "", "Path to 32-byte key file for XChaCha20-Poly1305 snapshots")
@@ -858,6 +860,10 @@ func runExport(args []string) int {
 			repoSpecified = true
 		}
 	})
+	if allRepos && repoSpecified {
+		fmt.Fprintln(os.Stderr, "--all-repos cannot be combined with --repo")
+		return 2
+	}
 	if err := format.ValidateRepoName(repo); err != nil {
 		fmt.Fprintf(os.Stderr, "invalid --repo: %v\n", err)
 		return 2
@@ -901,6 +907,7 @@ func runExport(args []string) int {
 		DestDir:       destDir,
 		Repo:          repo,
 		RepoSpecified: repoSpecified,
+		AllRepos:      allRepos,
 		DataRemote:    dataRemote,
 		MetaRemote:    metaRemote,
 		MetaKey:       metaKey,

@@ -103,6 +103,14 @@ func TestRunServeRejectsInvalidFlags(t *testing.T) {
 	if code := runExport([]string{"--dest", t.TempDir(), "--data-remote", "http://127.0.0.1:8081", "--from-segments", "--resume"}); code != 2 {
 		t.Fatalf("runExport(--from-segments --resume) = %d, want exit code 2", code)
 	}
+	for _, args := range [][]string{
+		{"--dest", t.TempDir(), "--data-remote", "http://127.0.0.1:8081", "--all-repos", "--repo", "alice"},
+		{"--dest", t.TempDir(), "--data-remote", "http://127.0.0.1:8081", "--all-repos", "--repo", ""},
+	} {
+		if code := runExport(args); code != 2 {
+			t.Fatalf("runExport(%v) = %d, want exit code 2", args, code)
+		}
+	}
 }
 
 type stubRemoteStore struct {

@@ -38,6 +38,7 @@ type ExportConfig struct {
 	DestDir       string
 	Repo          string
 	RepoSpecified bool
+	AllRepos      bool
 	DataRemote    remote.RemoteStore
 	MetaRemote    remote.RemoteStore
 	MetaKey       []byte
@@ -49,12 +50,13 @@ type ExportConfig struct {
 
 // ExportReport summarizes objects written during an export operation.
 type ExportReport struct {
-	ObjectsExported int64 `json:"objects_exported"`
-	BytesExported   int64 `json:"bytes_exported"`
-	SkippedExisting int64 `json:"skipped_existing,omitempty"`
-	LocalHits       int64 `json:"local_hits"`
-	RemoteSegments  int   `json:"remote_segments"`
-	Warnings        int   `json:"warnings"`
+	Repos           []string `json:"repos,omitempty"`
+	ObjectsExported int64    `json:"objects_exported"`
+	BytesExported   int64    `json:"bytes_exported"`
+	SkippedExisting int64    `json:"skipped_existing,omitempty"`
+	LocalHits       int64    `json:"local_hits"`
+	RemoteSegments  int      `json:"remote_segments"`
+	Warnings        int      `json:"warnings"`
 }
 
 // Export materializes a standard local restic repository into cfg.DestDir without modifying remote state.
@@ -94,20 +96,23 @@ func Export(ctx context.Context, cfg ExportConfig) (ExportReport, error) {
 	}
 
 	repoSpecified := cfg.RepoSpecified || cfg.Repo != ""
+	if cfg.AllRepos && repoSpecified {
+		return ExportReport{}, errors.New("AllRepos cannot be combined with Repo")
+	}
 	if err := format.ValidateRepoName(cfg.Repo); err != nil {
 		return ExportReport{}, fmt.Errorf("invalid repo %q: %w", cfg.Repo, err)
 	}
-	if err := validateDestDir(cfg.DestDir, cfg.Resume); err != nil {
+	if err := validateDestDir(cfg.DestDir, cfg.Resume, cfg.AllRepos); err != nil {
 		return ExportReport{}, err
 	}
 
 	if cfg.FromSegments {
-		return exportFromRawSegments(ctx, cfg.DestDir, cfg.Repo, repoSpecified, cfg.DataRemote, logger)
+		return exportFromRawSegments(ctx, cfg.DestDir, cfg.Repo, repoSpecified, cfg.AllRepos, cfg.DataRemote, logger)
 	}
 	if cfg.DataDir != "" {
-		return exportFromLocalDataDir(ctx, cfg.DestDir, cfg.Repo, repoSpecified, cfg.DataDir, cfg.DataRemote, cfg.Resume, logger)
+		return exportFromLocalDataDir(ctx, cfg.DestDir, cfg.Repo, repoSpecified, cfg.AllRepos, cfg.DataDir, cfg.DataRemote, cfg.Resume, logger)
 	}
-	return exportFromRemoteMeta(ctx, cfg.DestDir, cfg.Repo, repoSpecified, cfg.DataRemote, metaRemote, cfg.MetaKey, cfg.Resume, logger)
+	return exportFromRemoteMeta(ctx, cfg.DestDir, cfg.Repo, repoSpecified, cfg.AllRepos, cfg.DataRemote, metaRemote, cfg.MetaKey, cfg.Resume, logger)
 }
 
 func formatAmbiguousRepoError(repos []string) error {
@@ -119,7 +124,7 @@ func formatAmbiguousRepoError(repos []string) error {
 			formatted[i] = r
 		}
 	}
-	return fmt.Errorf("multiple or named repositories exist; specify --repo (available: %s)", strings.Join(formatted, ", "))
+	return fmt.Errorf("multiple or named repositories exist; specify --repo or --all-repos (available: %s)", strings.Join(formatted, ", "))
 }
 
 func resolveExportRepo(ctx context.Context, st *store.Store, requested string, specified bool) (string, error) {
@@ -136,7 +141,7 @@ func resolveExportRepo(ctx context.Context, st *store.Store, requested string, s
 	return "", formatAmbiguousRepoError(repos)
 }
 
-func validateDestDir(destDir string, resume bool) error {
+func validateDestDir(destDir string, resume, allRepos bool) error {
 	info, err := os.Stat(destDir)
 	if err == nil {
 		if !info.IsDir() {
@@ -152,28 +157,59 @@ func validateDestDir(destDir string, resume bool) error {
 		if !resume {
 			return fmt.Errorf("destination directory %s must be empty", destDir)
 		}
-		for _, ent := range entries {
-			name := ent.Name()
-			switch name {
-			case "data", "index", "keys", "locks", "snapshots":
-				if !ent.IsDir() {
-					return fmt.Errorf("cannot resume export into %s: %s is not a directory", destDir, name)
-				}
-			case "config":
-				if ent.IsDir() {
-					return fmt.Errorf("cannot resume export into %s: config is a directory", destDir)
-				}
-			default:
-				if strings.HasPrefix(name, ".tmp-") && !ent.IsDir() {
-					continue
-				}
-				return fmt.Errorf("cannot resume export into %s: unexpected entry %q (not a restic repository)", destDir, name)
-			}
+		maxRepoDepth := 0
+		if allRepos {
+			maxRepoDepth = 2
 		}
-		return nil
+		return validateResumeDir(destDir, 0, maxRepoDepth)
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("stat destination directory %s: %w", destDir, err)
+	}
+	return nil
+}
+
+func validateResumeDir(dir string, depth, maxRepoDepth int) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("read destination directory %s: %w", dir, err)
+	}
+	for _, ent := range entries {
+		name := ent.Name()
+		switch name {
+		case "data", "index", "keys", "locks", "snapshots":
+			if !ent.IsDir() {
+				return fmt.Errorf("cannot resume export into %s: %s is not a directory", dir, name)
+			}
+		case "config":
+			if ent.IsDir() {
+				return fmt.Errorf("cannot resume export into %s: config is a directory", dir)
+			}
+		default:
+			if strings.HasPrefix(name, ".tmp-") && !ent.IsDir() {
+				continue
+			}
+			if depth < maxRepoDepth && ent.IsDir() && !strings.Contains(name, "/") && format.ValidateRepoName(name) == nil {
+				if err := validateResumeDir(filepath.Join(dir, name), depth+1, maxRepoDepth); err != nil {
+					return err
+				}
+				continue
+			}
+			return fmt.Errorf("cannot resume export into %s: unexpected entry %q (not a restic repository)", dir, name)
+		}
+	}
+	return nil
+}
+
+func verifyAllReposResumeConfigMatch(destDir string, repos []string, objs []store.ObjectRecord) error {
+	byRepo := make(map[string][]store.ObjectRecord, len(repos))
+	for _, rec := range objs {
+		byRepo[rec.Repo] = append(byRepo[rec.Repo], rec)
+	}
+	for _, repo := range repos {
+		if err := verifyResumeConfigMatch(repoDestDir(destDir, true, repo), byRepo[repo]); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -265,17 +301,43 @@ func initResticRepoLayout(destDir string) error {
 	return nil
 }
 
-func exportObjectPath(destDir string, objType format.ObjectType, name string) (string, error) {
+func repoDestDir(destDir string, allRepos bool, repo string) string {
+	if !allRepos || repo == "" {
+		return destDir
+	}
+	return filepath.Join(destDir, filepath.FromSlash(repo))
+}
+
+func exportObjectPath(destDir string, allRepos bool, repo string, objType format.ObjectType, name string) (string, error) {
+	base := repoDestDir(destDir, allRepos, repo)
 	if objType == format.TypeConfig {
-		return filepath.Join(destDir, "config"), nil
+		return filepath.Join(base, "config"), nil
 	}
 	if objType == format.TypeData {
 		if len(name) < 2 {
 			return "", fmt.Errorf("invalid data pack name %q", name)
 		}
-		return filepath.Join(destDir, "data", name[:2], name), nil
+		return filepath.Join(base, "data", name[:2], name), nil
 	}
-	return filepath.Join(destDir, string(objType), name), nil
+	return filepath.Join(base, string(objType), name), nil
+}
+
+func initExportLayouts(destDir string, allRepos bool, repos []string) error {
+	if !allRepos {
+		return initResticRepoLayout(destDir)
+	}
+	if len(repos) == 0 {
+		if err := os.MkdirAll(destDir, 0o750); err != nil {
+			return fmt.Errorf("%w: create export destination %s: %w", errExportDestIO, destDir, err)
+		}
+		return nil
+	}
+	for _, repo := range repos {
+		if err := initResticRepoLayout(repoDestDir(destDir, true, repo)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func exportFromRemoteMeta(
@@ -283,6 +345,7 @@ func exportFromRemoteMeta(
 	destDir string,
 	requestedRepo string,
 	repoSpecified bool,
+	allRepos bool,
 	dataRemote remote.RemoteStore,
 	metaRemote remote.RemoteStore,
 	metaKey []byte,
@@ -318,28 +381,48 @@ func exportFromRemoteMeta(
 		return ExportReport{}, fmt.Errorf("replay tail segments: %w", err)
 	}
 
-	targetRepo, err := resolveExportRepo(ctx, st, requestedRepo, repoSpecified)
-	if err != nil {
-		return ExportReport{}, err
-	}
-	objs, err := st.ActiveRemoteObjects(ctx, &targetRepo)
-	if err != nil {
-		return ExportReport{}, err
-	}
-
-	if resume {
-		if err := verifyResumeConfigMatch(destDir, objs); err != nil {
+	var (
+		exportedRepos []string
+		objs          []store.ObjectRecord
+	)
+	if allRepos {
+		exportedRepos, err = st.ListRepos(ctx)
+		if err != nil {
 			return ExportReport{}, err
 		}
+		objs, err = st.ActiveRemoteObjects(ctx, nil)
+		if err != nil {
+			return ExportReport{}, err
+		}
+		if resume {
+			if err := verifyAllReposResumeConfigMatch(destDir, exportedRepos, objs); err != nil {
+				return ExportReport{}, err
+			}
+		}
+	} else {
+		targetRepo, rerr := resolveExportRepo(ctx, st, requestedRepo, repoSpecified)
+		if rerr != nil {
+			return ExportReport{}, rerr
+		}
+		objs, err = st.ActiveRemoteObjects(ctx, &targetRepo)
+		if err != nil {
+			return ExportReport{}, err
+		}
+		if resume {
+			if err := verifyResumeConfigMatch(destDir, objs); err != nil {
+				return ExportReport{}, err
+			}
+		}
 	}
-	if err := initResticRepoLayout(destDir); err != nil {
+
+	if err := initExportLayouts(destDir, allRepos, exportedRepos); err != nil {
 		return ExportReport{}, err
 	}
 	if resume {
 		purgeExportTempFiles(destDir)
 	}
 
-	var report ExportReport
+	report := ExportReport{Repos: exportedRepos}
 	needed := objs
 	if resume {
 		needed = make([]store.ObjectRecord, 0, len(objs))
@@ -347,7 +430,7 @@ func exportFromRemoteMeta(
 			if ctx.Err() != nil {
 				return report, ctx.Err()
 			}
-			dstPath, perr := exportObjectPath(destDir, rec.Type, rec.Name)
+			dstPath, perr := exportObjectPath(destDir, allRepos, rec.Repo, rec.Type, rec.Name)
 			if perr != nil {
 				return report, perr
 			}
@@ -366,7 +449,7 @@ func exportFromRemoteMeta(
 		}
 	}
 
-	if err := exportObjectsFromSegments(ctx, destDir, dataRemote, needed, &report, logger); err != nil {
+	if err := exportObjectsFromSegments(ctx, destDir, allRepos, dataRemote, needed, &report, logger); err != nil {
 		return report, err
 	}
 	return report, nil
@@ -377,6 +460,7 @@ func exportFromLocalDataDir(
 	destDir string,
 	requestedRepo string,
 	repoSpecified bool,
+	allRepos bool,
 	dataDir string,
 	dataRemote remote.RemoteStore,
 	resume bool,
@@ -400,21 +484,41 @@ func exportFromLocalDataDir(
 	}
 	defer func() { _ = st.Close() }()
 
-	targetRepo, err := resolveExportRepo(ctx, st, requestedRepo, repoSpecified)
-	if err != nil {
-		return ExportReport{}, err
-	}
-	objs, err := st.ActiveAllObjects(ctx, &targetRepo)
-	if err != nil {
-		return ExportReport{}, err
-	}
-
-	if resume {
-		if err := verifyResumeConfigMatch(destDir, objs); err != nil {
+	var (
+		exportedRepos []string
+		objs          []store.ObjectRecord
+	)
+	if allRepos {
+		exportedRepos, err = st.ListRepos(ctx)
+		if err != nil {
 			return ExportReport{}, err
 		}
+		objs, err = st.ActiveAllObjects(ctx, nil)
+		if err != nil {
+			return ExportReport{}, err
+		}
+		if resume {
+			if err := verifyAllReposResumeConfigMatch(destDir, exportedRepos, objs); err != nil {
+				return ExportReport{}, err
+			}
+		}
+	} else {
+		targetRepo, rerr := resolveExportRepo(ctx, st, requestedRepo, repoSpecified)
+		if rerr != nil {
+			return ExportReport{}, rerr
+		}
+		objs, err = st.ActiveAllObjects(ctx, &targetRepo)
+		if err != nil {
+			return ExportReport{}, err
+		}
+		if resume {
+			if err := verifyResumeConfigMatch(destDir, objs); err != nil {
+				return ExportReport{}, err
+			}
+		}
 	}
-	if err := initResticRepoLayout(destDir); err != nil {
+
+	if err := initExportLayouts(destDir, allRepos, exportedRepos); err != nil {
 		return ExportReport{}, err
 	}
 	if resume {
@@ -422,14 +526,14 @@ func exportFromLocalDataDir(
 	}
 
 	var (
-		report       ExportReport
+		report       = ExportReport{Repos: exportedRepos}
 		remoteNeeded []store.ObjectRecord
 	)
 	for _, rec := range objs {
 		if ctx.Err() != nil {
 			return report, ctx.Err()
 		}
-		dstPath, err := exportObjectPath(destDir, rec.Type, rec.Name)
+		dstPath, err := exportObjectPath(destDir, allRepos, rec.Repo, rec.Type, rec.Name)
 		if err != nil {
 			return report, err
 		}
@@ -464,7 +568,7 @@ func exportFromLocalDataDir(
 		if dataRemote == nil {
 			return report, fmt.Errorf("--data-remote is required to export %d non-local object(s)", len(remoteNeeded))
 		}
-		if err := exportObjectsFromSegments(ctx, destDir, dataRemote, remoteNeeded, &report, logger); err != nil {
+		if err := exportObjectsFromSegments(ctx, destDir, allRepos, dataRemote, remoteNeeded, &report, logger); err != nil {
 			return report, err
 		}
 	}
@@ -509,6 +613,7 @@ func tryCopyVerifiedLocalObject(st *store.Store, rec store.ObjectRecord, dstPath
 func exportObjectsFromSegments(
 	ctx context.Context,
 	destDir string,
+	allRepos bool,
 	dataRemote remote.RemoteStore,
 	objs []store.ObjectRecord,
 	report *ExportReport,
@@ -527,7 +632,7 @@ func exportObjectsFromSegments(
 			return ctx.Err()
 		}
 		stats, err := FetchSegmentObjects(ctx, dataRemote, segID, bySeg[segID], SegmentFetchOptions{}, func(rec store.ObjectRecord, payload io.Reader) error {
-			dstPath, perr := exportObjectPath(destDir, rec.Type, rec.Name)
+			dstPath, perr := exportObjectPath(destDir, allRepos, rec.Repo, rec.Type, rec.Name)
 			if perr != nil {
 				return perr
 			}
@@ -554,6 +659,7 @@ func exportFromRawSegments(
 	destDir string,
 	targetRepo string,
 	repoSpecified bool,
+	allRepos bool,
 	dataRemote remote.RemoteStore,
 	logger *slog.Logger,
 ) (ExportReport, error) {
@@ -567,11 +673,11 @@ func exportFromRawSegments(
 	destPreExisted := destStatErr == nil
 
 	var (
-		report            ExportReport
-		exported          = make(map[string]int64)
-		seenRepos         = make(map[string]struct{})
-		hasNonRootRepo    bool
-		layoutInitialized bool
+		report           ExportReport
+		exported         = make(map[string]int64)
+		seenRepos        = make(map[string]struct{})
+		initializedRepos = make(map[string]bool)
+		hasNonRootRepo   bool
 	)
 
 	for _, segID := range segIDs {
@@ -583,21 +689,21 @@ func exportFromRawSegments(
 			if rec.Repo != "" {
 				hasNonRootRepo = true
 			}
-			if rec.Repo != targetRepo || (!repoSpecified && hasNonRootRepo) {
+			if !allRepos && (rec.Repo != targetRepo || (!repoSpecified && hasNonRootRepo)) {
 				return nil
 			}
-			if !layoutInitialized {
-				if lerr := initResticRepoLayout(destDir); lerr != nil {
+			if !initializedRepos[rec.Repo] {
+				if lerr := initResticRepoLayout(repoDestDir(destDir, allRepos, rec.Repo)); lerr != nil {
 					return lerr
 				}
-				layoutInitialized = true
+				initializedRepos[rec.Repo] = true
 			}
 
-			key := string(rec.Type) + "/" + rec.Name
+			key := store.ObjectKey(rec.Repo, rec.Type, rec.Name)
 			if _, seen := exported[key]; seen && rec.Type != format.TypeConfig {
 				return nil
 			}
-			dstPath, perr := exportObjectPath(destDir, rec.Type, rec.Name)
+			dstPath, perr := exportObjectPath(destDir, allRepos, rec.Repo, rec.Type, rec.Name)
 			if perr != nil {
 				return perr
 			}
@@ -624,13 +730,23 @@ func exportFromRawSegments(
 		}
 	}
 
+	if allRepos {
+		report.Repos = slices.Sorted(maps.Keys(seenRepos))
+		if len(seenRepos) == 0 {
+			if err := os.MkdirAll(destDir, 0o750); err != nil {
+				return ExportReport{}, fmt.Errorf("%w: create export destination %s: %w", errExportDestIO, destDir, err)
+			}
+		}
+		return report, nil
+	}
+
 	if !repoSpecified && hasNonRootRepo {
-		if layoutInitialized {
+		if len(initializedRepos) > 0 {
 			cleanupExportDest(destDir, destPreExisted)
 		}
 		return ExportReport{}, formatAmbiguousRepoError(slices.Sorted(maps.Keys(seenRepos)))
 	}
-	if !layoutInitialized {
+	if len(initializedRepos) == 0 {
 		if err := initResticRepoLayout(destDir); err != nil {
 			return ExportReport{}, err
 		}

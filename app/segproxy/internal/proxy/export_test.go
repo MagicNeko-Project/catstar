@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/MagicNeko-Project/segproxy/internal/format"
@@ -359,4 +360,224 @@ func TestExportResumeIdempotencyHealingAndGuards(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected FromSegments + Resume to be rejected")
 	}
+}
+
+func TestExportAllReposAcrossModesAndResume(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	st, err := store.Open(srcDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rem := newCountingRangeRemote()
+	metaRem := newFullMemRemote()
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, MetaRemote: metaRem, Cache: cm, Staging: sb})
+
+	// Reject combining AllRepos with Repo or RepoSpecified.
+	for _, cfg := range []ExportConfig{
+		{DestDir: t.TempDir(), DataRemote: rem, AllRepos: true, Repo: "alice"},
+		{DestDir: t.TempDir(), DataRemote: rem, AllRepos: true, RepoSpecified: true},
+	} {
+		if _, err := Export(ctx, cfg); err == nil {
+			t.Fatalf("expected Export(%+v) to reject AllRepos + Repo", cfg)
+		}
+	}
+
+	// Empty remote with AllRepos + FromSegments creates destDir without fabricating a restic repo layout.
+	emptyRawDest := filepath.Join(t.TempDir(), "empty-raw")
+	emptyRep, err := Export(ctx, ExportConfig{
+		DestDir:      emptyRawDest,
+		DataRemote:   rem,
+		AllRepos:     true,
+		FromSegments: true,
+	})
+	if err != nil || len(emptyRep.Repos) != 0 || emptyRep.ObjectsExported != 0 {
+		t.Fatalf("empty raw AllRepos export = (%+v, %v), want 0 repos/objects", emptyRep, err)
+	}
+	if _, err := os.Stat(filepath.Join(emptyRawDest, "data")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("empty AllRepos export should not fabricate data/ dir, stat err=%v", err)
+	}
+
+	// Populate root "", parent "alice", child "alice/laptop", and "retired" (to be deleted) in ONE shared segment.
+	rootCfg := []byte(`{"id":"root-repo"}`)
+	rootData := bytes.Repeat([]byte("R"), 1024)
+	aliceCfg := []byte(`{"id":"alice-repo"}`)
+	aliceData := bytes.Repeat([]byte("A"), 1024)
+	laptopCfg := []byte(`{"id":"alice-laptop-repo"}`)
+	laptopData := bytes.Repeat([]byte("L"), 1024)
+	retiredCfg := []byte(`{"id":"retired-repo"}`)
+
+	for _, repo := range []string{"", "alice", "alice/laptop", "retired"} {
+		if err := st.EnsureRepo(ctx, repo, 10); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stageTestObjectForRepo(t, st, sb, "", format.TypeConfig, rootCfg)
+	rootDataName := stageTestObjectForRepo(t, st, sb, "", format.TypeData, rootData)
+	stageTestObjectForRepo(t, st, sb, "alice", format.TypeConfig, aliceCfg)
+	aliceDataName := stageTestObjectForRepo(t, st, sb, "alice", format.TypeData, aliceData)
+	stageTestObjectForRepo(t, st, sb, "alice/laptop", format.TypeConfig, laptopCfg)
+	laptopDataName := stageTestObjectForRepo(t, st, sb, "alice/laptop", format.TypeData, laptopData)
+	stageTestObjectForRepo(t, st, sb, "retired", format.TypeConfig, retiredCfg)
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Delete "retired" and publish meta so indexed modes exclude it while raw segments still contain it.
+	if _, err := st.DeleteRepo(ctx, "retired", 200); err != nil {
+		t.Fatal(err)
+	}
+	fl.MarkMetaDirty()
+	if err := fl.PublishMetaIfDirty(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	wantActiveRepos := []string{"", "alice", "alice/laptop"}
+
+	// 1. Remote meta mode with AllRepos=true fetches the shared segment ONCE and exports all 3 active repos.
+	destMeta := filepath.Join(t.TempDir(), "all-meta")
+	rem.getRangeCalls.Store(0)
+	repMeta, err := Export(ctx, ExportConfig{
+		DestDir:    destMeta,
+		DataRemote: rem,
+		MetaRemote: metaRem,
+		AllRepos:   true,
+	})
+	if err != nil {
+		t.Fatalf("remote meta AllRepos export failed: %v", err)
+	}
+	if !slices.Equal(repMeta.Repos, wantActiveRepos) || repMeta.ObjectsExported != 6 || repMeta.RemoteSegments != 1 {
+		t.Fatalf("remote meta AllRepos report = %+v, want repos=%v objects=6 remote_segments=1", repMeta, wantActiveRepos)
+	}
+	assertFileBytes(t, filepath.Join(destMeta, "config"), rootCfg)
+	assertFileBytes(t, filepath.Join(destMeta, "data", rootDataName[:2], rootDataName), rootData)
+	assertFileBytes(t, filepath.Join(destMeta, "alice", "config"), aliceCfg)
+	assertFileBytes(t, filepath.Join(destMeta, "alice", "data", aliceDataName[:2], aliceDataName), aliceData)
+	assertFileBytes(t, filepath.Join(destMeta, "alice", "laptop", "config"), laptopCfg)
+	assertFileBytes(t, filepath.Join(destMeta, "alice", "laptop", "data", laptopDataName[:2], laptopDataName), laptopData)
+	if _, err := os.Stat(filepath.Join(destMeta, "retired")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("deleted repo 'retired' must not appear in indexed AllRepos export, stat err=%v", err)
+	}
+
+	// 2. Repeat with AllRepos=true + Resume=true is a zero-transfer idempotent no-op.
+	rem.getRangeCalls.Store(0)
+	repRepeat, err := Export(ctx, ExportConfig{
+		DestDir:    destMeta,
+		DataRemote: rem,
+		MetaRemote: metaRem,
+		AllRepos:   true,
+		Resume:     true,
+	})
+	if err != nil {
+		t.Fatalf("repeat AllRepos resume failed: %v", err)
+	}
+	if repRepeat.ObjectsExported != 0 || repRepeat.SkippedExisting != 6 || repRepeat.RemoteSegments != 0 || rem.getRangeCalls.Load() != 0 {
+		t.Fatalf("expected zero-transfer AllRepos resume, got report=%+v getRange=%d", repRepeat, rem.getRangeCalls.Load())
+	}
+
+	// 3. Corrupt root data pack and remove alice/laptop data pack -> AllRepos resume heals both.
+	rootDataPath := filepath.Join(destMeta, "data", rootDataName[:2], rootDataName)
+	laptopDataPath := filepath.Join(destMeta, "alice", "laptop", "data", laptopDataName[:2], laptopDataName)
+	corruptRoot := append([]byte(nil), rootData...)
+	corruptRoot[0] ^= 0xff
+	if err := os.WriteFile(rootDataPath, corruptRoot, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(laptopDataPath); err != nil {
+		t.Fatal(err)
+	}
+	repHeal, err := Export(ctx, ExportConfig{
+		DestDir:    destMeta,
+		DataRemote: rem,
+		MetaRemote: metaRem,
+		AllRepos:   true,
+		Resume:     true,
+	})
+	if err != nil {
+		t.Fatalf("healing AllRepos resume failed: %v", err)
+	}
+	if repHeal.ObjectsExported != 2 || repHeal.SkippedExisting != 4 || repHeal.RemoteSegments != 1 {
+		t.Fatalf("healing AllRepos report = %+v, want exported=2 skipped=4 remote_segments=1", repHeal)
+	}
+	assertFileBytes(t, rootDataPath, rootData)
+	assertFileBytes(t, laptopDataPath, laptopData)
+
+	// 4. Single-repo Resume refuses a multi-repo directory (contains "alice").
+	if _, err := Export(ctx, ExportConfig{
+		DestDir:       destMeta,
+		Repo:          "",
+		RepoSpecified: true,
+		DataRemote:    rem,
+		MetaRemote:    metaRem,
+		Resume:        true,
+	}); err == nil {
+		t.Fatal("expected single-repo resume to reject multi-repo directory")
+	}
+
+	// 5. AllRepos Resume refuses unexpected file or 3-level nested directory, and refuses mismatched repo config.
+	unexpectedFile := filepath.Join(destMeta, "alice", "notes.txt")
+	if err := os.WriteFile(unexpectedFile, []byte("junk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Export(ctx, ExportConfig{DestDir: destMeta, DataRemote: rem, MetaRemote: metaRem, AllRepos: true, Resume: true}); err == nil {
+		t.Fatal("expected AllRepos resume to reject unexpected file under repo dir")
+	}
+	_ = os.Remove(unexpectedFile)
+
+	tooDeepDir := filepath.Join(destMeta, "alice", "laptop", "extra")
+	if err := os.MkdirAll(tooDeepDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Export(ctx, ExportConfig{DestDir: destMeta, DataRemote: rem, MetaRemote: metaRem, AllRepos: true, Resume: true}); err == nil {
+		t.Fatal("expected AllRepos resume to reject 3-level repo subdir")
+	}
+	_ = os.RemoveAll(tooDeepDir)
+
+	laptopCfgPath := filepath.Join(destMeta, "alice", "laptop", "config")
+	if err := os.WriteFile(laptopCfgPath, []byte(`{"id":"wrong-repo"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Export(ctx, ExportConfig{DestDir: destMeta, DataRemote: rem, MetaRemote: metaRem, AllRepos: true, Resume: true}); err == nil {
+		t.Fatal("expected AllRepos resume to reject mismatched config in child repo")
+	}
+
+	// 6. Local-accelerated mode (--data-dir) with AllRepos=true.
+	destLocal := filepath.Join(t.TempDir(), "all-local")
+	repLocal, err := Export(ctx, ExportConfig{
+		DestDir:    destLocal,
+		DataDir:    srcDir,
+		DataRemote: rem,
+		AllRepos:   true,
+	})
+	if err != nil {
+		t.Fatalf("local AllRepos export failed: %v", err)
+	}
+	if !slices.Equal(repLocal.Repos, wantActiveRepos) || repLocal.ObjectsExported != 6 {
+		t.Fatalf("local AllRepos report = %+v, want repos=%v objects=6", repLocal, wantActiveRepos)
+	}
+	assertFileBytes(t, filepath.Join(destLocal, "config"), rootCfg)
+	assertFileBytes(t, filepath.Join(destLocal, "alice", "laptop", "config"), laptopCfg)
+
+	// 7. Raw --from-segments mode with AllRepos=true recovers all 4 repos including retired.
+	destRaw := filepath.Join(t.TempDir(), "all-raw")
+	repRaw, err := Export(ctx, ExportConfig{
+		DestDir:      destRaw,
+		DataRemote:   rem,
+		AllRepos:     true,
+		FromSegments: true,
+	})
+	if err != nil {
+		t.Fatalf("raw AllRepos export failed: %v", err)
+	}
+	wantRawRepos := []string{"", "alice", "alice/laptop", "retired"}
+	if !slices.Equal(repRaw.Repos, wantRawRepos) || repRaw.ObjectsExported != 7 {
+		t.Fatalf("raw AllRepos report = %+v, want repos=%v objects=7", repRaw, wantRawRepos)
+	}
+	assertFileBytes(t, filepath.Join(destRaw, "config"), rootCfg)
+	assertFileBytes(t, filepath.Join(destRaw, "alice", "config"), aliceCfg)
+	assertFileBytes(t, filepath.Join(destRaw, "alice", "laptop", "config"), laptopCfg)
+	assertFileBytes(t, filepath.Join(destRaw, "retired", "config"), retiredCfg)
 }
