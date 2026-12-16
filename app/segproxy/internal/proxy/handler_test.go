@@ -1347,7 +1347,7 @@ func TestHandlerDeleteStagedDataTombstoneUndeleteAndRePost(t *testing.T) {
 		t.Fatalf("expected staging file retained while tombstoned: %v", err)
 	}
 
-	// GET and HEAD must return 404; repeat DELETE must be an idempotent 200.
+	// GET, HEAD, and LIST must hide the tombstoned pack; repeat DELETE must be an idempotent 200.
 	resp, err = http.Get(srv.URL + "/data/" + name)
 	if err != nil {
 		t.Fatal(err)
@@ -1364,6 +1364,21 @@ func TestHandlerDeleteStagedDataTombstoneUndeleteAndRePost(t *testing.T) {
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("HEAD tombstoned STAGED data = %d, want 404", resp.StatusCode)
 	}
+	reqList, _ := http.NewRequest(http.MethodGet, srv.URL+"/data/", nil)
+	reqList.Header.Set("Accept", "application/vnd.x.restic.rest.v2")
+	resp, err = http.DefaultClient.Do(reqList)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listed []store.ListItem
+	if err := json.NewDecoder(resp.Body).Decode(&listed); err != nil {
+		_ = resp.Body.Close()
+		t.Fatalf("decode LIST /data/ after DELETE: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(listed) != 0 {
+		t.Fatalf("LIST /data/ after DELETE = (%d, %+v), want (200, [])", resp.StatusCode, listed)
+	}
 	reqDel2, _ := http.NewRequest(http.MethodDelete, srv.URL+"/data/"+name, nil)
 	resp, err = http.DefaultClient.Do(reqDel2)
 	if err != nil {
@@ -1374,10 +1389,25 @@ func TestHandlerDeleteStagedDataTombstoneUndeleteAndRePost(t *testing.T) {
 		t.Fatalf("repeat DELETE STAGED data = %d, want 200", resp.StatusCode)
 	}
 
-	// Undelete revives the unflushed STAGED pack and GET serves it from staging/.
+	// Undelete revives the unflushed STAGED pack; LIST and GET serve it from staging/.
 	revived, err := st.Undelete(ctx, nil, 0, []format.ObjectType{format.TypeData})
 	if err != nil || revived != 1 {
 		t.Fatalf("Undelete STAGED data = %d, err=%v", revived, err)
+	}
+	reqList2, _ := http.NewRequest(http.MethodGet, srv.URL+"/data/", nil)
+	reqList2.Header.Set("Accept", "application/vnd.x.restic.rest.v2")
+	resp, err = http.DefaultClient.Do(reqList2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed = nil
+	if err := json.NewDecoder(resp.Body).Decode(&listed); err != nil {
+		_ = resp.Body.Close()
+		t.Fatalf("decode LIST /data/ after Undelete: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(listed) != 1 || listed[0].Name != name || listed[0].Size != int64(len(pack)) {
+		t.Fatalf("LIST /data/ after Undelete = (%d, %+v), want [(%s, %d)]", resp.StatusCode, listed, name, len(pack))
 	}
 	resp, err = http.Get(srv.URL + "/data/" + name)
 	if err != nil {
@@ -1606,6 +1636,156 @@ func TestHandlerDeleteStagedDataFlushAndCompactorReleaseBudget(t *testing.T) {
 		}
 		if _, ok, err := st.LookupObjectAnyState(ctx, "", format.TypeData, name); err != nil || ok {
 			t.Fatalf("expected expired staged row purged, ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("startup_recover_preserves_staged_tombstone_and_cleans_committed_tombstone", func(t *testing.T) {
+		ctx := context.Background()
+		dir := t.TempDir()
+		st, err := store.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		rem := newFullMemRemote()
+		sb := NewStagingBudget(64<<20, 0)
+		cm, err := NewCacheManager(st, 64<<20, sb)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pins := NewReaderPins()
+		fl, err := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := NewHandler(HandlerConfig{
+			Store:       st,
+			DataRemote:  rem,
+			Cache:       cm,
+			Staging:     sb,
+			Pins:        pins,
+			Flusher:     fl,
+			MinFreeDisk: 1024,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(h)
+		defer srv.Close()
+
+		// Pack 1: STAGED + TOMBSTONED across restart -> staging file and StagingBudget must survive StartupRecover.
+		pack1 := []byte("RESTART_SURVIVING_TOMBSTONED_STAGED_PACK")
+		sum1 := sha256.Sum256(pack1)
+		name1 := hex.EncodeToString(sum1[:])
+		resp, err := http.Post(srv.URL+"/data/"+name1, "application/octet-stream", bytes.NewReader(pack1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST pack1 = %d, want 200", resp.StatusCode)
+		}
+		rec1, ok, err := st.LookupActiveObject(ctx, "", format.TypeData, name1)
+		if err != nil || !ok {
+			t.Fatalf("LookupActiveObject pack1 = %+v ok=%v err=%v", rec1, ok, err)
+		}
+		stagingPath1 := st.StagingPath(rec1.StagingName)
+
+		reqDel1, _ := http.NewRequest(http.MethodDelete, srv.URL+"/data/"+name1, nil)
+		resp, err = http.DefaultClient.Do(reqDel1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("DELETE pack1 = %d, want 200", resp.StatusCode)
+		}
+
+		// Pack 2: TOMBSTONED + committed to REMOTE, but process crashed before unlinking staging/.
+		pack2 := []byte("CRASH_AFTER_COMMIT_TOMBSTONED_PACK")
+		sum2 := sha256.Sum256(pack2)
+		name2 := hex.EncodeToString(sum2[:])
+		stagingName2 := "data-" + name2 + "." + format.NewULID()
+		stagingPath2 := st.StagingPath(stagingName2)
+		if err := os.WriteFile(stagingPath2, pack2, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.UpsertStagedObject(ctx, "", format.TypeData, name2, int64(len(pack2)), sum2, stagingName2, time.Now().Unix()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.DeleteObject(ctx, "", format.TypeData, name2, time.Now().Unix()); err != nil {
+			t.Fatal(err)
+		}
+		batch, err := st.ClaimStagedBatch(ctx, 0, 1<<20, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rec2Gen int64
+		for _, b := range batch {
+			if b.Name == name2 {
+				rec2Gen = b.Gen
+			}
+		}
+		if rec2Gen == 0 {
+			t.Fatalf("expected pack2 in claimed batch: %+v", batch)
+		}
+		segID := format.NewULID()
+		segPayload := append(make([]byte, 48), pack2...)
+		if err := rem.Put(ctx, "/segments/"+segID+".seg", int64(len(segPayload)), func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(segPayload)), nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.CommitFlushedSegment(ctx, segID, int64(len(segPayload)), time.Now().Unix(), []store.FlushedItemPlacement{
+			{Type: format.TypeData, Name: name2, Gen: rec2Gen, StagingName: stagingName2, PayloadOffset: 48},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Leave pack1 in FLUSHING as well to verify StartupRecover reverts it back to STAGED + TOMBSTONED.
+
+		// Simulate restart with fresh StagingBudget(0) and CacheManager.
+		sbRestart := NewStagingBudget(64<<20, 0)
+		cmRestart, err := NewCacheManager(st, 64<<20, sbRestart)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := StartupRecover(ctx, st, rem, rem, cmRestart, sbRestart, nil); err != nil {
+			t.Fatalf("StartupRecover failed: %v", err)
+		}
+
+		// Pack 1 must stay STAGED + TOMBSTONED with its staging file and budget restored.
+		if sbRestart.Used() != int64(len(pack1)) {
+			t.Fatalf("restored staging budget = %d, want %d", sbRestart.Used(), len(pack1))
+		}
+		if _, err := os.Stat(stagingPath1); err != nil {
+			t.Fatalf("expected tombstoned STAGED file preserved across restart: %v", err)
+		}
+		if _, err := os.Stat(st.CachePath(name1)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected tombstoned STAGED pack not cached, stat err=%v", err)
+		}
+
+		// Pack 2's orphaned staging file must be deleted and NOT promoted to cache/.
+		if _, err := os.Stat(stagingPath2); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected committed tombstoned staging file cleaned on restart, stat err=%v", err)
+		}
+		if _, err := os.Stat(st.CachePath(name2)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected committed tombstoned pack NOT promoted to cache, stat err=%v", err)
+		}
+
+		// After restart, Undelete revives pack1 and GET serves it directly from staging/.
+		revived, err := st.Undelete(ctx, nil, 0, []format.ObjectType{format.TypeData})
+		if err != nil || revived != 2 {
+			t.Fatalf("Undelete after restart = %d, err=%v (want 2)", revived, err)
+		}
+		resp, err = http.Get(srv.URL + "/data/" + name1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got1, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !bytes.Equal(got1, pack1) {
+			t.Fatalf("GET revived pack1 after restart = (%d, %q), want (200, %q)", resp.StatusCode, got1, pack1)
 		}
 	})
 }

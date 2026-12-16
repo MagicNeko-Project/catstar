@@ -66,7 +66,6 @@ const (
 // DeleteResult captures the effect of DeleteObject.
 type DeleteResult struct {
 	Outcome DeleteOutcome
-	Size    int64
 }
 
 // UpsertStagedObject inserts or updates an ingested object atomically.
@@ -271,26 +270,19 @@ func (s *Store) DeleteObject(ctx context.Context, repo string, objType format.Ob
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var (
-		size      int64
-		liveState string
-	)
-	err = tx.QueryRowContext(ctx, `
-		SELECT size, live_state
-		FROM objects WHERE repo = ? AND type = ? AND name = ?`, repo, string(objType), name).
-		Scan(&size, &liveState)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && liveState == "TOMBSTONED") {
-		return DeleteResult{Outcome: DeleteNoop}, nil
-	}
+	res, err := tx.ExecContext(ctx, `
+		UPDATE objects
+		SET live_state = 'TOMBSTONED', tombstoned_at = ?
+		WHERE repo = ? AND type = ? AND name = ? AND live_state = 'ACTIVE'`, nowUnix, repo, string(objType), name)
 	if err != nil {
 		return DeleteResult{}, err
 	}
-
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE objects
-		SET live_state = 'TOMBSTONED', tombstoned_at = ?
-		WHERE repo = ? AND type = ? AND name = ?`, nowUnix, repo, string(objType), name); err != nil {
+	affected, err := res.RowsAffected()
+	if err != nil {
 		return DeleteResult{}, err
+	}
+	if affected == 0 {
+		return DeleteResult{Outcome: DeleteNoop}, nil
 	}
 	if _, err := tx.ExecContext(ctx, bumpMetaDirtySQL); err != nil {
 		return DeleteResult{}, err
@@ -298,7 +290,7 @@ func (s *Store) DeleteObject(ctx context.Context, repo string, objType format.Ob
 	if err := tx.Commit(); err != nil {
 		return DeleteResult{}, err
 	}
-	return DeleteResult{Outcome: DeleteTombstoned, Size: size}, nil
+	return DeleteResult{Outcome: DeleteTombstoned}, nil
 }
 
 // StagedAndFlushingDataBytes returns total un-promoted data pack bytes currently in staging/.

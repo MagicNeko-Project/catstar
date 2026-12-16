@@ -119,7 +119,7 @@ func TestStoreObjectLifecycleAndDeleteWhileFlushing(t *testing.T) {
 
 	// Delete STAGED data and STAGED metadata both mark TOMBSTONED while preserving staging state.
 	delStaged, err := st.DeleteObject(ctx, "", format.TypeData, n1, 165)
-	if err != nil || delStaged.Outcome != DeleteTombstoned || delStaged.Size != 6 {
+	if err != nil || delStaged.Outcome != DeleteTombstoned {
 		t.Fatalf("Delete STAGED data = %+v, err=%v", delStaged, err)
 	}
 	if _, ok, err := st.LookupActiveObject(ctx, "", format.TypeData, n1); err != nil || ok {
