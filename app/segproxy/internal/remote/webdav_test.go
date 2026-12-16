@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -400,5 +403,135 @@ func TestWebDAVClientRetriesIdempotentOperations(t *testing.T) {
 	}
 	if _, _, err := client.GetStream(ctx, "/forbidden"); err == nil || forbiddenCalls.Load() != 1 {
 		t.Fatalf("403 GetStream err=%v calls=%d, want error & 1", err, forbiddenCalls.Load())
+	}
+}
+
+type stubRoundTripper struct{}
+
+func (stubRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("unused")
+}
+
+func TestWebDAVClientUnixSocketLifecycleAndValidation(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), "webdav.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	stored := map[string][]byte{}
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method {
+			case "MKCOL":
+				w.WriteHeader(http.StatusCreated)
+			case http.MethodPut:
+				body, _ := io.ReadAll(r.Body)
+				stored[r.URL.Path] = body
+				w.WriteHeader(http.StatusCreated)
+			case http.MethodGet:
+				data, ok := stored[r.URL.Path]
+				if !ok {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				http.ServeContent(w, r, "", time.Unix(1700000000, 0), bytes.NewReader(data))
+			case "PROPFIND":
+				w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+				w.WriteHeader(http.StatusMultiStatus)
+				_, _ = io.WriteString(w, `<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>/segments/</D:href>
+    <D:propstat>
+      <D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/segments/01ABC.seg</D:href>
+    <D:propstat>
+      <D:prop><D:getcontentlength>10</D:getcontentlength><D:resourcetype/></D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>`)
+			case http.MethodDelete:
+				delete(stored, r.URL.Path)
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				w.WriteHeader(http.StatusMethodNotAllowed)
+			}
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Close() }()
+
+	ctx := context.Background()
+	rawURL := "unix://" + sockPath
+	client, err := NewWebDAVClient(rawURL, nil)
+	if err != nil {
+		t.Fatalf("NewWebDAVClient(%q, nil) failed: %v", rawURL, err)
+	}
+
+	if err := client.EnsureDirs(ctx, "segments"); err != nil {
+		t.Fatalf("EnsureDirs over unix socket failed: %v", err)
+	}
+	payload := []byte("0123456789")
+	if err := client.Put(ctx, "/segments/01ABC.seg", int64(len(payload)), func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(payload)), nil
+	}); err != nil {
+		t.Fatalf("Put over unix socket failed: %v", err)
+	}
+
+	rrc, err := client.GetRange(ctx, "/segments/01ABC.seg", 2, 6)
+	if err != nil {
+		t.Fatalf("GetRange over unix socket failed: %v", err)
+	}
+	got, _ := io.ReadAll(rrc)
+	_ = rrc.Close()
+	if string(got) != "23456" {
+		t.Fatalf("GetRange over unix socket = %q, want 23456", got)
+	}
+
+	entries, err := client.List(ctx, "/segments")
+	if err != nil || len(entries) != 1 || entries[0].Name != "01ABC.seg" || entries[0].Size != 10 {
+		t.Fatalf("List over unix socket = (%+v, %v), want 01ABC.seg size=10", entries, err)
+	}
+
+	// Custom http.Client with nil or *http.Transport (even with Proxy set) also dials the unix socket directly.
+	clientWithTimeout, err := NewWebDAVClient(rawURL, &http.Client{Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("NewWebDAVClient with custom timeout client failed: %v", err)
+	}
+	if err := clientWithTimeout.Delete(ctx, "/segments/01ABC.seg"); err != nil {
+		t.Fatalf("Delete via custom timeout client failed: %v", err)
+	}
+
+	proxyTransport := http.DefaultTransport.(*http.Transport).Clone()
+	proxyTransport.Proxy = func(*http.Request) (*url.URL, error) {
+		return url.Parse("http://127.0.0.1:1")
+	}
+	clientWithProxyTransport, err := NewWebDAVClient(rawURL, &http.Client{Transport: proxyTransport})
+	if err != nil {
+		t.Fatalf("NewWebDAVClient with proxied *http.Transport failed: %v", err)
+	}
+	if err := clientWithProxyTransport.EnsureDirs(ctx, "meta"); err != nil {
+		t.Fatalf("EnsureDirs via proxied *http.Transport over unix socket failed: %v", err)
+	}
+
+	for _, bad := range []string{
+		"unix://",
+		"unix:///",
+		"unix://relative.sock",
+		"unix://host/path/to.sock",
+	} {
+		if _, err := NewWebDAVClient(bad, nil); err == nil {
+			t.Fatalf("NewWebDAVClient(%q) succeeded, want error", bad)
+		}
+	}
+	if _, err := NewWebDAVClient(rawURL, &http.Client{Transport: stubRoundTripper{}}); err == nil {
+		t.Fatal("NewWebDAVClient with non-*http.Transport succeeded, want error")
 	}
 }

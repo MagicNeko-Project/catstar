@@ -55,7 +55,7 @@ type WebDAVClient struct {
 	maxRetries int
 }
 
-// NewWebDAVClient creates a WebDAVClient targeting baseURL.
+// NewWebDAVClient creates a WebDAVClient targeting baseURL (http://, https://, or unix:///path/to.sock).
 func NewWebDAVClient(rawURL string, httpClient *http.Client) (*WebDAVClient, error) {
 	trimmed := strings.TrimRight(strings.TrimSpace(rawURL), "/")
 	if trimmed == "" {
@@ -65,19 +65,51 @@ func NewWebDAVClient(rawURL string, httpClient *http.Client) (*WebDAVClient, err
 	if err != nil {
 		return nil, fmt.Errorf("parse remote URL %q: %w", rawURL, err)
 	}
-	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+
+	var unixSocketPath string
+	switch parsed.Scheme {
+	case "http", "https":
+		parsed.RawQuery = ""
+		parsed.Fragment = ""
+		parsed.RawPath = ""
+	case "unix":
+		if parsed.Host != "" || !strings.HasPrefix(parsed.Path, "/") || parsed.Path == "/" {
+			return nil, fmt.Errorf("unix remote URL %q must use an absolute socket path (e.g. unix:///run/segproxy/webdav.sock)", rawURL)
+		}
+		unixSocketPath = parsed.Path
+		parsed = &url.URL{
+			Scheme: "http",
+			User:   parsed.User,
+			Host:   "unix",
+		}
+	default:
 		return nil, fmt.Errorf("unsupported remote URL scheme %q", parsed.Scheme)
 	}
-	parsed.RawQuery = ""
-	parsed.Fragment = ""
-	parsed.RawPath = ""
+
+	client, err := buildWebDAVHTTPClient(httpClient, unixSocketPath)
+	if err != nil {
+		return nil, err
+	}
+
+	return &WebDAVClient{
+		baseURL:    parsed,
+		client:     client,
+		maxRetries: defaultMaxRetryAttempts,
+	}, nil
+}
+
+func buildWebDAVHTTPClient(httpClient *http.Client, unixSocketPath string) (*http.Client, error) {
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	unixDial := func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, "unix", unixSocketPath)
+	}
 
 	if httpClient == nil {
 		transport := &http.Transport{
-			DialContext: (&net.Dialer{
-				Timeout:   30 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
+			DialContext:           dialer.DialContext,
 			TLSHandshakeTimeout:   30 * time.Second,
 			MaxIdleConns:          32,
 			MaxIdleConnsPerHost:   16,
@@ -85,14 +117,36 @@ func NewWebDAVClient(rawURL string, httpClient *http.Client) (*WebDAVClient, err
 			ResponseHeaderTimeout: 10 * time.Minute,
 			ExpectContinueTimeout: 2 * time.Second,
 		}
-		httpClient = &http.Client{Transport: transport}
+		if unixSocketPath != "" {
+			transport.DialContext = unixDial
+		}
+		return &http.Client{Transport: transport}, nil
 	}
 
-	return &WebDAVClient{
-		baseURL:    parsed,
-		client:     httpClient,
-		maxRetries: defaultMaxRetryAttempts,
-	}, nil
+	if unixSocketPath == "" {
+		return httpClient, nil
+	}
+
+	clonedClient := *httpClient
+	switch tr := httpClient.Transport.(type) {
+	case nil:
+		clonedClient.Transport = &http.Transport{
+			DialContext:           unixDial,
+			MaxIdleConns:          32,
+			MaxIdleConnsPerHost:   16,
+			IdleConnTimeout:       90 * time.Second,
+			ResponseHeaderTimeout: 10 * time.Minute,
+			ExpectContinueTimeout: 2 * time.Second,
+		}
+	case *http.Transport:
+		clonedTransport := tr.Clone()
+		clonedTransport.Proxy = nil
+		clonedTransport.DialContext = unixDial
+		clonedClient.Transport = clonedTransport
+	default:
+		return nil, errors.New("unix remote URL requires nil httpClient or *http.Transport")
+	}
+	return &clonedClient, nil
 }
 
 func (c *WebDAVClient) targetURL(remotePath string, isDir bool) string {
