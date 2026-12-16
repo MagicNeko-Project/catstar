@@ -70,7 +70,7 @@ restic prune --max-unused 15% --max-repack-size 2G
 
 ## Security, Recovery, and Export
 
-- **Reversible deletes:** `DELETE` on flushed objects and pinned metadata marks rows `TOMBSTONED` until `--tombstone-grace` (`336h`) expires and compaction repacks the segment; unflushed `STAGED` `data/` packs are freed immediately on `DELETE`. To recover within the grace window:
+- **Reversible deletes:** `DELETE` marks all committed objects (flushed segments, pinned metadata, and unflushed `STAGED` `data/` packs) `TOMBSTONED` until `--tombstone-grace` (`336h`) expires and compaction reclaims them. To recover within the grace window:
   ```bash
   segproxy undelete --since 24h
   restic repair index   # reads pack headers in data/ (caches uncached packs <= --cache-max-pack-size)
