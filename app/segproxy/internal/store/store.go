@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -31,6 +32,9 @@ var ErrKeyRequired = errors.New("meta key file required to decrypt encrypted sna
 
 // ErrUnencryptedSnapshot indicates a plaintext snapshot was encountered while a meta key is configured.
 var ErrUnencryptedSnapshot = errors.New("refusing unencrypted snapshot when meta key is configured")
+
+// ErrRepoNotFound indicates the target repository does not exist in active state.
+var ErrRepoNotFound = errors.New("repository not found")
 
 // FileLock holds an exclusive advisory flock(2) on <data-dir>/proxy.lock.
 type FileLock struct {
@@ -439,13 +443,13 @@ func (s *Store) EnsureRepo(ctx context.Context, repo string, nowUnix int64) erro
 	return tx.Commit()
 }
 
-// RepoExists reports whether repo is registered in repos or owns any object.
+// RepoExists reports whether repo is registered in repos or owns any ACTIVE object.
 func (s *Store) RepoExists(ctx context.Context, repo string) (bool, error) {
 	var exists int
 	err := s.reader.QueryRowContext(ctx, `
 		SELECT 1 FROM repos WHERE repo = ?
 		UNION
-		SELECT 1 FROM objects WHERE repo = ?
+		SELECT 1 FROM objects WHERE repo = ? AND live_state = 'ACTIVE'
 		LIMIT 1`, repo, repo).Scan(&exists)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -456,12 +460,12 @@ func (s *Store) RepoExists(ctx context.Context, repo string) (bool, error) {
 	return true, nil
 }
 
-// ListRepos returns all known repository names sorted ascending.
+// ListRepos returns all active repository names sorted ascending.
 func (s *Store) ListRepos(ctx context.Context) ([]string, error) {
 	rows, err := s.reader.QueryContext(ctx, `
 		SELECT repo FROM repos
 		UNION
-		SELECT DISTINCT repo FROM objects
+		SELECT DISTINCT repo FROM objects WHERE live_state = 'ACTIVE'
 		ORDER BY repo ASC`)
 	if err != nil {
 		return nil, err
@@ -477,6 +481,95 @@ func (s *Store) ListRepos(ctx context.Context) ([]string, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// DeleteRepoResult summarizes the state changes from DeleteRepo.
+type DeleteRepoResult struct {
+	Tombstoned int64
+}
+
+// DeleteRepo removes repo from the active registry and tombstones all of its ACTIVE objects.
+// Returns ErrRepoNotFound if repo is neither registered nor owns any ACTIVE objects.
+func (s *Store) DeleteRepo(ctx context.Context, repo string, nowUnix int64) (DeleteRepoResult, error) {
+	if err := format.ValidateRepoName(repo); err != nil {
+		return DeleteRepoResult{}, err
+	}
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return DeleteRepoResult{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	delRepoRes, err := tx.ExecContext(ctx, `DELETE FROM repos WHERE repo = ?`, repo)
+	if err != nil {
+		return DeleteRepoResult{}, err
+	}
+	repoRemoved, _ := delRepoRes.RowsAffected()
+
+	tombRes, err := tx.ExecContext(ctx, `
+		UPDATE objects
+		SET live_state = 'TOMBSTONED', tombstoned_at = ?
+		WHERE repo = ? AND live_state = 'ACTIVE'`, nowUnix, repo)
+	if err != nil {
+		return DeleteRepoResult{}, err
+	}
+	tombstoned, _ := tombRes.RowsAffected()
+
+	if repoRemoved == 0 && tombstoned == 0 {
+		return DeleteRepoResult{}, ErrRepoNotFound
+	}
+	if repo == "" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO kv(key, value) VALUES('repo_initialized', '0') ON CONFLICT(key) DO UPDATE SET value='0'`); err != nil {
+			return DeleteRepoResult{}, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, bumpMetaDirtySQL); err != nil {
+		return DeleteRepoResult{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return DeleteRepoResult{}, err
+	}
+	return DeleteRepoResult{Tombstoned: tombstoned}, nil
+}
+
+// RemoveRepoLocks deletes local lock files belonging to repo without disturbing sibling or child repos.
+// Returns the number of lock files removed (excluding temporary .tmp-* files).
+func (s *Store) RemoveRepoLocks(repo string) (int, error) {
+	if err := format.ValidateRepoName(repo); err != nil {
+		return 0, err
+	}
+	locksDir := s.LocksDir(repo)
+	entries, err := os.ReadDir(locksDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	removed := 0
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		if err := os.Remove(filepath.Join(locksDir, ent.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return removed, err
+		}
+		if !strings.HasPrefix(ent.Name(), ".tmp-") {
+			removed++
+		}
+	}
+	if repo != "" {
+		if err := os.RemoveAll(locksDir); err != nil {
+			return removed, err
+		}
+		reposRoot := filepath.Join(s.dataDir, "locks", "repos")
+		for dir := filepath.Dir(locksDir); dir != reposRoot && dir != s.dataDir && dir != "." && dir != string(filepath.Separator); dir = filepath.Dir(dir) {
+			if err := os.Remove(dir); err != nil {
+				break
+			}
+		}
+	}
+	return removed, nil
 }
 
 // BeginMetaPublish records inflight_meta_seq before uploading a metadata snapshot.

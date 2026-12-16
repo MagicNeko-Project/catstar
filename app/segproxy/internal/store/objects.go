@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/MagicNeko-Project/segproxy/internal/format"
 )
@@ -490,6 +491,29 @@ func (s *Store) Undelete(ctx context.Context, repo *string, sinceUnix int64, typ
 		}
 	}
 	if count > 0 {
+		nowUnix := time.Now().Unix()
+		if repo != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO repos (repo, created_at) VALUES (?, ?)`, *repo, nowUnix); err != nil {
+				return 0, err
+			}
+			if *repo == "" {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO kv(key, value) VALUES('repo_initialized', '1') ON CONFLICT(key) DO UPDATE SET value='1'`); err != nil {
+					return 0, err
+				}
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT OR IGNORE INTO repos (repo, created_at)
+				SELECT DISTINCT repo, ? FROM objects WHERE live_state = 'ACTIVE'`, nowUnix); err != nil {
+				return 0, err
+			}
+			var hasRoot int
+			if err := tx.QueryRowContext(ctx, `SELECT 1 FROM repos WHERE repo = '' LIMIT 1`).Scan(&hasRoot); err == nil {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO kv(key, value) VALUES('repo_initialized', '1') ON CONFLICT(key) DO UPDATE SET value='1'`); err != nil {
+					return 0, err
+				}
+			}
+		}
 		if _, err := tx.ExecContext(ctx, bumpMetaDirtySQL); err != nil {
 			return 0, err
 		}

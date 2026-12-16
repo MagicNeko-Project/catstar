@@ -672,3 +672,156 @@ func TestStoreMultiRepoIsolationAndWireByteAccounting(t *testing.T) {
 		t.Fatalf("(*Store)(nil).Close() = %v, want nil", err)
 	}
 }
+
+func TestStoreDeleteRepoAndUndeleteRoundtrip(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	if _, err := st.DeleteRepo(ctx, "../bad", 100); err == nil {
+		t.Fatal("expected DeleteRepo to reject invalid repo name")
+	}
+	if _, err := st.DeleteRepo(ctx, "missing", 100); !errors.Is(err, ErrRepoNotFound) {
+		t.Fatalf("DeleteRepo(missing) err = %v, want ErrRepoNotFound", err)
+	}
+
+	// Empty registered repo can be deleted cleanly.
+	if err := st.EnsureRepo(ctx, "empty", 10); err != nil {
+		t.Fatal(err)
+	}
+	emptyRes, err := st.DeleteRepo(ctx, "empty", 20)
+	if err != nil || emptyRes.Tombstoned != 0 {
+		t.Fatalf("DeleteRepo(empty) = (%+v, %v), want Tombstoned=0", emptyRes, err)
+	}
+	if exists, _ := st.RepoExists(ctx, "empty"); exists {
+		t.Fatal("deleted empty repo should not exist")
+	}
+	if _, err := st.DeleteRepo(ctx, "empty", 21); !errors.Is(err, ErrRepoNotFound) {
+		t.Fatalf("second DeleteRepo(empty) err = %v, want ErrRepoNotFound", err)
+	}
+
+	// Populate root "", parent "alice", and child "alice/laptop".
+	for _, repo := range []string{"", "alice", "alice/laptop"} {
+		if err := st.EnsureRepo(ctx, repo, 30); err != nil {
+			t.Fatal(err)
+		}
+		cfgSHA := sha256.Sum256([]byte("cfg-" + repo))
+		if _, err := st.UpsertStagedObject(ctx, repo, format.TypeConfig, "config", 8, cfgSHA, "cfg-"+filepath.Base(repo+string('x')), 31); err != nil {
+			t.Fatal(err)
+		}
+		dataSHA := sha256.Sum256([]byte("data-" + repo))
+		dataName := hex.EncodeToString(dataSHA[:])
+		if _, err := st.UpsertStagedObject(ctx, repo, format.TypeData, dataName, 16, dataSHA, "data-"+dataName[:8], 32); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Flush all staged objects into an ACTIVE remote segment so Undelete can verify segment-backed revival.
+	batch, err := st.ClaimStagedBatch(ctx, 0, 1<<20, false)
+	if err != nil || len(batch) != 6 {
+		t.Fatalf("ClaimStagedBatch = (%d, %v), want 6", len(batch), err)
+	}
+	placements := make([]FlushedItemPlacement, len(batch))
+	for i, item := range batch {
+		placements[i] = FlushedItemPlacement{
+			Repo:          item.Repo,
+			Type:          item.Type,
+			Name:          item.Name,
+			SHA256:        item.SHA256,
+			Gen:           item.Gen,
+			StagingName:   item.StagingName,
+			PayloadOffset: int64(i * 100),
+		}
+	}
+	if _, err := st.CommitFlushedSegment(ctx, "01ARZ3NDEKTSV4RRFFQ69G5FAV", 1024, 40, placements); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stage one additional STAGED data pack in "alice" to verify staged objects are tombstoned too.
+	stagedSHA := sha256.Sum256([]byte("alice-staged"))
+	stagedName := hex.EncodeToString(stagedSHA[:])
+	if _, err := st.UpsertStagedObject(ctx, "alice", format.TypeData, stagedName, 12, stagedSHA, "alice-staged-1", 45); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create local lock files across root, parent "alice", and child "alice/laptop".
+	for _, repo := range []string{"", "alice", "alice/laptop"} {
+		locksDir := st.LocksDir(repo)
+		if err := os.MkdirAll(locksDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		lockName := hex.EncodeToString(make([]byte, 32))
+		if err := os.WriteFile(filepath.Join(locksDir, lockName), []byte("lock"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(locksDir, ".tmp-leftover"), []byte("tmp"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Delete parent "alice": child "alice/laptop" and root "" must remain intact.
+	res, err := st.DeleteRepo(ctx, "alice", 100)
+	if err != nil || res.Tombstoned != 3 {
+		t.Fatalf("DeleteRepo(alice) = (%+v, %v), want Tombstoned=3", res, err)
+	}
+	removedLocks, err := st.RemoveRepoLocks("alice")
+	if err != nil || removedLocks != 1 {
+		t.Fatalf("RemoveRepoLocks(alice) = (%d, %v), want 1", removedLocks, err)
+	}
+	if exists, _ := st.RepoExists(ctx, "alice"); exists {
+		t.Fatal("alice should not exist after DeleteRepo")
+	}
+	if exists, _ := st.RepoExists(ctx, "alice/laptop"); !exists {
+		t.Fatal("alice/laptop must still exist after deleting alice")
+	}
+	if _, err := os.Stat(st.LocksDir("alice/laptop")); err != nil {
+		t.Fatalf("alice/laptop locks dir must survive deleting alice: %v", err)
+	}
+	repos, err := st.ListRepos(ctx)
+	if err != nil || len(repos) != 2 || repos[0] != "" || repos[1] != "alice/laptop" {
+		t.Fatalf("ListRepos after deleting alice = %+v, err=%v", repos, err)
+	}
+
+	// Delete root "": locks/repos/alice/laptop/locks must survive!
+	rootRes, err := st.DeleteRepo(ctx, "", 110)
+	if err != nil || rootRes.Tombstoned != 2 {
+		t.Fatalf("DeleteRepo(root) = (%+v, %v), want Tombstoned=2", rootRes, err)
+	}
+	rootLocks, err := st.RemoveRepoLocks("")
+	if err != nil || rootLocks != 1 {
+		t.Fatalf("RemoveRepoLocks(root) = (%d, %v), want 1", rootLocks, err)
+	}
+	if _, err := os.Stat(st.LocksDir("alice/laptop")); err != nil {
+		t.Fatalf("alice/laptop locks dir must survive deleting root repo: %v", err)
+	}
+	repos, err = st.ListRepos(ctx)
+	if err != nil || len(repos) != 1 || repos[0] != "alice/laptop" {
+		t.Fatalf("ListRepos after deleting root = %+v, err=%v", repos, err)
+	}
+
+	// Undelete "alice" revives both REMOTE and STAGED objects and re-registers "alice".
+	aliceRepo := "alice"
+	revived, err := st.Undelete(ctx, &aliceRepo, 90, nil)
+	if err != nil || revived != 3 {
+		t.Fatalf("Undelete(alice) = (%d, %v), want 3", revived, err)
+	}
+	if exists, _ := st.RepoExists(ctx, "alice"); !exists {
+		t.Fatal("alice must exist again after Undelete")
+	}
+	if _, ok, err := st.LookupActiveObject(ctx, "alice", format.TypeData, stagedName); err != nil || !ok {
+		t.Fatalf("staged object in alice should revive: ok=%v err=%v", ok, err)
+	}
+
+	// Unfiltered Undelete revives root "" and re-registers it.
+	revivedRoot, err := st.Undelete(ctx, nil, 90, nil)
+	if err != nil || revivedRoot != 2 {
+		t.Fatalf("Undelete(all) = (%d, %v), want 2", revivedRoot, err)
+	}
+	repos, err = st.ListRepos(ctx)
+	if err != nil || len(repos) != 3 || repos[0] != "" || repos[1] != "alice" || repos[2] != "alice/laptop" {
+		t.Fatalf("ListRepos after reviving root = %+v, err=%v", repos, err)
+	}
+}
