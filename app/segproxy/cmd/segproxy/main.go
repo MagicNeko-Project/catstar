@@ -87,6 +87,8 @@ func run(args []string) int {
 		return runExport(args[1:])
 	case "undelete":
 		return runUndelete(args[1:])
+	case "delete-repo":
+		return runDeleteRepo(args[1:])
 	case "verify":
 		return runVerify(args[1:])
 	case "flush":
@@ -109,6 +111,7 @@ Subcommands:
   rebuild-from-segments   Catastrophic rebuild by scanning raw 48-byte .seg headers
   export                  Export repository into a standard local restic directory
   undelete                Revive tombstoned objects within tombstone_grace
+  delete-repo             Tombstone a repository and clean up its local locks
   verify                  Verify remote segment inventory and optional SHA-256 sampling
   flush                   Trigger immediate flush and meta-{seq} publish
   compact                 Trigger immediate compaction and orphan GC cycle
@@ -588,6 +591,41 @@ func buildAdminMux(
 		}
 		writeJSON(w, map[string]any{"revived": count})
 	})
+	mux.HandleFunc("POST /delete-repo", func(w http.ResponseWriter, r *http.Request) {
+		if !r.URL.Query().Has("repo") {
+			http.Error(w, "repo query parameter is required", http.StatusBadRequest)
+			return
+		}
+		rv := r.URL.Query().Get("repo")
+		if err := format.ValidateRepoName(rv); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		res, err := st.DeleteRepo(r.Context(), rv, time.Now().Unix())
+		if err != nil {
+			if errors.Is(err, store.ErrRepoNotFound) {
+				http.Error(w, err.Error(), http.StatusNotFound)
+				return
+			}
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		flusher.MarkMetaDirty()
+		locksRemoved, err := st.RemoveRepoLocks(rv)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if err := flusher.PublishMetaIfDirty(r.Context()); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, map[string]any{
+			"repo":          rv,
+			"tombstoned":    res.Tombstoned,
+			"locks_removed": locksRemoved,
+		})
+	})
 	mux.HandleFunc("POST /verify", func(w http.ResponseWriter, r *http.Request) {
 		var sampleCount int
 		if raw := strings.TrimSpace(r.URL.Query().Get("sample")); raw != "" {
@@ -1012,6 +1050,135 @@ func runUndelete(args []string) int {
 	fmt.Printf("revived %d object(s)\n", revived)
 	if revived > 0 {
 		fmt.Println("hint: if you pruned data/index packs, run 'restic repair index' to rebuild restic indexes")
+	}
+	return 0
+}
+
+func formatRepoLabel(repo string) string {
+	if repo == "" {
+		return `"" (root)`
+	}
+	return fmt.Sprintf("%q", repo)
+}
+
+func runDeleteRepo(args []string) int {
+	cfg := defaultCommonConfig()
+	repoRaw := ""
+
+	fs := flag.NewFlagSet("delete-repo", flag.ContinueOnError)
+	registerRemoteFlags(fs, &cfg)
+	fs.StringVar(&repoRaw, "repo", repoRaw, `Repository subpath to delete (required; pass --repo "" to delete the root repository)`)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	repoSpecified := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "repo" {
+			repoSpecified = true
+		}
+	})
+	if !repoSpecified {
+		fmt.Fprintln(os.Stderr, `--repo is required (pass --repo "" to delete the root repository)`)
+		return 2
+	}
+	if err := format.ValidateRepoName(repoRaw); err != nil {
+		fmt.Fprintf(os.Stderr, "invalid --repo: %v\n", err)
+		return 2
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if client, ok := tryAdminClient(cfg.adminSock); ok {
+		q := url.Values{}
+		q.Set("repo", repoRaw)
+		resp, err := postAdmin(ctx, client, "http://unix/delete-repo?"+q.Encode())
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "admin delete-repo failed: %v\n", err)
+			return 1
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			fmt.Fprintf(os.Stderr, "admin delete-repo HTTP %d: %s\n", resp.StatusCode, strings.TrimSpace(string(body)))
+			return 1
+		}
+		var out struct {
+			Repo         string `json:"repo"`
+			Tombstoned   int64  `json:"tombstoned"`
+			LocksRemoved int    `json:"locks_removed"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			fmt.Fprintf(os.Stderr, "decode admin delete-repo response: %v\n", err)
+			return 1
+		}
+		fmt.Printf("deleted repository %s (tombstoned %d object(s), removed %d lock(s))\n", formatRepoLabel(out.Repo), out.Tombstoned, out.LocksRemoved)
+		if out.Tombstoned > 0 {
+			fmt.Printf("hint: objects remain recoverable via 'segproxy undelete --repo %q' until --tombstone-grace expires\n", out.Repo)
+		}
+		return 0
+	}
+
+	lock, err := store.AcquireLock(cfg.dataDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
+	}
+	defer func() { _ = lock.Release() }()
+
+	st, err := store.Open(cfg.dataDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
+	}
+	defer func() { _ = st.Close() }()
+
+	res, err := st.DeleteRepo(ctx, repoRaw, time.Now().Unix())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "delete-repo failed: %v\n", err)
+		return 1
+	}
+	locksRemoved, err := st.RemoveRepoLocks(repoRaw)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "remove repo locks failed: %v\n", err)
+		return 1
+	}
+	if cfg.dataRemoteURL != "" {
+		metaKey, err := store.ReadMetaKeyFile(cfg.metaKeyFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+		dataRemote, metaRemote, err := buildRemotes(cfg.dataRemoteURL, cfg.metaRemoteURL)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+		cm, err := proxy.NewCacheManager(st, 0, nil)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+		fl, err := proxy.NewFlusher(proxy.FlusherConfig{
+			Store:      st,
+			DataRemote: dataRemote,
+			MetaRemote: metaRemote,
+			Cache:      cm,
+			Staging:    proxy.NewStagingBudget(0, 0),
+			MetaKey:    metaKey,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+		if err := fl.PublishMetaIfDirty(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "publish meta after delete-repo failed: %v\n", err)
+			return 1
+		}
+	}
+	fmt.Printf("deleted repository %s (tombstoned %d object(s), removed %d lock(s))\n", formatRepoLabel(repoRaw), res.Tombstoned, locksRemoved)
+	if res.Tombstoned > 0 {
+		fmt.Printf("hint: objects remain recoverable via 'segproxy undelete --repo %q' until --tombstone-grace expires\n", repoRaw)
 	}
 	return 0
 }

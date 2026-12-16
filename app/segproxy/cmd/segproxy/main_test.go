@@ -2,16 +2,21 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/MagicNeko-Project/segproxy/internal/format"
 	"github.com/MagicNeko-Project/segproxy/internal/proxy"
 	"github.com/MagicNeko-Project/segproxy/internal/remote"
 	"github.com/MagicNeko-Project/segproxy/internal/store"
@@ -192,5 +197,192 @@ func TestAdminVerifyRejectsInvalidSampleQueryParams(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("POST /verify?%s status = %d, want 400", query, rec.Code)
 		}
+	}
+}
+
+func TestRunDeleteRepoFlagValidation(t *testing.T) {
+	for _, args := range [][]string{
+		{},
+		{"--repo", "../escape"},
+		{"--repo", "a/b/c"},
+		{"--repo", "config"},
+	} {
+		if code := runDeleteRepo(args); code != 2 {
+			t.Fatalf("runDeleteRepo(%v) = %d, want exit code 2", args, code)
+		}
+	}
+}
+
+func TestDeleteRepoOnlineAndOfflineRoundtrip(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	remoteDir := t.TempDir()
+
+	st, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rem, err := remote.Open(remoteDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rem.EnsureDirs(ctx, "segments", "meta"); err != nil {
+		t.Fatal(err)
+	}
+
+	sb := proxy.NewStagingBudget(16<<20, 0)
+	cm, err := proxy.NewCacheManager(st, 16<<20, sb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pins := proxy.NewReaderPins()
+	fl, err := proxy.NewFlusher(proxy.FlusherConfig{
+		Store:            st,
+		DataRemote:       rem,
+		MetaRemote:       rem,
+		Cache:            cm,
+		Staging:          sb,
+		SegmentsDirReady: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	comp, err := proxy.NewCompactor(proxy.CompactorConfig{
+		Store:      st,
+		DataRemote: rem,
+		Flusher:    fl,
+		Pins:       pins,
+		Staging:    sb,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed two repos ("alice/laptop" and "bob"), flush them, and create locks in both.
+	seedRepo := func(repo string, payload []byte) {
+		t.Helper()
+		if err := st.EnsureRepo(ctx, repo, time.Now().Unix()); err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(payload)
+		stagingName := "cfg-" + hex.EncodeToString(sum[:8])
+		if err := os.WriteFile(st.StagingPath(stagingName), payload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.UpsertStagedObject(ctx, repo, format.TypeConfig, "config", int64(len(payload)), sum, stagingName, time.Now().Unix()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(st.LocksDir(repo), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		lockName := hex.EncodeToString(sum[:])
+		if err := os.WriteFile(filepath.Join(st.LocksDir(repo), lockName), []byte("lock"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedRepo("alice/laptop", []byte(`{"id":"alice-laptop"}`))
+	seedRepo("bob", []byte(`{"id":"bob"}`))
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	seqBefore, err := st.MetaSeq(ctx)
+	if err != nil || seqBefore == 0 {
+		t.Fatalf("MetaSeq before delete-repo = (%d, %v), want >0", seqBefore, err)
+	}
+
+	mux := buildAdminMux(st, rem, rem, nil, cm, sb, pins, fl, comp)
+
+	// Direct HTTP validation on POST /delete-repo.
+	for _, tc := range []struct {
+		target string
+		want   int
+	}{
+		{"/delete-repo", http.StatusBadRequest},
+		{"/delete-repo?repo=../bad", http.StatusBadRequest},
+		{"/delete-repo?repo=unknown", http.StatusNotFound},
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, tc.target, nil))
+		if rec.Code != tc.want {
+			t.Fatalf("POST %s status = %d, want %d", tc.target, rec.Code, tc.want)
+		}
+	}
+
+	// Serve admin mux over unix socket to exercise runDeleteRepo + runUndelete online path.
+	sockPath := filepath.Join(t.TempDir(), "admin.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+
+	if code := runDeleteRepo([]string{"--admin-sock", sockPath, "--repo", "alice/laptop"}); code != 0 {
+		t.Fatalf("online runDeleteRepo(alice/laptop) = %d, want 0", code)
+	}
+	if exists, _ := st.RepoExists(ctx, "alice/laptop"); exists {
+		t.Fatal("alice/laptop must not exist after online delete-repo")
+	}
+	if _, err := os.Stat(st.LocksDir("alice/laptop")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("alice/laptop locks dir should be removed, stat err=%v", err)
+	}
+	seqAfterOnline, _ := st.MetaSeq(ctx)
+	if seqAfterOnline <= seqBefore {
+		t.Fatalf("expected meta_seq to advance after online delete-repo: before=%d after=%d", seqBefore, seqAfterOnline)
+	}
+
+	// Verify online undelete restores alice/laptop cleanly.
+	if code := runUndelete([]string{"--admin-sock", sockPath, "--repo", "alice/laptop", "--since", "1h"}); code != 0 {
+		t.Fatalf("online runUndelete(alice/laptop) = %d, want 0", code)
+	}
+	if exists, _ := st.RepoExists(ctx, "alice/laptop"); !exists {
+		t.Fatal("alice/laptop must exist again after online undelete")
+	}
+
+	// Also verify JSON payload returned by POST /delete-repo directly.
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/delete-repo?repo=alice/laptop", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /delete-repo?repo=alice/laptop status = %d, want 200", rec.Code)
+	}
+	var payload struct {
+		Repo         string `json:"repo"`
+		Tombstoned   int64  `json:"tombstoned"`
+		LocksRemoved int    `json:"locks_removed"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Repo != "alice/laptop" || payload.Tombstoned != 1 || payload.LocksRemoved != 0 {
+		t.Fatalf("unexpected delete-repo JSON payload: %+v", payload)
+	}
+
+	_ = srv.Close()
+	_ = st.Close()
+
+	// Offline path: delete "bob" with daemon stopped and verify meta-{seq} advances on remoteDir.
+	if code := runDeleteRepo([]string{
+		"--admin-sock", filepath.Join(t.TempDir(), "missing.sock"),
+		"--data-dir", dataDir,
+		"--data-remote", remoteDir,
+		"--repo", "bob",
+	}); code != 0 {
+		t.Fatalf("offline runDeleteRepo(bob) = %d, want 0", code)
+	}
+
+	st2, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st2.Close() }()
+	if exists, _ := st2.RepoExists(ctx, "bob"); exists {
+		t.Fatal("bob must not exist after offline delete-repo")
+	}
+	if _, err := os.Stat(st2.LocksDir("bob")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("bob locks dir should be removed, stat err=%v", err)
+	}
+	seqAfterOffline, _ := st2.MetaSeq(ctx)
+	if seqAfterOffline <= seqAfterOnline {
+		t.Fatalf("expected meta_seq to advance after offline delete-repo: before=%d after=%d", seqAfterOnline, seqAfterOffline)
 	}
 }

@@ -5,10 +5,13 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"log/slog"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -2319,5 +2322,119 @@ func TestHydrateMissingPinnedMetaCoalescesSameSegmentRanges(t *testing.T) {
 		if rerr != nil || !bytes.Equal(got, tc.want) {
 			t.Fatalf("hydrated %s mismatch: got=%q err=%v", tc.typ, got, rerr)
 		}
+	}
+}
+
+func TestDeleteRepoHandler404AndCompactorReclaim(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := newFullMemRemote()
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+	pins := NewReaderPins()
+	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+	h, err := NewHandler(HandlerConfig{
+		Store:       st,
+		DataRemote:  rem,
+		Cache:       cm,
+		Staging:     sb,
+		Pins:        pins,
+		Flusher:     fl,
+		MinFreeDisk: 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create two repos via REST API and upload objects into separate segments.
+	for _, repo := range []string{"alpha", "beta"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/"+repo+"?create=true", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /%s?create=true = %d, want 200", repo, rec.Code)
+		}
+	}
+
+	// HTTP DELETE /<repo> remains 501 Not Implemented.
+	delHTTP := httptest.NewRecorder()
+	h.ServeHTTP(delHTTP, httptest.NewRequest(http.MethodDelete, "/alpha", nil))
+	if delHTTP.Code != http.StatusNotImplemented {
+		t.Fatalf("DELETE /alpha status = %d, want 501", delHTTP.Code)
+	}
+
+	// Flush alpha's objects into segment 1 and beta's objects into segment 2.
+	stageTestObjectForRepo(t, st, sb, "alpha", format.TypeConfig, []byte(`{"id":"alpha"}`))
+	stageTestObjectForRepo(t, st, sb, "alpha", format.TypeData, bytes.Repeat([]byte("A"), 2048))
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stageTestObjectForRepo(t, st, sb, "beta", format.TypeConfig, []byte(`{"id":"beta"}`))
+	betaData := bytes.Repeat([]byte("B"), 2048)
+	betaDataName := stageTestObjectForRepo(t, st, sb, "beta", format.TypeData, betaData)
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Delete alpha with an expired tombstone timestamp so Compactor can reclaim it immediately.
+	oldTS := time.Now().Add(-400 * time.Hour).Unix()
+	delRes, err := st.DeleteRepo(ctx, "alpha", oldTS)
+	if err != nil || delRes.Tombstoned != 2 {
+		t.Fatalf("DeleteRepo(alpha) = (%+v, %v), want Tombstoned=2", delRes, err)
+	}
+	if _, err := st.RemoveRepoLocks("alpha"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Deleted repo returns 404 on config, list, and lock endpoints; beta remains 200.
+	lockHex := hex.EncodeToString(make([]byte, 32))
+	for _, target := range []string{"/alpha/config", "/alpha/snapshots/", "/alpha/locks/" + lockHex} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, target, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s after DeleteRepo = %d, want 404", target, rec.Code)
+		}
+	}
+	betaRec := httptest.NewRecorder()
+	h.ServeHTTP(betaRec, httptest.NewRequest(http.MethodGet, "/beta/data/"+betaDataName, nil))
+	if betaRec.Code != http.StatusOK || !bytes.Equal(betaRec.Body.Bytes(), betaData) {
+		t.Fatalf("GET /beta/data/%s = %d, want 200 with intact payload", betaDataName, betaRec.Code)
+	}
+
+	// Compactor purges alpha's expired tombstones and deletes alpha's segment after drain delay.
+	comp, err := NewCompactor(CompactorConfig{
+		Store:            st,
+		DataRemote:       rem,
+		Flusher:          fl,
+		Pins:             pins,
+		Staging:          sb,
+		TombstoneGrace:   time.Hour,
+		CompactThreshold: 0.5,
+		MinSegmentAge:    time.Millisecond,
+		DrainDelay:       time.Millisecond,
+		MinFreeDisk:      1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(10 * time.Millisecond)
+	rep, err := comp.CompactOnceReport(ctx)
+	if err != nil {
+		t.Fatalf("CompactOnceReport failed: %v", err)
+	}
+	if rep.TombstonesPurged != 2 || rep.SegmentsRepacked != 1 || rep.DrainingDeleted != 1 {
+		t.Fatalf("CompactOnceReport = %+v, want TombstonesPurged=2 SegmentsRepacked=1 DrainingDeleted=1", rep)
+	}
+	activeSegs, err := st.ActiveSegments(ctx)
+	if err != nil || len(activeSegs) != 1 {
+		t.Fatalf("ActiveSegments after reclaim = (%d, %v), want 1 (beta only)", len(activeSegs), err)
+	}
+	remoteSegs, err := rem.List(ctx, "/segments")
+	if err != nil || len(remoteSegs) != 1 {
+		t.Fatalf("remote /segments after reclaim = (%d, %v), want 1", len(remoteSegs), err)
 	}
 }
