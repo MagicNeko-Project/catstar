@@ -117,10 +117,24 @@ func TestStoreObjectLifecycleAndDeleteWhileFlushing(t *testing.T) {
 		t.Fatalf("expected superseded n1 to stay STAGED gen=2, got %+v ok=%v err=%v", rec1, ok, err)
 	}
 
-	// Delete STAGED data removes row cleanly; Delete STAGED metadata marks TOMBSTONED.
+	// Delete STAGED data and STAGED metadata both mark TOMBSTONED while preserving staging state.
 	delStaged, err := st.DeleteObject(ctx, "", format.TypeData, n1, 165)
-	if err != nil || delStaged.Outcome != DeleteRemovedStagedData || delStaged.StagingName != "data-"+n1+".2" {
+	if err != nil || delStaged.Outcome != DeleteTombstoned || delStaged.Size != 6 {
 		t.Fatalf("Delete STAGED data = %+v, err=%v", delStaged, err)
+	}
+	if _, ok, err := st.LookupActiveObject(ctx, "", format.TypeData, n1); err != nil || ok {
+		t.Fatalf("tombstoned STAGED data should not be active: ok=%v err=%v", ok, err)
+	}
+	tombDataRec, ok, err := st.LookupObjectAnyState(ctx, "", format.TypeData, n1)
+	if err != nil || !ok || tombDataRec.LiveState != "TOMBSTONED" || tombDataRec.SyncState != "STAGED" || tombDataRec.StagingName != "data-"+n1+".2" {
+		t.Fatalf("tombstoned STAGED data record = %+v ok=%v err=%v", tombDataRec, ok, err)
+	}
+	if revivedData, err := st.Undelete(ctx, nil, 160, []format.ObjectType{format.TypeData}); err != nil || revivedData != 1 {
+		t.Fatalf("Undelete STAGED data = %d, err=%v", revivedData, err)
+	}
+	revivedDataRec, ok, err := st.LookupActiveObject(ctx, "", format.TypeData, n1)
+	if err != nil || !ok || revivedDataRec.SyncState != "STAGED" || revivedDataRec.StagingName != "data-"+n1+".2" {
+		t.Fatalf("revived STAGED data record = %+v ok=%v err=%v", revivedDataRec, ok, err)
 	}
 	snapSum := sha256.Sum256([]byte("snap-1"))
 	snapName := hex.EncodeToString(snapSum[:])

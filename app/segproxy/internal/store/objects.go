@@ -60,15 +60,13 @@ type DeleteOutcome int
 
 const (
 	DeleteNoop DeleteOutcome = iota
-	DeleteRemovedStagedData
 	DeleteTombstoned
 )
 
 // DeleteResult captures the effect of DeleteObject.
 type DeleteResult struct {
-	Outcome     DeleteOutcome
-	StagingName string
-	Size        int64
+	Outcome DeleteOutcome
+	Size    int64
 }
 
 // UpsertStagedObject inserts or updates an ingested object atomically.
@@ -265,7 +263,7 @@ func (s *Store) ListActiveObjects(ctx context.Context, repo string, objType form
 	return rows.Err()
 }
 
-// DeleteObject removes a staged data object or marks an uploaded/metadata object TOMBSTONED.
+// DeleteObject marks an active object TOMBSTONED so it remains recoverable until --tombstone-grace expires.
 func (s *Store) DeleteObject(ctx context.Context, repo string, objType format.ObjectType, name string, nowUnix int64) (DeleteResult, error) {
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
@@ -274,34 +272,18 @@ func (s *Store) DeleteObject(ctx context.Context, repo string, objType format.Ob
 	defer func() { _ = tx.Rollback() }()
 
 	var (
-		size        int64
-		liveState   string
-		syncState   string
-		stagingName sql.NullString
+		size      int64
+		liveState string
 	)
 	err = tx.QueryRowContext(ctx, `
-		SELECT size, live_state, sync_state, staging_name
+		SELECT size, live_state
 		FROM objects WHERE repo = ? AND type = ? AND name = ?`, repo, string(objType), name).
-		Scan(&size, &liveState, &syncState, &stagingName)
+		Scan(&size, &liveState)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && liveState == "TOMBSTONED") {
 		return DeleteResult{Outcome: DeleteNoop}, nil
 	}
 	if err != nil {
 		return DeleteResult{}, err
-	}
-
-	if objType == format.TypeData && syncState == "STAGED" {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM objects WHERE repo = ? AND type = ? AND name = ? AND sync_state = 'STAGED'`, repo, string(objType), name); err != nil {
-			return DeleteResult{}, err
-		}
-		if err := tx.Commit(); err != nil {
-			return DeleteResult{}, err
-		}
-		return DeleteResult{
-			Outcome:     DeleteRemovedStagedData,
-			StagingName: stagingName.String,
-			Size:        size,
-		}, nil
 	}
 
 	if _, err := tx.ExecContext(ctx, `

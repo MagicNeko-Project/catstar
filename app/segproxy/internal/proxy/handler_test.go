@@ -1297,3 +1297,315 @@ func TestHandlerReturns503OnRemoteReadOutage(t *testing.T) {
 		t.Fatalf("GET cold pack during remote outage = (%d, Retry-After=%q), want 503 with Retry-After", resp.StatusCode, resp.Header.Get("Retry-After"))
 	}
 }
+
+func TestHandlerDeleteStagedDataTombstoneUndeleteAndRePost(t *testing.T) {
+	h, st, _, sb, _, _, fl := newTestHandler(t, 64<<20, 64<<20, "")
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	ctx := context.Background()
+	pack := []byte("UNFLUSHED_STAGED_DATA_PACK")
+	sum := sha256.Sum256(pack)
+	name := hex.EncodeToString(sum[:])
+
+	resp, err := http.Post(srv.URL+"/data/"+name, "application/octet-stream", bytes.NewReader(pack))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /data = %d, want 200", resp.StatusCode)
+	}
+	if sb.Used() != int64(len(pack)) {
+		t.Fatalf("initial staging budget = %d, want %d", sb.Used(), len(pack))
+	}
+
+	recBefore, ok, err := st.LookupActiveObject(ctx, "", format.TypeData, name)
+	if err != nil || !ok || recBefore.SyncState != "STAGED" || recBefore.StagingName == "" {
+		t.Fatalf("staged record = %+v ok=%v err=%v", recBefore, ok, err)
+	}
+	origStagingPath := st.StagingPath(recBefore.StagingName)
+
+	// DELETE on unflushed STAGED data marks TOMBSTONED, keeps staging file + budget, and marks meta dirty.
+	dirtyBefore := fl.dirty.Load()
+	reqDel, _ := http.NewRequest(http.MethodDelete, srv.URL+"/data/"+name, nil)
+	resp, err = http.DefaultClient.Do(reqDel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE STAGED data = %d, want 200", resp.StatusCode)
+	}
+	if fl.dirty.Load() <= dirtyBefore {
+		t.Fatal("expected flusher.MarkMetaDirty() on DELETE of STAGED data")
+	}
+	if sb.Used() != int64(len(pack)) {
+		t.Fatalf("staging budget after DELETE = %d, want %d", sb.Used(), len(pack))
+	}
+	if _, err := os.Stat(origStagingPath); err != nil {
+		t.Fatalf("expected staging file retained while tombstoned: %v", err)
+	}
+
+	// GET and HEAD must return 404; repeat DELETE must be an idempotent 200.
+	resp, err = http.Get(srv.URL + "/data/" + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET tombstoned STAGED data = %d, want 404", resp.StatusCode)
+	}
+	resp, err = http.Head(srv.URL + "/data/" + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("HEAD tombstoned STAGED data = %d, want 404", resp.StatusCode)
+	}
+	reqDel2, _ := http.NewRequest(http.MethodDelete, srv.URL+"/data/"+name, nil)
+	resp, err = http.DefaultClient.Do(reqDel2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("repeat DELETE STAGED data = %d, want 200", resp.StatusCode)
+	}
+
+	// Undelete revives the unflushed STAGED pack and GET serves it from staging/.
+	revived, err := st.Undelete(ctx, nil, 0, []format.ObjectType{format.TypeData})
+	if err != nil || revived != 1 {
+		t.Fatalf("Undelete STAGED data = %d, err=%v", revived, err)
+	}
+	resp, err = http.Get(srv.URL + "/data/" + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(got, pack) {
+		t.Fatalf("GET revived STAGED data = (%d, %q), want (200, %q)", resp.StatusCode, got, pack)
+	}
+	if sb.Used() != int64(len(pack)) {
+		t.Fatalf("staging budget after undelete = %d, want %d", sb.Used(), len(pack))
+	}
+
+	// DELETE again, then re-POST while STAGED & TOMBSTONED: old staging file and budget must be released.
+	reqDel3, _ := http.NewRequest(http.MethodDelete, srv.URL+"/data/"+name, nil)
+	resp, err = http.DefaultClient.Do(reqDel3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("second DELETE = %d, want 200", resp.StatusCode)
+	}
+	resp, err = http.Post(srv.URL+"/data/"+name, "application/octet-stream", bytes.NewReader(pack))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("re-POST tombstoned STAGED data = %d, want 200", resp.StatusCode)
+	}
+	if sb.Used() != int64(len(pack)) {
+		t.Fatalf("staging budget leaked after re-POST: used=%d, want %d", sb.Used(), len(pack))
+	}
+	if _, err := os.Stat(origStagingPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected superseded staging file %s removed, stat err=%v", origStagingPath, err)
+	}
+}
+
+func TestHandlerDeleteStagedDataFlushAndCompactorReleaseBudget(t *testing.T) {
+	t.Run("flush_releases_budget_and_undelete_reads_remote", func(t *testing.T) {
+		ctx := context.Background()
+		st, err := store.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		rem := newFullMemRemote()
+		sb := NewStagingBudget(64<<20, 0)
+		cm, err := NewCacheManager(st, 64<<20, sb)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pins := NewReaderPins()
+		fl, err := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := NewHandler(HandlerConfig{
+			Store:       st,
+			DataRemote:  rem,
+			Cache:       cm,
+			Staging:     sb,
+			Pins:        pins,
+			Flusher:     fl,
+			MinFreeDisk: 1024,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(h)
+		defer srv.Close()
+
+		pack := []byte("FLUSHED_TOMBSTONED_STAGED_PACK")
+		sum := sha256.Sum256(pack)
+		name := hex.EncodeToString(sum[:])
+
+		resp, err := http.Post(srv.URL+"/data/"+name, "application/octet-stream", bytes.NewReader(pack))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST /data = %d, want 200", resp.StatusCode)
+		}
+		recBefore, ok, err := st.LookupActiveObject(ctx, "", format.TypeData, name)
+		if err != nil || !ok {
+			t.Fatalf("LookupActiveObject = %+v ok=%v err=%v", recBefore, ok, err)
+		}
+		stagingPath := st.StagingPath(recBefore.StagingName)
+
+		reqDel, _ := http.NewRequest(http.MethodDelete, srv.URL+"/data/"+name, nil)
+		resp, err = http.DefaultClient.Do(reqDel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("DELETE /data = %d, want 200", resp.StatusCode)
+		}
+		if sb.Used() != int64(len(pack)) {
+			t.Fatalf("staging budget before flush = %d, want %d", sb.Used(), len(pack))
+		}
+
+		// Flushing promotes the tombstoned pack to REMOTE, unlinks staging/, skips cache/, and releases StagingBudget.
+		if err := fl.FlushAndPublish(ctx); err != nil {
+			t.Fatalf("FlushAndPublish failed: %v", err)
+		}
+		if sb.Used() != 0 {
+			t.Fatalf("staging budget after flush = %d, want 0", sb.Used())
+		}
+		if _, err := os.Stat(stagingPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected staging file removed after flush, stat err=%v", err)
+		}
+		if _, err := os.Stat(st.CachePath(name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected tombstoned pack not cached, stat err=%v", err)
+		}
+		recRemote, ok, err := st.LookupObjectAnyState(ctx, "", format.TypeData, name)
+		if err != nil || !ok || recRemote.LiveState != "TOMBSTONED" || recRemote.SyncState != "REMOTE" || recRemote.SegID == "" {
+			t.Fatalf("flushed tombstoned record = %+v ok=%v err=%v", recRemote, ok, err)
+		}
+
+		// Undelete revives the REMOTE tombstoned pack and GET serves it from remote.
+		revived, err := st.Undelete(ctx, nil, 0, []format.ObjectType{format.TypeData})
+		if err != nil || revived != 1 {
+			t.Fatalf("Undelete flushed tombstoned pack = %d, err=%v", revived, err)
+		}
+		resp, err = http.Get(srv.URL + "/data/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !bytes.Equal(got, pack) {
+			t.Fatalf("GET revived remote pack = (%d, %q), want (200, %q)", resp.StatusCode, got, pack)
+		}
+	})
+
+	t.Run("compactor_purges_expired_staged_tombstone_and_releases_budget", func(t *testing.T) {
+		ctx := context.Background()
+		st, err := store.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		rem := newFullMemRemote()
+		sb := NewStagingBudget(64<<20, 0)
+		cm, err := NewCacheManager(st, 64<<20, sb)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pins := NewReaderPins()
+		fl, err := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+		if err != nil {
+			t.Fatal(err)
+		}
+		comp, err := NewCompactor(CompactorConfig{
+			Store:          st,
+			DataRemote:     rem,
+			Flusher:        fl,
+			Pins:           pins,
+			Staging:        sb,
+			TombstoneGrace: 60 * time.Second,
+			MinFreeDisk:    1024,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := NewHandler(HandlerConfig{
+			Store:       st,
+			DataRemote:  rem,
+			Cache:       cm,
+			Staging:     sb,
+			Pins:        pins,
+			Flusher:     fl,
+			MinFreeDisk: 1024,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(h)
+		defer srv.Close()
+
+		pack := []byte("EXPIRED_UNFLUSHED_TOMBSTONED_PACK")
+		sum := sha256.Sum256(pack)
+		name := hex.EncodeToString(sum[:])
+
+		resp, err := http.Post(srv.URL+"/data/"+name, "application/octet-stream", bytes.NewReader(pack))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST /data = %d, want 200", resp.StatusCode)
+		}
+		recBefore, ok, err := st.LookupActiveObject(ctx, "", format.TypeData, name)
+		if err != nil || !ok {
+			t.Fatalf("LookupActiveObject = %+v ok=%v err=%v", recBefore, ok, err)
+		}
+		stagingPath := st.StagingPath(recBefore.StagingName)
+
+		// Tombstone past --tombstone-grace without flushing.
+		delRes, err := st.DeleteObject(ctx, "", format.TypeData, name, time.Now().Add(-120*time.Second).Unix())
+		if err != nil || delRes.Outcome != store.DeleteTombstoned {
+			t.Fatalf("DeleteObject = %+v err=%v", delRes, err)
+		}
+		if sb.Used() != int64(len(pack)) {
+			t.Fatalf("staging budget before compact = %d, want %d", sb.Used(), len(pack))
+		}
+
+		report, err := comp.CompactOnceReport(ctx)
+		if err != nil {
+			t.Fatalf("CompactOnceReport failed: %v", err)
+		}
+		if report.TombstonesPurged != 1 {
+			t.Fatalf("TombstonesPurged = %d, want 1", report.TombstonesPurged)
+		}
+		if sb.Used() != 0 {
+			t.Fatalf("staging budget after compact = %d, want 0", sb.Used())
+		}
+		if _, err := os.Stat(stagingPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected expired staged file removed by compactor, stat err=%v", err)
+		}
+		if _, ok, err := st.LookupObjectAnyState(ctx, "", format.TypeData, name); err != nil || ok {
+			t.Fatalf("expected expired staged row purged, ok=%v err=%v", ok, err)
+		}
+	})
+}

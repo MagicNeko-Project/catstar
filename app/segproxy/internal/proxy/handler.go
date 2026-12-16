@@ -881,16 +881,8 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request, repo stri
 		h.internalErr(w, "delete object", err)
 		return
 	}
-	switch res.Outcome {
-	case store.DeleteRemovedStagedData:
-		if res.StagingName != "" {
-			_ = os.Remove(h.store.StagingPath(res.StagingName))
-		}
-		h.staging.Release(res.Size)
-	case store.DeleteTombstoned:
-		if h.flusher != nil {
-			h.flusher.MarkMetaDirty()
-		}
+	if res.Outcome == store.DeleteTombstoned && h.flusher != nil {
+		h.flusher.MarkMetaDirty()
 	}
 	w.WriteHeader(http.StatusOK)
 }
