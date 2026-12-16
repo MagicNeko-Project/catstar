@@ -915,114 +915,38 @@ func scanAndApplySegment(ctx context.Context, st *store.Store, dataRemote remote
 	if err != nil {
 		return nil, err
 	}
-	rc, _, err := dataRemote.GetStream(ctx, "/segments/"+segID+".seg")
+
+	var items []store.RecoveredSegmentObject
+	scanStats, err := ScanSegment(ctx, dataRemote, segID, SegmentScanOptions{StopOnCorrupt: true}, func(rec SegmentRecord, payload io.Reader) error {
+		if writePinnedMeta && format.IsPinnedMetadata(rec.Type) {
+			metaPath := st.MetaPath(rec.Repo, rec.Type, rec.SHA256)
+			if werr := writeAtomicPayloadFile(metaPath, payload); werr != nil {
+				return werr
+			}
+		} else {
+			if derr := drainPayload(payload); derr != nil {
+				return derr
+			}
+		}
+		items = append(items, store.RecoveredSegmentObject{
+			Repo:          rec.Repo,
+			Type:          rec.Type,
+			Name:          rec.Name,
+			Size:          rec.Size,
+			SHA256:        rec.SHA256,
+			PayloadOffset: rec.PayloadOffset,
+		})
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rc.Close() }()
-
-	var (
-		offset   int64
-		items    []store.RecoveredSegmentObject
-		scanWarn error
-	)
-
-	for {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		hdr, rerr := format.ReadRSEGHeader(rc)
-		if errors.Is(rerr, io.EOF) {
-			break
-		}
-		if rerr != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			scanWarn = fmt.Errorf("truncated/corrupt RSEG header at offset %d: %w", offset, rerr)
-			break
-		}
-
-		name := format.ObjectNameFromDigest(hdr.Type, hdr.SHA256)
-		hdrSize := int64(hdr.HeaderSize())
-		payloadOffset := offset + hdrSize
-
-		var dst io.Writer = io.Discard
-		var tmpMeta string
-		var metaFile *os.File
-		if writePinnedMeta && format.IsPinnedMetadata(hdr.Type) {
-			metaPath := st.MetaPath(hdr.Repo, hdr.Type, hdr.SHA256)
-			if merr := os.MkdirAll(filepath.Dir(metaPath), 0o750); merr != nil {
-				return nil, merr
-			}
-			tmpMeta = filepath.Join(filepath.Dir(metaPath), ".tmp-"+format.NewULID())
-			mf, ferr := os.OpenFile(tmpMeta, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-			if ferr != nil {
-				return nil, ferr
-			}
-			metaFile = mf
-			dst = mf
-		}
-
-		verifyErr := copyAndVerifyPayload(dst, rc, hdr.PayloadLen, hdr.SHA256)
-		if metaFile != nil {
-			if verifyErr == nil {
-				verifyErr = metaFile.Sync()
-			}
-			_ = metaFile.Close()
-			if verifyErr == nil {
-				if rerr := os.Rename(tmpMeta, st.MetaPath(hdr.Repo, hdr.Type, hdr.SHA256)); rerr != nil {
-					_ = os.Remove(tmpMeta)
-					return nil, rerr
-				}
-			} else {
-				_ = os.Remove(tmpMeta)
-			}
-		}
-
-		if verifyErr != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			scanWarn = fmt.Errorf("corrupt/truncated payload %s/%s at offset %d: %w", hdr.Type, name, payloadOffset, verifyErr)
-			break
-		}
-
-		items = append(items, store.RecoveredSegmentObject{
-			Repo:          hdr.Repo,
-			Type:          hdr.Type,
-			Name:          name,
-			Size:          int64(hdr.PayloadLen),
-			SHA256:        hdr.SHA256,
-			PayloadOffset: payloadOffset,
-		})
-		offset += hdrSize + int64(hdr.PayloadLen)
-	}
 
 	if len(items) > 0 {
-		if err := st.ApplyRecoveredSegment(ctx, segID, offset, ts.Unix(), items); err != nil {
+		if err := st.ApplyRecoveredSegment(ctx, segID, scanStats.ValidBytes, ts.Unix(), items); err != nil {
 			return nil, err
 		}
-		logger.Info("recovered segment records", "seg_id", segID, "objects", len(items), "bytes", offset)
+		logger.Info("recovered segment records", "seg_id", segID, "objects", len(items), "bytes", scanStats.ValidBytes)
 	}
-	return scanWarn, nil
-}
-
-func sortedRemoteSegmentIDs(entries []remote.RemoteEntry, logger *slog.Logger) []string {
-	var segIDs []string
-	for _, ent := range entries {
-		segID, ok := strings.CutSuffix(ent.Name, ".seg")
-		if !ok {
-			continue
-		}
-		if _, err := format.ParseULIDTime(segID); err != nil {
-			if logger != nil {
-				logger.Warn("skipping non-ULID segment file", "file", ent.Name)
-			}
-			continue
-		}
-		segIDs = append(segIDs, segID)
-	}
-	slices.Sort(segIDs)
-	return segIDs
+	return scanStats.Warning, nil
 }

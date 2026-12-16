@@ -319,3 +319,83 @@ func TestFetchSegmentObjectsRejectsDeletingSegmentAndCorruptPayload(t *testing.T
 		t.Fatalf("early-return consume corrupt payload err=%v, want ErrPayloadChecksumMismatch", err)
 	}
 }
+
+func TestScanSegmentSkipVerifyCorruptionAndFatalCallbackErrors(t *testing.T) {
+	ctx := context.Background()
+	segID := format.NewULID()
+	p1 := bytes.Repeat([]byte("A"), 1024)
+	p2 := bytes.Repeat([]byte("B"), 2048)
+	p3 := bytes.Repeat([]byte("C"), 512)
+	segBytes, recs := makeTestSegmentWithRecords(t, segID, [][]byte{p1, p2, p3})
+
+	rem := newFullMemRemote()
+	if err := rem.Put(ctx, "/segments/"+segID+".seg", int64(len(segBytes)), func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(segBytes)), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Non-ULID file should be ignored by ListSegmentIDs.
+	_ = rem.Put(ctx, "/segments/not-a-ulid.seg", 3, func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader([]byte("xyz"))), nil
+	})
+
+	ids, err := ListSegmentIDs(ctx, rem, nil)
+	if err != nil || len(ids) != 1 || ids[0] != segID {
+		t.Fatalf("ListSegmentIDs = (%v, %v), want [%s]", ids, err, segID)
+	}
+
+	// 1. Fast-skip (return nil without reading) vs read-and-verify vs drainPayload.
+	var readP2 []byte
+	stats, err := ScanSegment(ctx, rem, segID, SegmentScanOptions{}, func(rec SegmentRecord, payload io.Reader) error {
+		switch rec.Name {
+		case recs[0].Name:
+			return nil // unverified fast-skip
+		case recs[1].Name:
+			b, rerr := io.ReadAll(payload)
+			if rerr != nil {
+				return rerr
+			}
+			readP2 = b
+			return nil
+		default:
+			return drainPayload(payload) // verified skip
+		}
+	})
+	if err != nil || stats.Warning != nil || stats.RecordsVisited != 3 || stats.ValidBytes != int64(len(segBytes)) {
+		t.Fatalf("ScanSegment clean = (%+v, %v), want 3 records, %d bytes, nil warn/err", stats, err, len(segBytes))
+	}
+	if !bytes.Equal(readP2, p2) {
+		t.Fatal("ScanSegment readP2 mismatch")
+	}
+
+	// 2. Corrupt 2nd payload: StopOnCorrupt=true returns Warning and ValidBytes up to record 1;
+	// StopOnCorrupt=false returns fatal ErrPayloadChecksumMismatch.
+	corrupt := append([]byte(nil), segBytes...)
+	corrupt[recs[1].PayloadOffset] ^= 0xff
+	if err := rem.Put(ctx, "/segments/"+segID+".seg", int64(len(corrupt)), func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(corrupt)), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	softStats, err := ScanSegment(ctx, rem, segID, SegmentScanOptions{StopOnCorrupt: true}, func(_ SegmentRecord, payload io.Reader) error {
+		return drainPayload(payload)
+	})
+	if err != nil || softStats.Warning == nil || softStats.RecordsVisited != 1 || softStats.ValidBytes != recs[0].PayloadOffset+recs[0].Size {
+		t.Fatalf("ScanSegment(StopOnCorrupt=true) = (%+v, %v), want warning after 1st record", softStats, err)
+	}
+
+	if _, err := ScanSegment(ctx, rem, segID, SegmentScanOptions{StopOnCorrupt: false}, func(_ SegmentRecord, payload io.Reader) error {
+		return drainPayload(payload)
+	}); !errors.Is(err, ErrPayloadChecksumMismatch) {
+		t.Fatalf("ScanSegment(StopOnCorrupt=false) err = %v, want ErrPayloadChecksumMismatch", err)
+	}
+
+	// 3. Caller-originated error is ALWAYS fatal even when StopOnCorrupt=true.
+	sentinel := errors.New("destination disk full")
+	if _, err := ScanSegment(ctx, rem, segID, SegmentScanOptions{StopOnCorrupt: true}, func(_ SegmentRecord, _ io.Reader) error {
+		return sentinel
+	}); !errors.Is(err, sentinel) {
+		t.Fatalf("ScanSegment caller error = %v, want %v", err, sentinel)
+	}
+}

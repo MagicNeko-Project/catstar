@@ -9,9 +9,12 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"log/slog"
 	"math"
 	"slices"
+	"strings"
 
+	"github.com/MagicNeko-Project/segproxy/internal/format"
 	"github.com/MagicNeko-Project/segproxy/internal/remote"
 	"github.com/MagicNeko-Project/segproxy/internal/store"
 )
@@ -271,6 +274,176 @@ func discardRemoteBytes(r io.Reader, n int64) error {
 	return nil
 }
 
+// SegmentRecord describes a single RSEG record header discovered while sequentially scanning a segment.
+type SegmentRecord struct {
+	SegID         string
+	Repo          string
+	Type          format.ObjectType
+	Name          string
+	Size          int64
+	SHA256        [32]byte
+	RecordOffset  int64
+	PayloadOffset int64
+}
+
+// SegmentScanOptions configures ScanSegment.
+type SegmentScanOptions struct {
+	// StopOnCorrupt converts mid-stream header/payload corruption or truncation into
+	// SegmentScanStats.Warning and returns a nil error instead of failing the scan.
+	// Stream-open errors, context cancellation, and caller-originated errors always fail.
+	StopOnCorrupt bool
+}
+
+// SegmentScanStats summarizes a sequential ScanSegment pass.
+type SegmentScanStats struct {
+	RecordsVisited int
+	ValidBytes     int64
+	ContentLength  int64
+	Warning        error
+}
+
+// ListSegmentIDs lists remote /segments/ and returns valid ULID segment IDs sorted chronologically.
+func ListSegmentIDs(ctx context.Context, dataRemote remote.RemoteStore, logger *slog.Logger) ([]string, error) {
+	if dataRemote == nil {
+		return nil, errors.New("dataRemote must not be nil")
+	}
+	entries, err := dataRemote.List(ctx, "/segments")
+	if errors.Is(err, remote.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list remote /segments/: %w", err)
+	}
+	return sortedRemoteSegmentIDs(entries, logger), nil
+}
+
+// ScanSegment streams /segments/<segID>.seg sequentially via GetStream, parsing RSEG headers
+// and invoking visit for each record with a SHA-256 verifying payload reader.
+//
+// Skip vs. verify contract for visit:
+//   - Reading payload to EOF (or calling drainPayload(payload)) verifies SHA-256.
+//   - Returning nil without reading payload fast-discards the payload bytes without hashing.
+//   - Partial reads followed by nil are drained and verified before advancing to the next record.
+func ScanSegment(
+	ctx context.Context,
+	dataRemote remote.RemoteStore,
+	segID string,
+	opts SegmentScanOptions,
+	visit func(rec SegmentRecord, payload io.Reader) error,
+) (SegmentScanStats, error) {
+	var stats SegmentScanStats
+	if segID == "" {
+		return stats, errors.New("segment ID must not be empty")
+	}
+	if dataRemote == nil {
+		return stats, errors.New("dataRemote must not be nil")
+	}
+	if visit == nil {
+		return stats, errors.New("visit callback must not be nil")
+	}
+
+	rc, contentLen, err := dataRemote.GetStream(ctx, "/segments/"+segID+".seg")
+	if err != nil {
+		return stats, fmt.Errorf("stream segment %s: %w", segID, err)
+	}
+	defer func() { _ = rc.Close() }()
+	stats.ContentLength = contentLen
+
+	handleWireErr := func(wireErr error) (SegmentScanStats, error) {
+		if ctx.Err() != nil {
+			return stats, ctx.Err()
+		}
+		if opts.StopOnCorrupt {
+			stats.Warning = wireErr
+			return stats, nil
+		}
+		return stats, wireErr
+	}
+
+	var offset int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+		hdr, rerr := format.ReadRSEGHeader(rc)
+		if errors.Is(rerr, io.EOF) {
+			return stats, nil
+		}
+		if rerr != nil {
+			return handleWireErr(fmt.Errorf("truncated/corrupt RSEG header in %s at offset %d: %w", segID, offset, rerr))
+		}
+		hdrSize := int64(hdr.HeaderSize())
+		if hdr.PayloadLen > math.MaxInt64 || offset > math.MaxInt64-hdrSize || offset+hdrSize > math.MaxInt64-int64(hdr.PayloadLen) {
+			return handleWireErr(fmt.Errorf("invalid payload length %d in %s at offset %d", hdr.PayloadLen, segID, offset))
+		}
+
+		payloadLen := int64(hdr.PayloadLen)
+		payloadOffset := offset + hdrSize
+		rec := SegmentRecord{
+			SegID:         segID,
+			Repo:          hdr.Repo,
+			Type:          hdr.Type,
+			Name:          format.ObjectNameFromDigest(hdr.Type, hdr.SHA256),
+			Size:          payloadLen,
+			SHA256:        hdr.SHA256,
+			RecordOffset:  offset,
+			PayloadOffset: payloadOffset,
+		}
+
+		vpr := newVerifyingPayloadReader(rc, payloadLen, hdr.SHA256, true)
+		visitErr := visit(rec, vpr)
+		if visitErr != nil {
+			if ctx.Err() != nil {
+				return stats, ctx.Err()
+			}
+			if payloadErr := vpr.Err(); payloadErr != nil && errors.Is(visitErr, payloadErr) {
+				return handleWireErr(fmt.Errorf("corrupt/truncated payload %s/%s in %s at offset %d: %w", rec.Type, rec.Name, segID, payloadOffset, visitErr))
+			}
+			return stats, visitErr
+		}
+
+		if !vpr.Touched() {
+			if payloadLen > 0 {
+				if derr := discardRemoteBytes(rc, payloadLen); derr != nil {
+					return handleWireErr(fmt.Errorf("truncated skipped payload %s/%s in %s at offset %d: %w", rec.Type, rec.Name, segID, payloadOffset, derr))
+				}
+			}
+		} else if derr := vpr.DrainAndVerify(); derr != nil {
+			return handleWireErr(fmt.Errorf("corrupt/truncated payload %s/%s in %s at offset %d: %w", rec.Type, rec.Name, segID, payloadOffset, derr))
+		}
+
+		offset = payloadOffset + payloadLen
+		stats.RecordsVisited++
+		stats.ValidBytes = offset
+	}
+}
+
+func drainPayload(r io.Reader) error {
+	bufPtr := getIOBuf()
+	_, err := io.CopyBuffer(io.Discard, r, *bufPtr)
+	putIOBuf(bufPtr)
+	return err
+}
+
+func sortedRemoteSegmentIDs(entries []remote.RemoteEntry, logger *slog.Logger) []string {
+	var segIDs []string
+	for _, ent := range entries {
+		segID, ok := strings.CutSuffix(ent.Name, ".seg")
+		if !ok {
+			continue
+		}
+		if _, err := format.ParseULIDTime(segID); err != nil {
+			if logger != nil {
+				logger.Warn("skipping non-ULID segment file", "file", ent.Name)
+			}
+			continue
+		}
+		segIDs = append(segIDs, segID)
+	}
+	slices.Sort(segIDs)
+	return segIDs
+}
+
 // verifyingPayloadReader reads exactly size bytes from r, computing SHA-256 incrementally
 // and verifying against expected before returning io.EOF.
 type verifyingPayloadReader struct {
@@ -279,6 +452,7 @@ type verifyingPayloadReader struct {
 	expected      [32]byte
 	remaining     int64
 	wrapRemoteErr bool
+	touched       bool
 	done          bool
 	finalErr      error
 }
@@ -293,7 +467,19 @@ func newVerifyingPayloadReader(r io.Reader, size int64, expected [32]byte, wrapR
 	}
 }
 
+func (v *verifyingPayloadReader) Touched() bool {
+	return v.touched
+}
+
+func (v *verifyingPayloadReader) Err() error {
+	if !v.done || errors.Is(v.finalErr, io.EOF) {
+		return nil
+	}
+	return v.finalErr
+}
+
 func (v *verifyingPayloadReader) Read(p []byte) (int, error) {
+	v.touched = true
 	if v.done {
 		return 0, v.finalErr
 	}

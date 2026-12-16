@@ -539,51 +539,28 @@ func (c *Compactor) repackCandidateFullStream(
 	stats *compactRepackStats,
 	writeRetained func(oldSegID string, hdr format.RSEGHeader, name string, payload io.Reader) error,
 ) error {
-	rc, contentLen, err := c.dataRemote.GetStream(ctx, "/segments/"+cand.SegID+".seg")
-	if err != nil {
-		return fmt.Errorf("stream candidate segment %s: %w", cand.SegID, err)
-	}
-	defer func() { _ = rc.Close() }()
-	if contentLen > 0 {
-		stats.bytesDownloaded += contentLen
-	} else {
-		stats.bytesDownloaded += cand.TotalBytes
-	}
-
-	for {
-		hdr, err := format.ReadRSEGHeader(rc)
-		if errors.Is(err, io.EOF) {
+	scanStats, err := ScanSegment(ctx, c.dataRemote, cand.SegID, SegmentScanOptions{StopOnCorrupt: false}, func(rec SegmentRecord, payload io.Reader) error {
+		key := store.ObjectKey(rec.Repo, rec.Type, rec.Name)
+		if _, keep := retained[key]; !keep {
+			if derr := drainPayload(payload); derr != nil {
+				return fmt.Errorf("verify skipped payload %s in %s: %w", key, cand.SegID, derr)
+			}
 			return nil
 		}
-		if err != nil {
-			return fmt.Errorf("read RSEG header in %s: %w", cand.SegID, err)
+		hdr := format.RSEGHeader{
+			Type:       rec.Type,
+			Repo:       rec.Repo,
+			SHA256:     rec.SHA256,
+			PayloadLen: uint64(rec.Size),
 		}
-		if hdr.PayloadLen > math.MaxInt64 {
-			return fmt.Errorf("record payload length %d overflows int64 in %s", hdr.PayloadLen, cand.SegID)
-		}
-		name := format.ObjectNameFromDigest(hdr.Type, hdr.SHA256)
-		key := store.ObjectKey(hdr.Repo, hdr.Type, name)
-		_, keep := retained[key]
-
-		if !keep {
-			if err := skipAndVerifyPayload(rc, hdr.PayloadLen, hdr.SHA256); err != nil {
-				return fmt.Errorf("verify skipped payload %s in %s: %w", key, cand.SegID, err)
-			}
-			continue
-		}
-
-		vpr := newVerifyingPayloadReader(rc, int64(hdr.PayloadLen), hdr.SHA256, false)
-		if err := writeRetained(cand.SegID, hdr, name, vpr); err != nil {
-			return err
-		}
-		if err := vpr.DrainAndVerify(); err != nil {
-			return fmt.Errorf("verify retained payload %s in %s: %w", key, cand.SegID, err)
-		}
+		return writeRetained(cand.SegID, hdr, rec.Name, payload)
+	})
+	if scanStats.ContentLength > 0 {
+		stats.bytesDownloaded += scanStats.ContentLength
+	} else if err == nil {
+		stats.bytesDownloaded += cand.TotalBytes
 	}
-}
-
-func skipAndVerifyPayload(r io.Reader, length uint64, expected [32]byte) error {
-	return copyAndVerifyPayload(io.Discard, r, length, expected)
+	return err
 }
 
 func copyAndVerifyPayload(dst io.Writer, src io.Reader, length uint64, expected [32]byte) error {
