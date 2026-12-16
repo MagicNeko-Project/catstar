@@ -800,15 +800,17 @@ func runExport(args []string) int {
 		metaRemoteURL string
 		metaKeyFile   string
 		fromSegments  bool
+		resume        bool
 	)
 	fs := flag.NewFlagSet("export", flag.ContinueOnError)
-	fs.StringVar(&destDir, "dest", "", "Empty destination directory for the exported standard restic repository")
+	fs.StringVar(&destDir, "dest", "", "Destination directory for the exported standard restic repository (must be empty unless --resume is set)")
 	fs.StringVar(&repo, "repo", "", "Repository subpath to export (empty string selects root repo when specified)")
 	fs.StringVar(&dataRemoteURL, "data-remote", "", "Remote store for .seg files (http://, https://, unix:///path/to.sock, file:///abs/path, or /abs/path)")
 	fs.StringVar(&metaRemoteURL, "meta-remote", "", "Optional remote store for meta-{seq} snapshots (http://, https://, unix:///path/to.sock, file:///abs/path, or /abs/path)")
 	fs.StringVar(&metaKeyFile, "meta-key-file", "", "Path to 32-byte key file for XChaCha20-Poly1305 snapshots")
 	fs.StringVar(&dataDir, "data-dir", "", "Optional local segproxy state directory to accelerate export from meta/, staging/, and cache/")
 	fs.BoolVar(&fromSegments, "from-segments", false, "Ignore meta-{seq} snapshots and extract directly from all remote .seg files")
+	fs.BoolVar(&resume, "resume", false, "Resume or idempotently update an existing restic export directory, skipping SHA-256 verified files")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -828,6 +830,10 @@ func runExport(args []string) int {
 	}
 	if fromSegments && dataDir != "" {
 		fmt.Fprintln(os.Stderr, "--from-segments cannot be combined with --data-dir")
+		return 2
+	}
+	if fromSegments && resume {
+		fmt.Fprintln(os.Stderr, "--from-segments cannot be combined with --resume")
 		return 2
 	}
 	if dataRemoteURL == "" && dataDir == "" {
@@ -862,6 +868,7 @@ func runExport(args []string) int {
 		MetaKey:       metaKey,
 		DataDir:       dataDir,
 		FromSegments:  fromSegments,
+		Resume:        resume,
 		Logger:        slog.New(slog.NewTextHandler(os.Stderr, nil)),
 	})
 	if err != nil {

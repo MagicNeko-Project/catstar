@@ -95,6 +95,9 @@ func TestRunServeRejectsInvalidFlags(t *testing.T) {
 			t.Fatalf("runBootstrap(%v) = %d, want exit code 2", args, code)
 		}
 	}
+	if code := runExport([]string{"--dest", t.TempDir(), "--data-remote", "http://127.0.0.1:8081", "--from-segments", "--resume"}); code != 2 {
+		t.Fatalf("runExport(--from-segments --resume) = %d, want exit code 2", code)
+	}
 }
 
 type stubRemoteStore struct {

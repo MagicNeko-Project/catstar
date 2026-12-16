@@ -78,7 +78,7 @@ restic prune --max-unused 15% --max-repack-size 2G
 - **Raw-segment recovery semantics:** `.seg` files are immutable and record object additions only; `DELETE` tombstones live in `meta-{seq}`. Consequently, `export --from-segments`, `rebuild-from-segments`, and `bootstrap` falling back past corrupt trailing `meta-{seq}` snapshots perform fail-safe superset recovery and may resurrect previously deleted snapshots or objects still present in uncompacted segments.
 - **Exporting to a standard restic repository:**
   ```bash
-  # Remote only:
+  # Remote only (pass --resume to continue an interrupted export or skip SHA-256 verified files):
   segproxy export --dest /mnt/restic-repo --data-remote http://127.0.0.1:8081 --meta-key-file /etc/segproxy/meta.key
 
   # Accelerated with a stopped local --data-dir:

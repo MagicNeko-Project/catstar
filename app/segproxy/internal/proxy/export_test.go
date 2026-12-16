@@ -209,3 +209,154 @@ func assertFileBytes(t *testing.T, path string, want []byte) {
 		t.Fatalf("content mismatch at %s: got %d bytes, want %d bytes", path, len(got), len(want))
 	}
 }
+
+func TestExportResumeIdempotencyHealingAndGuards(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	st, err := store.Open(srcDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rem := newCountingRangeRemote()
+	metaRem := newFullMemRemote()
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, MetaRemote: metaRem, Cache: cm, Staging: sb})
+
+	cfgBytes := []byte(`{"id":"resume-repo-1"}`)
+	pack1Bytes := bytes.Repeat([]byte("A"), 2048)
+	pack2Bytes := bytes.Repeat([]byte("B"), 2048)
+	pack3Bytes := bytes.Repeat([]byte("C"), 2048)
+
+	stageTestObject(t, st, sb, format.TypeConfig, cfgBytes)
+	pack1Name := stageTestObject(t, st, sb, format.TypeData, pack1Bytes)
+	pack2Name := stageTestObject(t, st, sb, format.TypeData, pack2Bytes)
+	pack3Name := stageTestObject(t, st, sb, format.TypeData, pack3Bytes)
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	// 1. Fresh export with Resume=true into nonexistent dest succeeds.
+	destDir := filepath.Join(t.TempDir(), "resume-dest")
+	rem.getRangeCalls.Store(0)
+	rem.getStreamCalls.Store(0)
+	rep1, err := Export(ctx, ExportConfig{
+		DestDir:    destDir,
+		DataRemote: rem,
+		MetaRemote: metaRem,
+		Resume:     true,
+	})
+	if err != nil {
+		t.Fatalf("initial resume export failed: %v", err)
+	}
+	if rep1.ObjectsExported != 4 || rep1.SkippedExisting != 0 || rep1.RemoteSegments != 1 {
+		t.Fatalf("unexpected initial report: %+v", rep1)
+	}
+	if rem.getRangeCalls.Load() != 1 || rem.getStreamCalls.Load() != 0 {
+		t.Fatalf("expected 1 coalesced GetRange and 0 GetStream on fresh indexed export, got range=%d stream=%d", rem.getRangeCalls.Load(), rem.getStreamCalls.Load())
+	}
+
+	// 2. Immediate repeat with Resume=true is a zero-transfer idempotent no-op.
+	rem.getRangeCalls.Store(0)
+	rep2, err := Export(ctx, ExportConfig{
+		DestDir:    destDir,
+		DataRemote: rem,
+		MetaRemote: metaRem,
+		Resume:     true,
+	})
+	if err != nil {
+		t.Fatalf("repeat resume export failed: %v", err)
+	}
+	if rep2.ObjectsExported != 0 || rep2.BytesExported != 0 || rep2.SkippedExisting != 4 || rep2.RemoteSegments != 0 || rem.getRangeCalls.Load() != 0 {
+		t.Fatalf("expected idempotent no-op on repeat resume, report=%+v getRange=%d", rep2, rem.getRangeCalls.Load())
+	}
+
+	// 3. Remove pack1, corrupt pack2 in-place (same size, flipped byte), drop a leftover .tmp-* file -> resume heals both and sweeps .tmp-*.
+	pack1Path := filepath.Join(destDir, "data", pack1Name[:2], pack1Name)
+	pack2Path := filepath.Join(destDir, "data", pack2Name[:2], pack2Name)
+	tmpLeftover := filepath.Join(destDir, "data", pack1Name[:2], ".tmp-leftover")
+	if err := os.Remove(pack1Path); err != nil {
+		t.Fatal(err)
+	}
+	corrupt2 := append([]byte(nil), pack2Bytes...)
+	corrupt2[0] ^= 0xff
+	if err := os.WriteFile(pack2Path, corrupt2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tmpLeftover, []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rem.getRangeCalls.Store(0)
+	rep3, err := Export(ctx, ExportConfig{
+		DestDir:    destDir,
+		DataRemote: rem,
+		MetaRemote: metaRem,
+		Resume:     true,
+	})
+	if err != nil {
+		t.Fatalf("healing resume export failed: %v", err)
+	}
+	if rep3.ObjectsExported != 2 || rep3.SkippedExisting != 2 || rep3.RemoteSegments != 1 {
+		t.Fatalf("unexpected healing report: %+v", rep3)
+	}
+	assertFileBytes(t, pack1Path, pack1Bytes)
+	assertFileBytes(t, pack2Path, pack2Bytes)
+	assertFileBytes(t, filepath.Join(destDir, "data", pack3Name[:2], pack3Name), pack3Bytes)
+	if _, err := os.Stat(tmpLeftover); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected leftover .tmp-* file swept on resume, stat err=%v", err)
+	}
+
+	// 4. Local-accelerated resume with DataRemote==nil succeeds when dest already has all objects.
+	repLocal, err := Export(ctx, ExportConfig{
+		DestDir: destDir,
+		DataDir: srcDir,
+		Resume:  true,
+	})
+	if err != nil {
+		t.Fatalf("local resume export failed: %v", err)
+	}
+	if repLocal.ObjectsExported != 0 || repLocal.LocalHits != 0 || repLocal.SkippedExisting != 4 {
+		t.Fatalf("unexpected local resume report: %+v", repLocal)
+	}
+
+	// 5. Mismatched config in destDir fails closed without overwriting config.
+	otherCfg := []byte(`{"id":"different-repo"}`)
+	if err := os.WriteFile(filepath.Join(destDir, "config"), otherCfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Export(ctx, ExportConfig{
+		DestDir:    destDir,
+		DataRemote: rem,
+		MetaRemote: metaRem,
+		Resume:     true,
+	}); err == nil {
+		t.Fatal("expected resume into mismatched config repo to fail")
+	}
+	assertFileBytes(t, filepath.Join(destDir, "config"), otherCfg)
+
+	// 6. Non-restic directory fails closed under --resume.
+	nonResticDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(nonResticDir, "notes.txt"), []byte("unrelated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Export(ctx, ExportConfig{
+		DestDir:    nonResticDir,
+		DataRemote: rem,
+		MetaRemote: metaRem,
+		Resume:     true,
+	}); err == nil {
+		t.Fatal("expected resume into non-restic directory to fail")
+	}
+
+	// 7. FromSegments + Resume is rejected.
+	if _, err := Export(ctx, ExportConfig{
+		DestDir:      t.TempDir(),
+		DataRemote:   rem,
+		FromSegments: true,
+		Resume:       true,
+	}); err == nil {
+		t.Fatal("expected FromSegments + Resume to be rejected")
+	}
+}

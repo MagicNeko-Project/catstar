@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -42,6 +43,7 @@ type ExportConfig struct {
 	MetaKey       []byte
 	DataDir       string
 	FromSegments  bool
+	Resume        bool
 	Logger        *slog.Logger
 }
 
@@ -49,6 +51,7 @@ type ExportConfig struct {
 type ExportReport struct {
 	ObjectsExported int64 `json:"objects_exported"`
 	BytesExported   int64 `json:"bytes_exported"`
+	SkippedExisting int64 `json:"skipped_existing,omitempty"`
 	LocalHits       int64 `json:"local_hits"`
 	RemoteSegments  int   `json:"remote_segments"`
 	Warnings        int   `json:"warnings"`
@@ -72,6 +75,9 @@ func Export(ctx context.Context, cfg ExportConfig) (ExportReport, error) {
 	if cfg.FromSegments && cfg.DataDir != "" {
 		return ExportReport{}, errors.New("FromSegments cannot be combined with DataDir")
 	}
+	if cfg.FromSegments && cfg.Resume {
+		return ExportReport{}, errors.New("Resume cannot be combined with FromSegments")
+	}
 	if cfg.DataRemote == nil && cfg.DataDir == "" {
 		return ExportReport{}, errors.New("ExportConfig requires DataRemote")
 	}
@@ -91,7 +97,7 @@ func Export(ctx context.Context, cfg ExportConfig) (ExportReport, error) {
 	if err := format.ValidateRepoName(cfg.Repo); err != nil {
 		return ExportReport{}, fmt.Errorf("invalid repo %q: %w", cfg.Repo, err)
 	}
-	if err := validateEmptyDestDir(cfg.DestDir); err != nil {
+	if err := validateDestDir(cfg.DestDir, cfg.Resume); err != nil {
 		return ExportReport{}, err
 	}
 
@@ -99,9 +105,9 @@ func Export(ctx context.Context, cfg ExportConfig) (ExportReport, error) {
 		return exportFromRawSegments(ctx, cfg.DestDir, cfg.Repo, repoSpecified, cfg.DataRemote, logger)
 	}
 	if cfg.DataDir != "" {
-		return exportFromLocalDataDir(ctx, cfg.DestDir, cfg.Repo, repoSpecified, cfg.DataDir, cfg.DataRemote, logger)
+		return exportFromLocalDataDir(ctx, cfg.DestDir, cfg.Repo, repoSpecified, cfg.DataDir, cfg.DataRemote, cfg.Resume, logger)
 	}
-	return exportFromRemoteMeta(ctx, cfg.DestDir, cfg.Repo, repoSpecified, cfg.DataRemote, metaRemote, cfg.MetaKey, logger)
+	return exportFromRemoteMeta(ctx, cfg.DestDir, cfg.Repo, repoSpecified, cfg.DataRemote, metaRemote, cfg.MetaKey, cfg.Resume, logger)
 }
 
 func formatAmbiguousRepoError(repos []string) error {
@@ -130,7 +136,7 @@ func resolveExportRepo(ctx context.Context, st *store.Store, requested string, s
 	return "", formatAmbiguousRepoError(repos)
 }
 
-func validateEmptyDestDir(destDir string) error {
+func validateDestDir(destDir string, resume bool) error {
 	info, err := os.Stat(destDir)
 	if err == nil {
 		if !info.IsDir() {
@@ -140,8 +146,29 @@ func validateEmptyDestDir(destDir string) error {
 		if rerr != nil {
 			return fmt.Errorf("read destination directory %s: %w", destDir, rerr)
 		}
-		if len(entries) > 0 {
+		if len(entries) == 0 {
+			return nil
+		}
+		if !resume {
 			return fmt.Errorf("destination directory %s must be empty", destDir)
+		}
+		for _, ent := range entries {
+			name := ent.Name()
+			switch name {
+			case "data", "index", "keys", "locks", "snapshots":
+				if !ent.IsDir() {
+					return fmt.Errorf("cannot resume export into %s: %s is not a directory", destDir, name)
+				}
+			case "config":
+				if ent.IsDir() {
+					return fmt.Errorf("cannot resume export into %s: config is a directory", destDir)
+				}
+			default:
+				if strings.HasPrefix(name, ".tmp-") && !ent.IsDir() {
+					continue
+				}
+				return fmt.Errorf("cannot resume export into %s: unexpected entry %q (not a restic repository)", destDir, name)
+			}
 		}
 		return nil
 	}
@@ -149,6 +176,78 @@ func validateEmptyDestDir(destDir string) error {
 		return fmt.Errorf("stat destination directory %s: %w", destDir, err)
 	}
 	return nil
+}
+
+func verifyResumeConfigMatch(destDir string, objs []store.ObjectRecord) error {
+	cfgPath := filepath.Join(destDir, "config")
+	info, err := os.Stat(cfgPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%w: stat %s: %w", errExportDestIO, cfgPath, err)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("%w: %s is a directory", errExportDestIO, cfgPath)
+	}
+
+	for _, rec := range objs {
+		if rec.Type != format.TypeConfig {
+			continue
+		}
+		matches, _, verr := verifyExistingExportFile(cfgPath, rec.Size, rec.SHA256)
+		if verr != nil {
+			return verr
+		}
+		if !matches {
+			return fmt.Errorf("destination %s already contains a different repository config; refusing to resume into a mismatched repository", destDir)
+		}
+		return nil
+	}
+	return fmt.Errorf("destination %s already contains a config file, but source repository has no config; refusing to resume", destDir)
+}
+
+func verifyExistingExportFile(dstPath string, expectedSize int64, expectedSHA [32]byte) (matches bool, exists bool, err error) {
+	f, err := os.Open(dstPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, fmt.Errorf("%w: open %s: %w", errExportDestIO, dstPath, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return false, true, fmt.Errorf("%w: stat %s: %w", errExportDestIO, dstPath, err)
+	}
+	if info.IsDir() {
+		return false, true, fmt.Errorf("%w: %s is a directory", errExportDestIO, dstPath)
+	}
+	if info.Size() != expectedSize {
+		return false, true, nil
+	}
+
+	hasher := sha256.New()
+	bufPtr := getIOBuf()
+	_, copyErr := io.CopyBuffer(hasher, f, *bufPtr)
+	putIOBuf(bufPtr)
+	if copyErr != nil {
+		return false, true, fmt.Errorf("%w: read %s: %w", errExportDestIO, dstPath, copyErr)
+	}
+	return subtleEqualHash(hasher.Sum(nil), expectedSHA[:]), true, nil
+}
+
+func purgeExportTempFiles(destDir string) {
+	_ = filepath.WalkDir(destDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if strings.HasPrefix(d.Name(), ".tmp-") {
+			_ = os.Remove(p)
+		}
+		return nil
+	})
 }
 
 func initResticRepoLayout(destDir string) error {
@@ -187,6 +286,7 @@ func exportFromRemoteMeta(
 	dataRemote remote.RemoteStore,
 	metaRemote remote.RemoteStore,
 	metaKey []byte,
+	resume bool,
 	logger *slog.Logger,
 ) (ExportReport, error) {
 	workDir, err := os.MkdirTemp("", "segproxy-export-*")
@@ -227,12 +327,46 @@ func exportFromRemoteMeta(
 		return ExportReport{}, err
 	}
 
+	if resume {
+		if err := verifyResumeConfigMatch(destDir, objs); err != nil {
+			return ExportReport{}, err
+		}
+	}
 	if err := initResticRepoLayout(destDir); err != nil {
 		return ExportReport{}, err
 	}
+	if resume {
+		purgeExportTempFiles(destDir)
+	}
 
 	var report ExportReport
-	if err := exportObjectsFromSegments(ctx, destDir, dataRemote, objs, &report, logger); err != nil {
+	needed := objs
+	if resume {
+		needed = make([]store.ObjectRecord, 0, len(objs))
+		for _, rec := range objs {
+			if ctx.Err() != nil {
+				return report, ctx.Err()
+			}
+			dstPath, perr := exportObjectPath(destDir, rec.Type, rec.Name)
+			if perr != nil {
+				return report, perr
+			}
+			matches, exists, verr := verifyExistingExportFile(dstPath, rec.Size, rec.SHA256)
+			if verr != nil {
+				return report, verr
+			}
+			if matches {
+				report.SkippedExisting++
+				continue
+			}
+			if exists {
+				logger.Warn("overwriting corrupt or truncated existing export file", "path", dstPath)
+			}
+			needed = append(needed, rec)
+		}
+	}
+
+	if err := exportObjectsFromSegments(ctx, destDir, dataRemote, needed, &report, logger); err != nil {
 		return report, err
 	}
 	return report, nil
@@ -245,6 +379,7 @@ func exportFromLocalDataDir(
 	repoSpecified bool,
 	dataDir string,
 	dataRemote remote.RemoteStore,
+	resume bool,
 	logger *slog.Logger,
 ) (ExportReport, error) {
 	dbPath := filepath.Join(dataDir, "meta.db")
@@ -274,8 +409,16 @@ func exportFromLocalDataDir(
 		return ExportReport{}, err
 	}
 
+	if resume {
+		if err := verifyResumeConfigMatch(destDir, objs); err != nil {
+			return ExportReport{}, err
+		}
+	}
 	if err := initResticRepoLayout(destDir); err != nil {
 		return ExportReport{}, err
+	}
+	if resume {
+		purgeExportTempFiles(destDir)
 	}
 
 	var (
@@ -289,6 +432,19 @@ func exportFromLocalDataDir(
 		dstPath, err := exportObjectPath(destDir, rec.Type, rec.Name)
 		if err != nil {
 			return report, err
+		}
+		if resume {
+			matches, exists, verr := verifyExistingExportFile(dstPath, rec.Size, rec.SHA256)
+			if verr != nil {
+				return report, verr
+			}
+			if matches {
+				report.SkippedExisting++
+				continue
+			}
+			if exists {
+				logger.Warn("overwriting corrupt or truncated existing export file", "path", dstPath)
+			}
 		}
 		if copied, err := tryCopyVerifiedLocalObject(st, rec, dstPath); err != nil {
 			return report, err
