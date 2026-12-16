@@ -368,6 +368,17 @@ func TestDeleteRepoOnlineAndOfflineRoundtrip(t *testing.T) {
 	_ = srv.Close()
 	_ = st.Close()
 
+	// Offline path: invalid --meta-key-file must fail before mutating store or removing locks.
+	if code := runDeleteRepo([]string{
+		"--admin-sock", filepath.Join(t.TempDir(), "missing.sock"),
+		"--data-dir", dataDir,
+		"--data-remote", remoteDir,
+		"--meta-key-file", filepath.Join(t.TempDir(), "nonexistent.key"),
+		"--repo", "bob",
+	}); code != 1 {
+		t.Fatalf("offline runDeleteRepo with missing meta-key-file = %d, want 1", code)
+	}
+
 	// Offline path: delete "bob" with daemon stopped and verify meta-{seq} advances on remoteDir.
 	if code := runDeleteRepo([]string{
 		"--admin-sock", filepath.Join(t.TempDir(), "missing.sock"),

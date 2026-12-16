@@ -1126,6 +1126,24 @@ func runDeleteRepo(args []string) int {
 		return 0
 	}
 
+	var (
+		metaKey                []byte
+		dataRemote, metaRemote remote.RemoteStore
+	)
+	if cfg.dataRemoteURL != "" {
+		var err error
+		metaKey, err = store.ReadMetaKeyFile(cfg.metaKeyFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+		dataRemote, metaRemote, err = buildRemotes(cfg.dataRemoteURL, cfg.metaRemoteURL)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+	}
+
 	lock, err := store.AcquireLock(cfg.dataDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
@@ -1150,17 +1168,7 @@ func runDeleteRepo(args []string) int {
 		fmt.Fprintf(os.Stderr, "remove repo locks failed: %v\n", err)
 		return 1
 	}
-	if cfg.dataRemoteURL != "" {
-		metaKey, err := store.ReadMetaKeyFile(cfg.metaKeyFile)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
-			return 1
-		}
-		dataRemote, metaRemote, err := buildRemotes(cfg.dataRemoteURL, cfg.metaRemoteURL)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
-			return 1
-		}
+	if dataRemote != nil {
 		cm, err := proxy.NewCacheManager(st, 0, nil)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%v\n", err)
