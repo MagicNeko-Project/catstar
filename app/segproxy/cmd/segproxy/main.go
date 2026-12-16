@@ -166,8 +166,8 @@ func defaultCommonConfig() commonConfig {
 func registerRemoteFlags(fs *flag.FlagSet, c *commonConfig) {
 	fs.StringVar(&c.dataDir, "data-dir", c.dataDir, "Local state directory")
 	fs.StringVar(&c.adminSock, "admin-sock", c.adminSock, "Unix socket path for control commands")
-	fs.StringVar(&c.dataRemoteURL, "data-remote", c.dataRemoteURL, "WebDAV URL for .seg files")
-	fs.StringVar(&c.metaRemoteURL, "meta-remote", c.metaRemoteURL, "Optional WebDAV URL for meta-{seq} snapshots")
+	fs.StringVar(&c.dataRemoteURL, "data-remote", c.dataRemoteURL, "Remote store for .seg files (http://, https://, unix:///path/to.sock, file:///abs/path, or /abs/path)")
+	fs.StringVar(&c.metaRemoteURL, "meta-remote", c.metaRemoteURL, "Optional remote store for meta-{seq} snapshots (http://, https://, unix:///path/to.sock, file:///abs/path, or /abs/path)")
 	fs.StringVar(&c.metaKeyFile, "meta-key-file", c.metaKeyFile, "Path to 32-byte key file for XChaCha20-Poly1305 snapshots")
 	fs.StringVar(&c.diskCap, "disk-cap", c.diskCap, "Maximum total local disk budget")
 	fs.StringVar(&c.stagingCap, "staging-cap", c.stagingCap, "Maximum staged data bytes before backpressure")
@@ -804,8 +804,8 @@ func runExport(args []string) int {
 	fs := flag.NewFlagSet("export", flag.ContinueOnError)
 	fs.StringVar(&destDir, "dest", "", "Empty destination directory for the exported standard restic repository")
 	fs.StringVar(&repo, "repo", "", "Repository subpath to export (empty string selects root repo when specified)")
-	fs.StringVar(&dataRemoteURL, "data-remote", "", "WebDAV URL for .seg files")
-	fs.StringVar(&metaRemoteURL, "meta-remote", "", "Optional WebDAV URL for meta-{seq} snapshots")
+	fs.StringVar(&dataRemoteURL, "data-remote", "", "Remote store for .seg files (http://, https://, unix:///path/to.sock, file:///abs/path, or /abs/path)")
+	fs.StringVar(&metaRemoteURL, "meta-remote", "", "Optional remote store for meta-{seq} snapshots (http://, https://, unix:///path/to.sock, file:///abs/path, or /abs/path)")
 	fs.StringVar(&metaKeyFile, "meta-key-file", "", "Path to 32-byte key file for XChaCha20-Poly1305 snapshots")
 	fs.StringVar(&dataDir, "data-dir", "", "Optional local segproxy state directory to accelerate export from meta/, staging/, and cache/")
 	fs.BoolVar(&fromSegments, "from-segments", false, "Ignore meta-{seq} snapshots and extract directly from all remote .seg files")
@@ -1131,14 +1131,14 @@ func runAdminTrigger(args []string, endpoint string) int {
 }
 
 func buildRemotes(dataURL, metaURL string) (remote.RemoteStore, remote.RemoteStore, error) {
-	dataRem, err := remote.NewWebDAVClient(dataURL, nil)
+	dataRem, err := remote.Open(dataURL)
 	if err != nil {
 		return nil, nil, fmt.Errorf("data-remote: %w", err)
 	}
 	if metaURL == "" || metaURL == dataURL {
 		return dataRem, dataRem, nil
 	}
-	metaRem, err := remote.NewWebDAVClient(metaURL, nil)
+	metaRem, err := remote.Open(metaURL)
 	if err != nil {
 		return nil, nil, fmt.Errorf("meta-remote: %w", err)
 	}
