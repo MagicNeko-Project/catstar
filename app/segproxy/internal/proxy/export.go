@@ -2,14 +2,12 @@ package proxy
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"maps"
-	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -339,7 +337,8 @@ func tryCopyVerifiedLocalObject(st *store.Store, rec store.ObjectRecord, dstPath
 			_ = f.Close()
 			continue
 		}
-		werr := writeVerifiedExportFile(dstPath, f, uint64(rec.Size), rec.SHA256)
+		vpr := newVerifyingPayloadReader(f, rec.Size, rec.SHA256, false)
+		werr := writeExportFile(dstPath, vpr)
 		_ = f.Close()
 		if werr == nil {
 			return true, nil
@@ -359,91 +358,37 @@ func exportObjectsFromSegments(
 	report *ExportReport,
 	logger *slog.Logger,
 ) error {
-	bySeg := make(map[string]map[string]store.ObjectRecord)
+	bySeg := make(map[string][]store.ObjectRecord)
 	for _, rec := range objs {
 		if rec.SegID == "" {
 			return fmt.Errorf("active object %s/%s has no backing segment", rec.Type, rec.Name)
 		}
-		m := bySeg[rec.SegID]
-		if m == nil {
-			m = make(map[string]store.ObjectRecord)
-			bySeg[rec.SegID] = m
-		}
-		m[store.ObjectKey(rec.Repo, rec.Type, rec.Name)] = rec
+		bySeg[rec.SegID] = append(bySeg[rec.SegID], rec)
 	}
 
 	for _, segID := range slices.Sorted(maps.Keys(bySeg)) {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		needed := bySeg[segID]
-		if err := streamExportSegment(ctx, destDir, dataRemote, segID, needed, report); err != nil {
-			return err
-		}
-		logger.Debug("exported objects from segment", "seg_id", segID)
-	}
-	return nil
-}
-
-func streamExportSegment(
-	ctx context.Context,
-	destDir string,
-	dataRemote remote.RemoteStore,
-	segID string,
-	needed map[string]store.ObjectRecord,
-	report *ExportReport,
-) error {
-	rc, _, err := dataRemote.GetStream(ctx, "/segments/"+segID+".seg")
-	if err != nil {
-		return fmt.Errorf("stream segment %s: %w", segID, err)
-	}
-	defer func() { _ = rc.Close() }()
-	report.RemoteSegments++
-
-	var offset int64
-	for len(needed) > 0 {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		hdr, rerr := format.ReadRSEGHeader(rc)
-		if errors.Is(rerr, io.EOF) {
-			break
-		}
-		if rerr != nil {
-			return fmt.Errorf("read RSEG header in %s at offset %d: %w", segID, offset, rerr)
-		}
-		if hdr.PayloadLen > math.MaxInt64 {
-			return fmt.Errorf("segment %s record at offset %d exceeds int64 length", segID, offset)
-		}
-
-		name := format.ObjectNameFromDigest(hdr.Type, hdr.SHA256)
-		key := store.ObjectKey(hdr.Repo, hdr.Type, name)
-		hdrSize := int64(hdr.HeaderSize())
-		payloadOffset := offset + hdrSize
-
-		rec, want := needed[key]
-		if want && rec.PayloadOffset == payloadOffset && uint64(rec.Size) == hdr.PayloadLen && rec.SHA256 == hdr.SHA256 {
-			dstPath, err := exportObjectPath(destDir, rec.Type, rec.Name)
-			if err != nil {
-				return err
+		stats, err := FetchSegmentObjects(ctx, dataRemote, segID, bySeg[segID], SegmentFetchOptions{}, func(rec store.ObjectRecord, payload io.Reader) error {
+			dstPath, perr := exportObjectPath(destDir, rec.Type, rec.Name)
+			if perr != nil {
+				return perr
 			}
-			if err := writeVerifiedExportFile(dstPath, rc, hdr.PayloadLen, hdr.SHA256); err != nil {
-				return fmt.Errorf("export %s from %s: %w", key, segID, err)
+			if werr := writeExportFile(dstPath, payload); werr != nil {
+				return fmt.Errorf("export %s from %s: %w", store.ObjectKey(rec.Repo, rec.Type, rec.Name), segID, werr)
 			}
-			delete(needed, key)
 			report.ObjectsExported++
 			report.BytesExported += rec.Size
-		} else {
-			if _, err := io.CopyN(io.Discard, rc, int64(hdr.PayloadLen)); err != nil {
-				return fmt.Errorf("skip record %s in %s: %w", key, segID, err)
-			}
+			return nil
+		})
+		if stats.RangeRequests > 0 {
+			report.RemoteSegments++
 		}
-
-		offset += hdrSize + int64(hdr.PayloadLen)
-	}
-
-	if len(needed) > 0 {
-		return fmt.Errorf("segment %s ended with %d expected object(s) missing", segID, len(needed))
+		if err != nil {
+			return err
+		}
+		logger.Debug("exported objects from segment", "seg_id", segID, "range_requests", stats.RangeRequests)
 	}
 	return nil
 }
@@ -457,12 +402,10 @@ func exportFromRawSegments(
 	logger *slog.Logger,
 ) (ExportReport, error) {
 	logger.Warn("exporting from raw segments cannot observe metadata tombstones; previously deleted snapshots and objects in uncompacted segments may reappear")
-	entries, err := dataRemote.List(ctx, "/segments")
-	if err != nil && !errors.Is(err, remote.ErrNotFound) {
-		return ExportReport{}, fmt.Errorf("list remote /segments/: %w", err)
+	segIDs, err := ListSegmentIDs(ctx, dataRemote, logger)
+	if err != nil {
+		return ExportReport{}, err
 	}
-
-	segIDs := sortedRemoteSegmentIDs(entries, logger)
 
 	_, destStatErr := os.Stat(destDir)
 	destPreExisted := destStatErr == nil
@@ -479,109 +422,50 @@ func exportFromRawSegments(
 		if ctx.Err() != nil {
 			return report, ctx.Err()
 		}
-		rc, _, err := dataRemote.GetStream(ctx, "/segments/"+segID+".seg")
-		if err != nil {
-			return report, fmt.Errorf("stream segment %s: %w", segID, err)
-		}
-		report.RemoteSegments++
-
-		var offset int64
-		for {
-			if ctx.Err() != nil {
-				_ = rc.Close()
-				return report, ctx.Err()
-			}
-			hdr, rerr := format.ReadRSEGHeader(rc)
-			if errors.Is(rerr, io.EOF) {
-				break
-			}
-			if rerr != nil {
-				if ctx.Err() != nil {
-					_ = rc.Close()
-					return report, ctx.Err()
-				}
-				logger.Warn("truncated/corrupt RSEG header during raw export", "seg_id", segID, "offset", offset, "err", rerr)
-				report.Warnings++
-				break
-			}
-			if hdr.PayloadLen > math.MaxInt64 {
-				logger.Warn("invalid payload length during raw export", "seg_id", segID, "offset", offset)
-				report.Warnings++
-				break
-			}
-
-			seenRepos[hdr.Repo] = struct{}{}
-			if hdr.Repo != "" {
+		scanStats, err := ScanSegment(ctx, dataRemote, segID, SegmentScanOptions{StopOnCorrupt: true}, func(rec SegmentRecord, payload io.Reader) error {
+			seenRepos[rec.Repo] = struct{}{}
+			if rec.Repo != "" {
 				hasNonRootRepo = true
 			}
-
-			name := format.ObjectNameFromDigest(hdr.Type, hdr.SHA256)
-			hdrSize := int64(hdr.HeaderSize())
-			if hdr.Repo != targetRepo || (!repoSpecified && hasNonRootRepo) {
-				if _, err := io.CopyN(io.Discard, rc, int64(hdr.PayloadLen)); err != nil {
-					if ctx.Err() != nil {
-						_ = rc.Close()
-						return report, ctx.Err()
-					}
-					logger.Warn("truncated skipped-repo payload during raw export", "seg_id", segID, "repo", hdr.Repo, "err", err)
-					report.Warnings++
-					break
-				}
-				offset += hdrSize + int64(hdr.PayloadLen)
-				continue
+			if rec.Repo != targetRepo || (!repoSpecified && hasNonRootRepo) {
+				return nil
 			}
 			if !layoutInitialized {
-				if err := initResticRepoLayout(destDir); err != nil {
-					_ = rc.Close()
-					return report, err
+				if lerr := initResticRepoLayout(destDir); lerr != nil {
+					return lerr
 				}
 				layoutInitialized = true
 			}
-			key := string(hdr.Type) + "/" + name
-			dstPath, err := exportObjectPath(destDir, hdr.Type, name)
-			if err != nil {
-				_ = rc.Close()
-				return report, err
-			}
 
-			if _, seen := exported[key]; seen && hdr.Type != format.TypeConfig {
-				if _, err := io.CopyN(io.Discard, rc, int64(hdr.PayloadLen)); err != nil {
-					if ctx.Err() != nil {
-						_ = rc.Close()
-						return report, ctx.Err()
-					}
-					logger.Warn("truncated duplicate payload during raw export", "seg_id", segID, "key", key, "err", err)
-					report.Warnings++
-					break
-				}
-				offset += hdrSize + int64(hdr.PayloadLen)
-				continue
+			key := string(rec.Type) + "/" + rec.Name
+			if _, seen := exported[key]; seen && rec.Type != format.TypeConfig {
+				return nil
 			}
-
-			if err := writeVerifiedExportFile(dstPath, rc, hdr.PayloadLen, hdr.SHA256); err != nil {
-				if ctx.Err() != nil {
-					_ = rc.Close()
-					return report, ctx.Err()
-				}
-				if errors.Is(err, errExportDestIO) {
-					_ = rc.Close()
-					return report, fmt.Errorf("write %s: %w", dstPath, err)
-				}
-				logger.Warn("corrupt/truncated payload during raw export", "seg_id", segID, "key", key, "err", err)
-				report.Warnings++
-				break
+			dstPath, perr := exportObjectPath(destDir, rec.Type, rec.Name)
+			if perr != nil {
+				return perr
+			}
+			if werr := writeExportFile(dstPath, payload); werr != nil {
+				return werr
 			}
 
 			if prevSize, seen := exported[key]; seen {
-				report.BytesExported += int64(hdr.PayloadLen) - prevSize
+				report.BytesExported += rec.Size - prevSize
 			} else {
 				report.ObjectsExported++
-				report.BytesExported += int64(hdr.PayloadLen)
+				report.BytesExported += rec.Size
 			}
-			exported[key] = int64(hdr.PayloadLen)
-			offset += hdrSize + int64(hdr.PayloadLen)
+			exported[key] = rec.Size
+			return nil
+		})
+		if err != nil {
+			return report, err
 		}
-		_ = rc.Close()
+		report.RemoteSegments++
+		if scanStats.Warning != nil {
+			logger.Warn("raw segment export ended with warning", "seg_id", segID, "err", scanStats.Warning)
+			report.Warnings++
+		}
 	}
 
 	if !repoSpecified && hasNonRootRepo {
@@ -613,7 +497,7 @@ func cleanupExportDest(destDir string, preExisted bool) {
 	}
 }
 
-func writeVerifiedExportFile(dstPath string, r io.Reader, expectedLen uint64, expectedSHA [32]byte) error {
+func writeExportFile(dstPath string, payload io.Reader) error {
 	if err := os.MkdirAll(filepath.Dir(dstPath), 0o750); err != nil {
 		return fmt.Errorf("%w: %w", errExportDestIO, err)
 	}
@@ -624,16 +508,12 @@ func writeVerifiedExportFile(dstPath string, r io.Reader, expectedLen uint64, ex
 	if err != nil {
 		return fmt.Errorf("%w: %w", errExportDestIO, err)
 	}
-	if expectedLen == 0 {
-		if sha256.Sum256(nil) != expectedSHA {
-			_ = f.Close()
-			return errors.New("zero-byte digest mismatch")
-		}
-	} else {
-		if err := copyAndVerifyPayload(destErrorWriter{w: f}, r, expectedLen, expectedSHA); err != nil {
-			_ = f.Close()
-			return err
-		}
+	bufPtr := getIOBuf()
+	_, copyErr := io.CopyBuffer(destErrorWriter{w: f}, payload, *bufPtr)
+	putIOBuf(bufPtr)
+	if copyErr != nil {
+		_ = f.Close()
+		return copyErr
 	}
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("%w: %w", errExportDestIO, err)
