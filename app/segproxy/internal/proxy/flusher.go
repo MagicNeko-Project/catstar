@@ -35,7 +35,9 @@ const (
 	postUploadCommitGrace    = 30 * time.Second
 )
 
-// ErrSplitBrainFence indicates remote metadata sequence exceeded local state from another writer.
+// ErrSplitBrainFence indicates the single-writer check failed: the newest catalog
+// backup on the catalog remote is ahead of this catalog, carries another writer
+// ID, or cannot be identified.
 var ErrSplitBrainFence = errors.New("single-writer check failed")
 
 // FlusherConfig configures the streaming segment flusher and decoupled metadata publisher.
@@ -71,7 +73,6 @@ type RemoteHealth struct {
 // FlusherStatus summarizes background remote health and pending recovery work for admin status.
 type FlusherStatus struct {
 	Degraded            bool
-	SegmentsDirReady    bool
 	UnhydratedMetaCount int
 	DataRemote          RemoteHealth
 	MetaRemote          RemoteHealth
@@ -302,7 +303,6 @@ func (f *Flusher) StatusSnapshot() FlusherStatus {
 	unhydrated := int(f.unhydratedMeta.Load())
 	return FlusherStatus{
 		Degraded:            dataH.Failing || metaH.Failing || unhydrated > 0,
-		SegmentsDirReady:    f.segmentsDirReady.Load(),
 		UnhydratedMetaCount: unhydrated,
 		DataRemote:          dataH,
 		MetaRemote:          metaH,

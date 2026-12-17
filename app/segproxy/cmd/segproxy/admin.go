@@ -28,8 +28,9 @@ type flushReport struct {
 }
 
 // undeleteReport and deleteRepoReport carry a nil CatalogBackupSequence when
-// the command published no catalog backup: nothing changed, or the command
-// ran directly on a data directory without a data remote.
+// the command published no catalog backup: an undelete found nothing to
+// change, or the command ran directly on a data directory without a data
+// remote.
 type undeleteReport struct {
 	ObjectsUndeleted      int64   `json:"objects_undeleted"`
 	CatalogBackupSequence *uint64 `json:"catalog_backup_sequence"`
@@ -360,6 +361,8 @@ func hintFor(err error) string {
 		return "give the key with --catalog-backup-key-file"
 	case errors.Is(err, proxy.ErrExportRepoAmbiguous):
 		return "pass --repo with one of these names, or --all-repos"
+	case errors.Is(err, proxy.ErrExportNeedsDataRemote):
+		return "add --data-remote so the missing objects can be read from it"
 	case errors.Is(err, proxy.ErrSplitBrainFence):
 		return "another writer has published to the catalog remote, or its newest catalog backup is unreadable; make sure only one daemon uses these remotes. 'segproxy bootstrap' rebuilds this data directory from the remotes and discards everything that only this data directory holds"
 	case errors.Is(err, errChangeNotPublished):

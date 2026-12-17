@@ -627,8 +627,6 @@ type BootstrapConfig struct {
 	DataRemote remote.RemoteStore
 	MetaRemote remote.RemoteStore
 	MetaKey    []byte
-	DiskCap    int64
-	StagingCap int64
 	Logger     *slog.Logger
 }
 
@@ -716,8 +714,9 @@ func Bootstrap(ctx context.Context, cfg BootstrapConfig) (BootstrapReport, error
 		return BootstrapReport{}, err
 	}
 
-	sb := NewStagingBudget(cfg.StagingCap, 0)
-	cm, err := NewCacheManager(st, cfg.DiskCap, sb)
+	// The flusher here only publishes a catalog backup, which uses neither budget.
+	sb := NewStagingBudget(0, 0)
+	cm, err := NewCacheManager(st, 0, sb)
 	if err != nil {
 		return BootstrapReport{}, err
 	}
@@ -916,8 +915,9 @@ func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) (BootstrapRep
 		return BootstrapReport{}, err
 	}
 
-	sb := NewStagingBudget(cfg.StagingCap, 0)
-	cm, err := NewCacheManager(st, cfg.DiskCap, sb)
+	// The flusher here only publishes a catalog backup, which uses neither budget.
+	sb := NewStagingBudget(0, 0)
+	cm, err := NewCacheManager(st, 0, sb)
 	if err != nil {
 		return BootstrapReport{}, err
 	}
@@ -935,7 +935,7 @@ func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) (BootstrapRep
 	}
 	fl.MarkMetaDirty()
 	if err := fl.PublishMetaTakeover(ctx); err != nil {
-		return BootstrapReport{}, err
+		return BootstrapReport{}, fmt.Errorf("publish catalog backup: %w", err)
 	}
 	return readBootstrapReport(ctx, st)
 }

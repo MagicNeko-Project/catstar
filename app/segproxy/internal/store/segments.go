@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/MagicNeko-Project/segproxy/internal/format"
 )
@@ -78,6 +77,15 @@ type RecoveredSegmentObject struct {
 }
 
 // ObjectKey returns a collision-free map key for (repo, objType, name).
+// ObjectLabel names an object in messages: type/name, prefixed by its
+// repository unless that is the root repository.
+func ObjectLabel(repo string, objType format.ObjectType, name string) string {
+	if repo == "" {
+		return string(objType) + "/" + name
+	}
+	return repo + "/" + string(objType) + "/" + name
+}
+
 func ObjectKey(repo string, objType format.ObjectType, name string) string {
 	return repo + "\x00" + string(objType) + "/" + name
 }
@@ -631,7 +639,7 @@ func (s *Store) ApplyRecoveredSegment(ctx context.Context, segID string, totalBy
 	err = tx.QueryRowContext(ctx, `SELECT state FROM segments WHERE seg_id = ?`, segID).Scan(&existingState)
 	if err == nil {
 		if existingState != "ACTIVE" {
-			return fmt.Errorf("segment %s is already in the catalog as %s and cannot be rebuilt from its file", segID, strings.ToLower(existingState))
+			return fmt.Errorf("segment %s is already in the catalog and is no longer in use, so it cannot be rebuilt from its file", segID)
 		}
 	} else if errors.Is(err, sql.ErrNoRows) {
 		if _, err := tx.ExecContext(ctx, `

@@ -166,7 +166,7 @@ Where the provider offers versioning or object lock, set it to at least the tomb
 
 - **Lost data directory.** `segproxy bootstrap --data-remote ...` restores the catalog from the newest readable catalog backup and adds the segments flushed after it. Uploads that were acknowledged but not yet flushed are gone, and deletions made after that catalog backup reappear. Pinned objects are fetched again when the daemon starts, in the background, or when restic first reads them.
 - **Lost catalog backups.** `segproxy bootstrap --from-segments --data-remote ...` rebuilds the catalog by scanning every segment. Segments record uploads only, so tombstones are lost and deleted objects still present in a segment reappear. The same holds for `export --from-segments`, and for a bootstrap that has to fall back past unreadable newer catalog backups.
-- **Damaged segments.** A segment that is corrupt or truncated partway is used up to the damage and logged as WARN `segment partly read`; `bootstrap` and `export` still exit 0. Check the log, and `segments_with_warnings` in the export report.
+- **Damaged segments.** A segment that is corrupt or truncated partway is used up to the damage and logged as WARN `segment partly read`; `bootstrap` and `export` still exit 0. Check the log; `export --from-segments` also counts them in `segments_with_warnings`.
 - **Leaving.** `export` writes plain restic repositories that restic reads directly. Name the repository with `--repo` (`--repo ""` is the root repository) or pass `--all-repos`; without either, it exports the root repository only if no other exists.
 
   ```bash

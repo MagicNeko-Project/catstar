@@ -455,10 +455,10 @@ func (c *Compactor) repackCandidates(ctx context.Context, candidates []store.Com
 		copied, copyErr := io.CopyBuffer(currOut.file, payload, *bufPtr)
 		putIOBuf(bufPtr)
 		if copyErr != nil {
-			return fmt.Errorf("copy object %s from segment %s: %w", store.ObjectKey(hdr.Repo, hdr.Type, name), oldSegID, copyErr)
+			return fmt.Errorf("copy object %s from segment %s: %w", store.ObjectLabel(hdr.Repo, hdr.Type, name), oldSegID, copyErr)
 		}
 		if uint64(copied) != hdr.PayloadLen {
-			return fmt.Errorf("object %s in segment %s is short: got %d bytes, want %d", store.ObjectKey(hdr.Repo, hdr.Type, name), oldSegID, copied, hdr.PayloadLen)
+			return fmt.Errorf("object %s in segment %s is short: got %d bytes, want %d", store.ObjectLabel(hdr.Repo, hdr.Type, name), oldSegID, copied, hdr.PayloadLen)
 		}
 		currOut.size += recTotal
 
@@ -547,7 +547,7 @@ func (c *Compactor) repackCandidateFullStream(
 		key := store.ObjectKey(rec.Repo, rec.Type, rec.Name)
 		if _, keep := retained[key]; !keep {
 			if derr := drainPayload(payload); derr != nil {
-				return fmt.Errorf("check object %s in segment %s: %w", key, cand.SegID, derr)
+				return fmt.Errorf("check object %s in segment %s: %w", store.ObjectLabel(rec.Repo, rec.Type, rec.Name), cand.SegID, derr)
 			}
 			return nil
 		}

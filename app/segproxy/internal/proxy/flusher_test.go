@@ -1234,7 +1234,7 @@ func TestFlusherLazySegmentsDirBackgroundHydrationAndBestEffortSnapshot(t *testi
 	}
 
 	stSnap := fl.StatusSnapshot()
-	if !stSnap.Degraded || !stSnap.DataRemote.Failing || stSnap.SegmentsDirReady || stSnap.UnhydratedMetaCount != 1 {
+	if !stSnap.Degraded || !stSnap.DataRemote.Failing || fl.segmentsDirReady.Load() || stSnap.UnhydratedMetaCount != 1 {
 		t.Fatalf("initial degraded StatusSnapshot = %+v, unexpected", stSnap)
 	}
 
@@ -1261,7 +1261,7 @@ func TestFlusherLazySegmentsDirBackgroundHydrationAndBestEffortSnapshot(t *testi
 		t.Fatalf("expected background re-hydration of %s, stat err=%v", cfgPath, err)
 	}
 	stRecovered := fl.StatusSnapshot()
-	if stRecovered.Degraded || stRecovered.DataRemote.Failing || !stRecovered.SegmentsDirReady || stRecovered.UnhydratedMetaCount != 0 {
+	if stRecovered.Degraded || stRecovered.DataRemote.Failing || !fl.segmentsDirReady.Load() || stRecovered.UnhydratedMetaCount != 0 {
 		t.Fatalf("recovered StatusSnapshot = %+v, want healthy", stRecovered)
 	}
 }
@@ -1322,7 +1322,7 @@ func TestFlusherIdleDataRemoteRecoveryClearsDegradedStatus(t *testing.T) {
 		t.Fatalf("idle recovery probe failed after remote recovered: %v", err)
 	}
 	got := fl.StatusSnapshot()
-	if got.Degraded || got.DataRemote.Failing || !got.SegmentsDirReady {
+	if got.Degraded || got.DataRemote.Failing || !fl.segmentsDirReady.Load() {
 		t.Fatalf("StatusSnapshot after idle recovery = %+v, want healthy", got)
 	}
 }

@@ -115,6 +115,10 @@ func Export(ctx context.Context, cfg ExportConfig) (ExportReport, error) {
 	return exportFromRemoteMeta(ctx, cfg.DestDir, cfg.Repo, repoSpecified, cfg.AllRepos, cfg.DataRemote, metaRemote, cfg.MetaKey, cfg.Resume, logger)
 }
 
+// ErrExportNeedsDataRemote indicates an export from a data directory alone that
+// needs objects the data directory no longer holds.
+var ErrExportNeedsDataRemote = errors.New("the data directory no longer holds every object to export")
+
 // ErrExportRepoAmbiguous indicates an export that named no repository although several exist.
 var ErrExportRepoAmbiguous = errors.New("more than one repository could be exported")
 
@@ -569,7 +573,7 @@ func exportFromLocalDataDir(
 
 	if len(remoteNeeded) > 0 {
 		if dataRemote == nil {
-			return report, fmt.Errorf("--data-remote is required: the data directory lacks %d of the objects to export", len(remoteNeeded))
+			return report, fmt.Errorf("%w: %d objects", ErrExportNeedsDataRemote, len(remoteNeeded))
 		}
 		if err := exportObjectsFromSegments(ctx, destDir, allRepos, dataRemote, remoteNeeded, &report, logger); err != nil {
 			return report, err
@@ -640,7 +644,7 @@ func exportObjectsFromSegments(
 				return perr
 			}
 			if werr := writeExportFile(dstPath, payload); werr != nil {
-				return fmt.Errorf("export %s from segment %s: %w", store.ObjectKey(rec.Repo, rec.Type, rec.Name), segID, werr)
+				return fmt.Errorf("export %s from segment %s: %w", store.ObjectLabel(rec.Repo, rec.Type, rec.Name), segID, werr)
 			}
 			report.ObjectsExported++
 			report.BytesExported += rec.Size

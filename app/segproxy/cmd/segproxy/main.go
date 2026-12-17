@@ -44,8 +44,6 @@ const (
 const (
 	defaultDataDir        = "/var/lib/segproxy"
 	defaultAdminSock      = "/run/segproxy/admin.sock"
-	defaultDiskCap        = "13.5GiB"
-	defaultStagingCap     = "3.5GiB"
 	defaultTombstoneGrace = 336 * time.Hour
 )
 
@@ -380,6 +378,12 @@ func (c *cli) printJSON(result any) {
 	fmt.Fprintln(c.stdout, string(encoded))
 }
 
+// logger returns the logger for the progress and warnings of the work a
+// command does itself, and for the daemon. Log records go to stderr.
+func (c *cli) logger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(c.stderr, nil))
+}
+
 // byteSize is a flag value such as "256MiB". It keeps the spelling it was
 // given so help and error text show what the operator would type.
 type byteSize struct {
@@ -528,11 +532,7 @@ func (r *remoteFlags) open() (dataRemote, catalogRemote remote.RemoteStore, err 
 	return dataRemote, catalogRemote, nil
 }
 
-const (
-	daemonAdminSockUsage = "Admin socket `path` of the running daemon"
-	diskCapUsage         = "Disk budget for the data directory; cached data packs are evicted to stay within it"
-	stagingCapUsage      = "Staged data above which uploads are refused until a flush frees space"
-)
+const daemonAdminSockUsage = "Admin socket `path` of the running daemon"
 
 type serveOptions struct {
 	dataDir          string
@@ -566,8 +566,8 @@ type serveOptions struct {
 func defaultServeOptions() serveOptions {
 	return serveOptions{
 		dataDir:              defaultDataDir,
-		diskCap:              mustParseByteSize(defaultDiskCap),
-		stagingCap:           mustParseByteSize(defaultStagingCap),
+		diskCap:              mustParseByteSize("13.5GiB"),
+		stagingCap:           mustParseByteSize("3.5GiB"),
 		cacheMaxPackSize:     mustParseByteSize("32MiB"),
 		listenAddr:           "127.0.0.1:8000",
 		segmentSize:          mustParseByteSize("256MiB"),
@@ -588,8 +588,8 @@ func (o *serveOptions) flagGroups() []flagGroup {
 	storage := newFlagGroup("Storage")
 	storage.flags.StringVar(&o.dataDir, "data-dir", o.dataDir, "Local `dir` holding the catalog, staging, cache and restic locks")
 	o.remotes.register(storage.flags)
-	storage.flags.Var(&o.diskCap, "disk-cap", diskCapUsage)
-	storage.flags.Var(&o.stagingCap, "staging-cap", stagingCapUsage)
+	storage.flags.Var(&o.diskCap, "disk-cap", "Disk budget for the data directory; cached data packs are evicted to stay within it")
+	storage.flags.Var(&o.stagingCap, "staging-cap", "Staged data above which uploads are refused until a flush frees space")
 	storage.flags.Var(&o.cacheMaxPackSize, "cache-max-pack-size", "Largest data pack that is cached whole on first read")
 
 	server := newFlagGroup("REST server")
@@ -654,7 +654,7 @@ func runServe(c *cli, args []string) int {
 
 	// From here on the process is a daemon: its one fatal error is a log
 	// record like everything else it reports, not a command-line error.
-	logger := slog.New(slog.NewTextHandler(c.stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger := c.logger()
 	if err := serveUntilStopped(options, logger); err != nil {
 		attributes := []any{"error", err}
 		if hint := hintFor(err); hint != "" {
@@ -956,16 +956,12 @@ func runBootstrap(c *cli, args []string) int {
 	var (
 		dataDir      = defaultDataDir
 		remotes      remoteFlags
-		diskCap      = mustParseByteSize(defaultDiskCap)
-		stagingCap   = mustParseByteSize(defaultStagingCap)
 		fromSegments bool
 	)
 	group := newFlagGroup("Flags")
 	group.flags.StringVar(&dataDir, "data-dir", dataDir, "Local `dir` to rebuild as a data directory")
 	remotes.register(group.flags)
 	group.flags.BoolVar(&fromSegments, "from-segments", false, "Rebuild by scanning every segment instead of restoring a catalog backup; tombstones are lost, so deleted objects reappear")
-	group.flags.Var(&diskCap, "disk-cap", diskCapUsage)
-	group.flags.Var(&stagingCap, "staging-cap", stagingCapUsage)
 	if _, err := c.parseFlags([]flagGroup{group}, args); err != nil {
 		return c.fail(err)
 	}
@@ -989,9 +985,7 @@ func runBootstrap(c *cli, args []string) int {
 		DataRemote: dataRemote,
 		MetaRemote: catalogRemote,
 		MetaKey:    catalogBackupKey,
-		DiskCap:    diskCap.bytes,
-		StagingCap: stagingCap.bytes,
-		Logger:     slog.New(slog.NewTextHandler(c.stderr, nil)),
+		Logger:     c.logger(),
 	}
 	var report proxy.BootstrapReport
 	if fromSegments {
@@ -1075,7 +1069,7 @@ func runExport(c *cli, args []string) int {
 		DataDir:       dataDir,
 		FromSegments:  fromSegments,
 		Resume:        resume,
-		Logger:        slog.New(slog.NewTextHandler(c.stderr, nil)),
+		Logger:        c.logger(),
 	})
 	if err != nil {
 		return c.fail(err)
@@ -1158,7 +1152,7 @@ func openStoppedDataDir(dataDir string) (st *store.Store, release func(), err er
 // changes the catalog. The flusher is nil unless --data-remote was given; with
 // it the command can publish a catalog backup of its change. The remotes are
 // checked before the data directory is touched.
-func (t *catalogTarget) openForChange() (st *store.Store, flusher *proxy.Flusher, release func(), err error) {
+func (t *catalogTarget) openForChange(logger *slog.Logger) (st *store.Store, flusher *proxy.Flusher, release func(), err error) {
 	if t.remotes.dataRemoteURL == "" {
 		st, release, err = openStoppedDataDir(t.dataDir)
 		return st, nil, release, err
@@ -1187,6 +1181,7 @@ func (t *catalogTarget) openForChange() (st *store.Store, flusher *proxy.Flusher
 		Cache:      cacheMgr,
 		Staging:    proxy.NewStagingBudget(0, 0),
 		MetaKey:    catalogBackupKey,
+		Logger:     logger,
 	})
 	if err != nil {
 		release()
@@ -1233,7 +1228,7 @@ func runUndelete(c *cli, args []string) int {
 
 	var report undeleteReport
 	if target.direct() {
-		st, flusher, release, openErr := target.openForChange()
+		st, flusher, release, openErr := target.openForChange(c.logger())
 		if openErr != nil {
 			return c.fail(openErr)
 		}
@@ -1298,7 +1293,7 @@ func runDeleteRepo(c *cli, args []string) int {
 
 	var report deleteRepoReport
 	if target.direct() {
-		st, flusher, release, openErr := target.openForChange()
+		st, flusher, release, openErr := target.openForChange(c.logger())
 		if openErr != nil {
 			return c.fail(openErr)
 		}

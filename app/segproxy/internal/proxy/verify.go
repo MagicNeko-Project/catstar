@@ -117,7 +117,7 @@ func Verify(ctx context.Context, cfg VerifyConfig) (VerifyReport, error) {
 			return report, err
 		}
 		if publishedSequence > 0 {
-			report.MetaError = fmt.Sprintf("no catalog backup found on the catalog remote, although sequence %d was published", publishedSequence)
+			report.MetaError = fmt.Sprintf("%s, although sequence %d was published", ErrNoCatalogBackup, publishedSequence)
 		}
 	}
 
@@ -167,7 +167,7 @@ func Verify(ctx context.Context, cfg VerifyConfig) (VerifyReport, error) {
 					cfg.Pins.Release(pinnedSegID)
 				}
 				if verr != nil {
-					report.SamplesFailed = append(report.SamplesFailed, fmt.Sprintf("%s/%s: %v", obj.Type, obj.Name, verr))
+					report.SamplesFailed = append(report.SamplesFailed, fmt.Sprintf("%s: %v", store.ObjectLabel(obj.Repo, obj.Type, obj.Name), verr))
 				}
 			}
 		}

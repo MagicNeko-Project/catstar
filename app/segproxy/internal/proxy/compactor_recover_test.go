@@ -204,8 +204,6 @@ func TestBootstrapFallbackTailReplayAndRebuildFromSegments(t *testing.T) {
 		DataDir:    bootDir,
 		DataRemote: rem,
 		MetaKey:    key[:],
-		DiskCap:    64 << 20,
-		StagingCap: 16 << 20,
 	}); err != nil {
 		t.Fatalf("Bootstrap failed: %v", err)
 	}
@@ -265,8 +263,6 @@ func TestBootstrapFallbackTailReplayAndRebuildFromSegments(t *testing.T) {
 		DataDir:    rebuildDir,
 		DataRemote: rem,
 		MetaKey:    key[:],
-		DiskCap:    64 << 20,
-		StagingCap: 16 << 20,
 	}); err != nil {
 		t.Fatalf("RebuildFromSegments failed: %v", err)
 	}
@@ -426,8 +422,6 @@ func TestCompactorCrashBeforePublishAndFatalRecoveryError(t *testing.T) {
 	_, err = RebuildFromSegments(ctx, BootstrapConfig{
 		DataDir:    t.TempDir(),
 		DataRemote: failRem,
-		DiskCap:    64 << 20,
-		StagingCap: 16 << 20,
 	})
 	if err == nil || !strings.Contains(err.Error(), "network outage") {
 		t.Fatalf("expected fatal GetStream error to fail RebuildFromSegments, got %v", err)
@@ -492,8 +486,6 @@ func TestRebuildFromSegmentsEnsuresMetaDirOnStrictWebDAV(t *testing.T) {
 	if _, err := RebuildFromSegments(ctx, BootstrapConfig{
 		DataDir:    rebuildDir,
 		DataRemote: rem,
-		DiskCap:    16 << 20,
-		StagingCap: 16 << 20,
 	}); err != nil {
 		t.Fatalf("RebuildFromSegments on strict WebDAV with missing /meta failed: %v", err)
 	}
@@ -564,8 +556,6 @@ func TestBootstrapAndExportFailFastOnKeyMismatchAndPreserveLocalState(t *testing
 		DataDir:    targetDir,
 		DataRemote: rem,
 		MetaKey:    nil,
-		DiskCap:    16 << 20,
-		StagingCap: 16 << 20,
 	})
 	if !errors.Is(err, store.ErrKeyRequired) {
 		t.Fatalf("Bootstrap without key got %v, want ErrKeyRequired", err)
@@ -595,8 +585,6 @@ func TestBootstrapAndExportFailFastOnKeyMismatchAndPreserveLocalState(t *testing
 		DataDir:    targetDir,
 		DataRemote: rem,
 		MetaKey:    metaKey[:],
-		DiskCap:    16 << 20,
-		StagingCap: 16 << 20,
 	})
 	if !errors.Is(err, store.ErrUnencryptedSnapshot) {
 		t.Fatalf("Bootstrap on plaintext with key got %v, want ErrUnencryptedSnapshot", err)
@@ -962,8 +950,6 @@ func TestMultiRepoMixedSegmentCoalesceCompactRebuildAndExport(t *testing.T) {
 	if _, err := RebuildFromSegments(ctx, BootstrapConfig{
 		DataDir:    rebDir,
 		DataRemote: rem,
-		DiskCap:    64 << 20,
-		StagingCap: 16 << 20,
 	}); err != nil {
 		t.Fatalf("RebuildFromSegments failed: %v", err)
 	}
@@ -1316,8 +1302,6 @@ func TestBootstrapTailReplayPreservesCompactedTombstone(t *testing.T) {
 	if _, err := Bootstrap(ctx, BootstrapConfig{
 		DataDir:    bootDir,
 		DataRemote: rem,
-		DiskCap:    64 << 20,
-		StagingCap: 16 << 20,
 	}); err != nil {
 		t.Fatalf("Bootstrap failed: %v", err)
 	}
@@ -1649,7 +1633,7 @@ func TestVerifyDoesNotLeakPinOnZeroByteRefresh(t *testing.T) {
 	}
 }
 
-func TestStartupFenceReportsCorruptLatestMetaActionably(t *testing.T) {
+func TestStartupSingleWriterCheckReportsACorruptNewestCatalogBackup(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(t.TempDir())
 	if err != nil {
@@ -1682,8 +1666,8 @@ func TestStartupFenceReportsCorruptLatestMetaActionably(t *testing.T) {
 	if !strings.Contains(err.Error(), "corrupt or truncated header") || !strings.Contains(err.Error(), latest) {
 		t.Fatalf("StartupRecoverLocalAndFence err = %q, want a corrupt or truncated header diagnostic naming %s", err.Error(), latest)
 	}
-	if strings.Contains(err.Error(), "another writer") {
-		t.Fatalf("StartupRecoverLocalAndFence err = %q, must not misreport as written by another writer", err.Error())
+	if strings.Contains(err.Error(), "this writer's ID") {
+		t.Fatalf("StartupRecoverLocalAndFence err = %q, must not misreport a corrupt header as another writer's catalog backup", err.Error())
 	}
 }
 
@@ -1916,8 +1900,6 @@ func TestRawRecoveryAndFallbackWarnOnDeletedSnapshots(t *testing.T) {
 	if _, err := RebuildFromSegments(ctx, BootstrapConfig{
 		DataDir:    t.TempDir(),
 		DataRemote: rem,
-		DiskCap:    64 << 20,
-		StagingCap: 16 << 20,
 		Logger:     slog.New(slog.NewTextHandler(&rebuildLogs, nil)),
 	}); err != nil {
 		t.Fatalf("RebuildFromSegments failed: %v", err)
@@ -1938,8 +1920,6 @@ func TestRawRecoveryAndFallbackWarnOnDeletedSnapshots(t *testing.T) {
 	if _, err := Bootstrap(ctx, BootstrapConfig{
 		DataDir:    t.TempDir(),
 		DataRemote: rem,
-		DiskCap:    64 << 20,
-		StagingCap: 16 << 20,
 		Logger:     slog.New(slog.NewTextHandler(&bootLogs, nil)),
 	}); err != nil {
 		t.Fatalf("Bootstrap fallback failed: %v", err)

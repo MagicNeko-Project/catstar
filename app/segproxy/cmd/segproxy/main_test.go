@@ -118,6 +118,8 @@ func TestCommandsRejectFlagsTheyDoNotUse(t *testing.T) {
 		{"delete-repo", "--staging-cap"},
 		{"verify", "--disk-cap"},
 		{"bootstrap", "--admin-sock"},
+		{"bootstrap", "--disk-cap"},
+		{"bootstrap", "--staging-cap"},
 		{"flush", "--data-dir"},
 		{"compact", "--data-remote"},
 	} {
@@ -211,6 +213,11 @@ func TestUsageMistakesExitTwoWithOneErrorLineAndAHint(t *testing.T) {
 			"error: --data-remote is required with --data-dir\nhint: run 'segproxy verify --help' for usage\n",
 		},
 		{
+			"catalog remote without a data remote in direct mode",
+			[]string{"undelete", "--data-dir", "/nonexistent/data", "--catalog-remote", dataRemoteURL},
+			"error: --catalog-remote requires --data-remote\nhint: run 'segproxy undelete --help' for usage\n",
+		},
+		{
 			"empty data directory",
 			[]string{"delete-repo", "--repo", "alice", "--data-dir", ""},
 			"error: --data-dir must not be empty\nhint: run 'segproxy delete-repo --help' for usage\n",
@@ -270,7 +277,7 @@ func TestServeLogsAFatalStartupErrorExactlyOnce(t *testing.T) {
 	}
 }
 
-func TestRunServeRejectsInvalidFlags(t *testing.T) {
+func TestCommandsRejectInvalidFlagValuesAndCombinations(t *testing.T) {
 	cases := [][]string{
 		{"--data-remote", "http://127.0.0.1:8081", "--compact-threshold", "35"},
 		{"--data-remote", "http://127.0.0.1:8081", "--compact-threshold", "1.0"},
@@ -298,14 +305,6 @@ func TestRunServeRejectsInvalidFlags(t *testing.T) {
 		code, _, stderr := runCLI(append([]string{"serve"}, args...)...)
 		if code != 2 || strings.Contains(stderr, "unknown flag") {
 			t.Fatalf("serve %v = exit %d, stderr %q; want exit code 2 for the rejected value", args, code, stderr)
-		}
-	}
-	for _, args := range [][]string{
-		{"--data-remote", "http://127.0.0.1:8081", "--disk-cap", "0"},
-		{"--data-remote", "http://127.0.0.1:8081", "--staging-cap", "0"},
-	} {
-		if code, _, _ := runCLI(append([]string{"bootstrap"}, args...)...); code != 2 {
-			t.Fatalf("bootstrap %v = %d, want exit code 2", args, code)
 		}
 	}
 	if code, _, _ := runCLI("export", "--dest", t.TempDir(), "--data-remote", "http://127.0.0.1:8081", "--from-segments", "--resume"); code != 2 {
@@ -540,41 +539,41 @@ func TestCatalogCommandsThroughTheDaemonAndDirectly(t *testing.T) {
 
 	code, stdout, stderr := runCLI("delete-repo", "--admin-sock", sockPath, "--repo", "alice/laptop")
 	if code != 0 {
-		t.Fatalf("online delete-repo alice/laptop = %d, want 0 (stderr: %s)", code, stderr)
+		t.Fatalf("delete-repo through the daemon alice/laptop = %d, want 0 (stderr: %s)", code, stderr)
 	}
 	var deleted deleteRepoReport
 	if err := json.Unmarshal([]byte(stdout), &deleted); err != nil {
-		t.Fatalf("online delete-repo stdout is not one JSON report: %v\n%s", err, stdout)
+		t.Fatalf("delete-repo through the daemon stdout is not one JSON report: %v\n%s", err, stdout)
 	}
 	if deleted.Repo != "alice/laptop" || deleted.ObjectsTombstoned != 1 || deleted.ResticLocksRemoved != 1 || deleted.CatalogBackupSequence == nil {
-		t.Fatalf("online delete-repo report = %+v, want 1 tombstoned object, 1 removed restic lock and a published catalog backup", deleted)
+		t.Fatalf("delete-repo through the daemon report = %+v, want 1 tombstoned object, 1 removed restic lock and a published catalog backup", deleted)
 	}
 	if !strings.HasPrefix(stderr, "hint: for at least the tombstone grace, the objects can be undeleted with: segproxy undelete --repo \"alice/laptop\" --since ") {
-		t.Fatalf("online delete-repo stderr = %q, want the undelete hint", stderr)
+		t.Fatalf("delete-repo through the daemon stderr = %q, want the undelete hint", stderr)
 	}
 	assertJSONKeys(t, "delete-repo", stdout, "catalog_backup_sequence", "objects_tombstoned", "repo", "restic_locks_removed")
 	if exists, _ := st.RepoExists(ctx, "alice/laptop"); exists {
-		t.Fatal("alice/laptop must not exist after online delete-repo")
+		t.Fatal("alice/laptop must not exist after delete-repo through the daemon")
 	}
 	if _, err := os.Stat(st.LocksDir("alice/laptop")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("alice/laptop locks dir should be removed, stat err=%v", err)
 	}
 	seqAfterOnline, _ := st.MetaSeq(ctx)
 	if seqAfterOnline <= seqBefore {
-		t.Fatalf("expected meta_seq to advance after online delete-repo: before=%d after=%d", seqBefore, seqAfterOnline)
+		t.Fatalf("expected meta_seq to advance after delete-repo through the daemon: before=%d after=%d", seqBefore, seqAfterOnline)
 	}
 
-	// Verify online undelete restores alice/laptop cleanly.
+	// Verify undelete through the daemon restores alice/laptop cleanly.
 	code, stdout, stderr = runCLI("undelete", "--admin-sock", sockPath, "--repo", "alice/laptop", "--since", "1h")
 	if code != 0 {
-		t.Fatalf("online undelete alice/laptop = %d, want 0 (stderr: %s)", code, stderr)
+		t.Fatalf("undelete through the daemon alice/laptop = %d, want 0 (stderr: %s)", code, stderr)
 	}
 	var undeleted undeleteReport
 	if err := json.Unmarshal([]byte(stdout), &undeleted); err != nil || undeleted.ObjectsUndeleted != 1 || undeleted.CatalogBackupSequence == nil {
-		t.Fatalf("online undelete report = (%+v, %v), want 1 undeleted object and a published catalog backup\n%s", undeleted, err, stdout)
+		t.Fatalf("undelete through the daemon report = (%+v, %v), want 1 undeleted object and a published catalog backup\n%s", undeleted, err, stdout)
 	}
 	if exists, _ := st.RepoExists(ctx, "alice/laptop"); !exists {
-		t.Fatal("alice/laptop must exist again after online undelete")
+		t.Fatal("alice/laptop must exist again after undelete through the daemon")
 	}
 	assertJSONKeys(t, "undelete", stdout, "catalog_backup_sequence", "objects_undeleted")
 
@@ -631,7 +630,7 @@ func TestCatalogCommandsThroughTheDaemonAndDirectly(t *testing.T) {
 		t.Fatalf("direct undelete without a data remote: stdout %s, stderr %q; want a null sequence and the pending-backup hint", stdout, stderr)
 	}
 
-	// Offline path: invalid --catalog-backup-key-file must fail before mutating store or removing locks,
+	// Direct mode: invalid --catalog-backup-key-file must fail before mutating store or removing locks,
 	// as a failed operation: one error line, no usage hint, exit 1.
 	code, _, stderr = runCLI("delete-repo",
 		"--data-dir", dataDir,
@@ -640,16 +639,18 @@ func TestCatalogCommandsThroughTheDaemonAndDirectly(t *testing.T) {
 		"--repo", "bob",
 	)
 	if code != 1 || !strings.HasPrefix(stderr, "error: invalid argument ") || strings.Contains(stderr, "hint:") || strings.Count(stderr, "\n") != 1 {
-		t.Fatalf("offline delete-repo with missing catalog backup key file = exit %d, stderr %q; want exit 1 and a single error line", code, stderr)
+		t.Fatalf("direct delete-repo with missing catalog backup key file = exit %d, stderr %q; want exit 1 and a single error line", code, stderr)
 	}
 
-	// Offline path: delete "bob" with daemon stopped and verify meta-{seq} advances on remoteDir.
-	if code, _, stderr := runCLI("delete-repo",
+	// Direct mode: delete "bob" with daemon stopped and verify meta-{seq} advances on remoteDir.
+	// The publish is logged through the command's own stderr, in the daemon's log format.
+	code, _, stderr = runCLI("delete-repo",
 		"--data-dir", dataDir,
 		"--data-remote", remoteDir,
 		"--repo", "bob",
-	); code != 0 {
-		t.Fatalf("offline delete-repo bob = %d, want 0 (stderr: %s)", code, stderr)
+	)
+	if code != 0 || !strings.Contains(stderr, `level=INFO msg="catalog backup published" catalog_backup_sequence=`) {
+		t.Fatalf("direct delete-repo bob = %d, want 0 and a logged publish (stderr: %s)", code, stderr)
 	}
 
 	st2, err := store.Open(dataDir)
@@ -657,22 +658,22 @@ func TestCatalogCommandsThroughTheDaemonAndDirectly(t *testing.T) {
 		t.Fatal(err)
 	}
 	if exists, _ := st2.RepoExists(ctx, "bob"); exists {
-		t.Fatal("bob must not exist after offline delete-repo")
+		t.Fatal("bob must not exist after direct delete-repo")
 	}
 	if _, err := os.Stat(st2.LocksDir("bob")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("bob locks dir should be removed, stat err=%v", err)
 	}
 	seqAfterOffline, _ := st2.MetaSeq(ctx)
 	if seqAfterOffline <= seqAfterOnline {
-		t.Fatalf("expected meta_seq to advance after offline delete-repo: before=%d after=%d", seqAfterOnline, seqAfterOffline)
+		t.Fatalf("expected meta_seq to advance after direct delete-repo: before=%d after=%d", seqAfterOnline, seqAfterOffline)
 	}
 	_ = st2.Close()
 
-	// Offline verify exits 0 on a consistent remote and 3 once a segment is missing.
+	// Direct verify exits 0 on a consistent remote and 3 once a segment is missing.
 	verifyArgs := []string{"verify", "--data-dir", dataDir, "--data-remote", remoteDir, "--sample", "100%"}
 	code, stdout, stderr = runCLI(verifyArgs...)
 	if code != 0 || !strings.Contains(stdout, `"missing_segments": []`) || !strings.Contains(stdout, `"failed_samples": []`) {
-		t.Fatalf("offline verify = exit %d, stdout %s, stderr %q; want exit 0 with empty problem lists", code, stdout, stderr)
+		t.Fatalf("direct verify = exit %d, stdout %s, stderr %q; want exit 0 with empty problem lists", code, stdout, stderr)
 	}
 	assertJSONKeys(t, "verify", stdout, "catalog_backup_file", "catalog_backup_verified", "failed_samples", "missing_segments", "samples_checked", "segments_checked", "size_mismatches")
 
@@ -681,6 +682,13 @@ func TestCatalogCommandsThroughTheDaemonAndDirectly(t *testing.T) {
 		t.Fatalf("export = exit %d, stderr %q; want 0", code, stderr)
 	}
 	assertJSONKeys(t, "export", stdout, "bytes_exported", "objects_already_present", "objects_exported", "objects_from_data_dir", "repos", "segments_read", "segments_with_warnings")
+
+	// An export that names no repository although a named one exists says which exist and how to choose.
+	code, stdout, stderr = runCLI("export", "--dest", filepath.Join(t.TempDir(), "export"), "--data-remote", remoteDir)
+	wantAmbiguous := "error: more than one repository could be exported: alice/laptop\nhint: " + hintFor(proxy.ErrExportRepoAmbiguous) + "\n"
+	if code != 1 || stdout != "" || !strings.HasSuffix(stderr, wantAmbiguous) {
+		t.Fatalf("export without --repo = exit %d, stdout %q, stderr %q; want exit 1 ending with %q", code, stdout, stderr, wantAmbiguous)
+	}
 	code, stdout, stderr = runCLI("bootstrap", "--data-dir", filepath.Join(t.TempDir(), "rebuilt"), "--data-remote", remoteDir)
 	if code != 0 {
 		t.Fatalf("bootstrap = exit %d, stderr %q; want 0", code, stderr)
@@ -697,7 +705,7 @@ func TestCatalogCommandsThroughTheDaemonAndDirectly(t *testing.T) {
 	code, stdout, _ = runCLI(verifyArgs...)
 	var verified proxy.VerifyReport
 	if err := json.Unmarshal([]byte(stdout), &verified); code != 3 || err != nil || len(verified.MissingSegments) != 1 {
-		t.Fatalf("offline verify with a missing segment = exit %d, report (%+v, %v); want exit 3 and one missing segment", code, verified, err)
+		t.Fatalf("direct verify with a missing segment = exit %d, report (%+v, %v); want exit 3 and one missing segment", code, verified, err)
 	}
 }
 
@@ -760,6 +768,49 @@ func TestBootstrapFromARemoteWithoutCatalogBackupsSuggestsWhatToCheck(t *testing
 	wantStderr := "error: no catalog backup found on the catalog remote\nhint: " + hintFor(proxy.ErrNoCatalogBackup) + "\n"
 	if exitCode != 1 || stdout != "" || stderr != wantStderr || !strings.Contains(stderr, "--from-segments") {
 		t.Fatalf("bootstrap from an empty remote = exit %d, stdout %q, stderr %q; want exit 1 and %q", exitCode, stdout, stderr, wantStderr)
+	}
+}
+
+func TestChangeThatCannotBePublishedSaysNotToRepeatIt(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.EnsureRepo(ctx, "alice", time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	// A regular file where the catalog backups belong makes every publish fail.
+	remoteDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(remoteDir, "meta"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	exitCode, stdout, stderr := runCLI("delete-repo", "--data-dir", dataDir, "--data-remote", remoteDir, "--repo", "alice")
+	if exitCode != 1 || stdout != "" {
+		t.Fatalf("delete-repo with an unwritable catalog remote = exit %d, stdout %q; want exit 1 and no report", exitCode, stdout)
+	}
+	if !strings.Contains(stderr, "error: "+errChangeNotPublished.Error()+": ") || !strings.HasSuffix(stderr, "hint: "+hintFor(errChangeNotPublished)+"\n") {
+		t.Fatalf("stderr = %q, want the not-published error and its hint", stderr)
+	}
+
+	st, err = store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	if exists, _ := st.RepoExists(ctx, "alice"); exists {
+		t.Fatal("the repository must be deleted in the catalog although the publish failed")
+	}
+}
+
+func TestSingleWriterFailureDuringPublishKeepsItsOwnHint(t *testing.T) {
+	publishFailure := fmt.Errorf("%w: %w", errChangeNotPublished, proxy.ErrSplitBrainFence)
+	if got := hintFor(publishFailure); got != hintFor(proxy.ErrSplitBrainFence) {
+		t.Fatalf("hint = %q, want the single-writer hint %q", got, hintFor(proxy.ErrSplitBrainFence))
 	}
 }
 
