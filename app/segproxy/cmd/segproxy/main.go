@@ -134,9 +134,9 @@ func commands() []command {
 			group:   "Maintenance",
 			name:    "compact",
 			summary: "Run compaction now",
-			description: "Ask the running daemon to run one compaction: compact sparse segments, purge\n" +
-				"objects whose tombstone grace has expired, and remove the draining and orphan\n" +
-				"segments that are due.",
+			description: "Ask the running daemon to run one compaction: rewrite sparse segments\n" +
+				"without their objects whose tombstone grace has expired, and remove the\n" +
+				"draining and orphan segments that are due.",
 			run: runCompact,
 		},
 		{
@@ -155,7 +155,7 @@ func commands() []command {
 			name:    "delete-repo",
 			summary: "Delete one repository",
 			description: "Tombstone every object of one repository and remove its restic locks. The\n" +
-				"objects can be undeleted until the tombstone grace expires.\n\n" +
+				"objects can be undeleted for at least the tombstone grace.\n\n" +
 				directPublishNote,
 			run: runDeleteRepo,
 		},
@@ -163,8 +163,8 @@ func commands() []command {
 			group:   "Deletion",
 			name:    "undelete",
 			summary: "Undelete tombstoned objects",
-			description: "Undelete objects that were tombstoned after --since and whose tombstone grace\n" +
-				"has not expired.\n\n" +
+			description: "Undelete objects that were tombstoned after --since and that compaction has\n" +
+				"not purged yet.\n\n" +
 				directPublishNote,
 			run: runUndelete,
 		},
@@ -607,7 +607,7 @@ func (o *serveOptions) flagGroups() []flagGroup {
 	flush.flags.BoolVar(&o.flushOnSnapshot, "flush-on-snapshot", o.flushOnSnapshot, "Try to flush and publish a catalog backup before acknowledging each uploaded restic snapshot; the snapshot is acknowledged even if that fails")
 
 	compaction := newFlagGroup("Deletion and compaction")
-	compaction.flags.Var(&o.tombstoneGrace, "tombstone-grace", "How long a deleted object stays tombstoned, and can be undeleted, before compaction purges it")
+	compaction.flags.Var(&o.tombstoneGrace, "tombstone-grace", "Shortest time a deleted object stays tombstoned, and can be undeleted, before compaction may purge it")
 	compaction.flags.Float64Var(&o.compactThreshold, "compact-threshold", o.compactThreshold, "Compact a segment once less than this `fraction` of its bytes is still needed")
 	compaction.flags.Var(&o.compactInterval, "compact-interval", "Time between compaction runs")
 	compaction.flags.Var(&o.compactMinSegmentAge, "compact-min-segment-age", "Age a segment must reach before compaction considers it")
@@ -1259,7 +1259,7 @@ func runUndelete(c *cli, args []string) int {
 	}
 	c.printJSON(report)
 	if report.ObjectsUndeleted > 0 {
-		c.printHint("if restic prune had removed data or index packs, run 'restic repair index' to rebuild the restic indexes")
+		c.printHint("if restic prune had removed these objects, run 'restic repair index' to rebuild the restic index")
 		if report.CatalogBackupSequence == nil {
 			c.printHint(catalogBackupPendingHint)
 		}
@@ -1318,7 +1318,7 @@ func runDeleteRepo(c *cli, args []string) int {
 		if target.direct() {
 			undeleteCommand += fmt.Sprintf(" --data-dir %q", target.dataDir)
 		}
-		c.printHint(fmt.Sprintf("until the tombstone grace expires, the objects can be undeleted with: %s", undeleteCommand))
+		c.printHint(fmt.Sprintf("for at least the tombstone grace, the objects can be undeleted with: %s", undeleteCommand))
 	}
 	if report.CatalogBackupSequence == nil {
 		c.printHint(catalogBackupPendingHint)

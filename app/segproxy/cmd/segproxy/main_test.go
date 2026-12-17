@@ -549,7 +549,7 @@ func TestCatalogCommandsThroughTheDaemonAndDirectly(t *testing.T) {
 	if deleted.Repo != "alice/laptop" || deleted.ObjectsTombstoned != 1 || deleted.ResticLocksRemoved != 1 || deleted.CatalogBackupSequence == nil {
 		t.Fatalf("online delete-repo report = %+v, want 1 tombstoned object, 1 removed restic lock and a published catalog backup", deleted)
 	}
-	if !strings.HasPrefix(stderr, "hint: until the tombstone grace expires, the objects can be undeleted with: segproxy undelete --repo \"alice/laptop\" --since ") {
+	if !strings.HasPrefix(stderr, "hint: for at least the tombstone grace, the objects can be undeleted with: segproxy undelete --repo \"alice/laptop\" --since ") {
 		t.Fatalf("online delete-repo stderr = %q, want the undelete hint", stderr)
 	}
 	assertJSONKeys(t, "delete-repo", stdout, "catalog_backup_sequence", "objects_tombstoned", "repo", "restic_locks_removed")

@@ -361,7 +361,7 @@ func hintFor(err error) string {
 	case errors.Is(err, proxy.ErrExportRepoAmbiguous):
 		return "pass --repo with one of these names, or --all-repos"
 	case errors.Is(err, proxy.ErrSplitBrainFence):
-		return "another writer has published to the catalog remote, or its newest catalog backup is unreadable; make sure only one daemon uses these remotes. 'segproxy bootstrap' rebuilds this data directory from the remotes and discards objects staged here that were never flushed"
+		return "another writer has published to the catalog remote, or its newest catalog backup is unreadable; make sure only one daemon uses these remotes. 'segproxy bootstrap' rebuilds this data directory from the remotes and discards everything that only this data directory holds"
 	case errors.Is(err, errChangeNotPublished):
 		return "do not repeat the command; the daemon publishes a catalog backup once it can reach the catalog remote"
 	}
