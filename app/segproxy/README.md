@@ -72,7 +72,7 @@ On disk, "meta" names three different things: `meta.db` is the catalog, `/meta/`
 Three results need a second look:
 
 - `status` exits 0 whenever the daemon answers. Monitoring must read `degraded`. `pinned_objects_missing` counts pinned objects still to be fetched from the data remote, `segments` counts segments in use (not draining ones), and `staged_bytes` counts staged data packs.
-- `delete-repo` and `undelete` report `"catalog_backup_sequence": null` when no catalog backup of the change was published. If publishing fails after the change was made, they exit 1 with `the change is recorded in the catalog but no catalog backup was published`; do not repeat the command, the daemon publishes once it can.
+- `delete-repo` and `undelete` report `"catalog_backup_sequence": null` when no catalog backup of the change was published. If publishing fails after the change was made, they exit 1 with `the change is recorded in the catalog but no catalog backup was published`. The daemon publishes once it can, so repeating the command is unnecessary, unless you then recover with `bootstrap`, which discards the change: run the command again afterwards.
 - `verify` exits 3 for a missing segment, a size mismatch, a failed sample, and a catalog backup that is unreadable, missing after one was published, or cannot be listed. It exits 1 if it could not run, for example when the data remote cannot be listed.
 
 ## Running the daemon
@@ -127,7 +127,7 @@ Log records worth alerting on:
 | ERROR | `daemon stopped` | The daemon exited on a fatal error; `error` and `hint` say why. The exit code is 1 for every cause. |
 | ERROR | `single-writer check failed` | See below. The daemon stops. |
 | WARN | `data remote failing`, `catalog remote failing` | Logged once when a remote starts failing; `data remote recovered` or `catalog remote recovered` follows when it works again. |
-| WARN, ERROR | `flush failed` | One failed attempt. WARN while the daemon is retrying against a failing remote; ERROR for anything else. |
+| ERROR | `flush failed` | One pass of the flusher failed; `error` says why. It retries with backoff, so during a remote outage this repeats until the remote works again. |
 | ERROR, WARN | `request failed` | A restic request was answered with status 500, or with 503 because the data remote could not be read; `operation`, `method`, `request_path` and `error` say why. |
 | WARN | `upload refused` | An upload was answered 507 because the filesystem is nearly full. |
 | ERROR, WARN | `compaction failed`, `compaction skipped` | A scheduled compaction did not run to the end, or was skipped for lack of disk space. |
@@ -140,10 +140,13 @@ Two writers on the same remotes would overwrite each other's catalog backups. At
 
 The check fails when the catalog remote holds a newer catalog backup than this data directory published, when the newest one at the same sequence carries another writer ID, or when its header is truncated, corrupt or of an unsupported format.
 
-To recover, make sure only one daemon uses the remotes, then rebuild the data directory that should continue:
+To recover, make sure only one daemon uses the remotes, then choose:
 
-- `segproxy bootstrap` restores the newest catalog backup on the catalog remote, whichever writer published it, and adds only the segments newer than that backup knows. Everything that exists only in this data directory is lost: staged objects, and the record of segments this daemon flushed that the restored catalog backup does not know. Compaction later removes those segments as orphans.
+- `segproxy bootstrap` on the data directory that should continue restores the newest readable catalog backup on the catalog remote, whichever writer published it, and adds only the segments newer than that backup knows. The record of older segments this daemon flushed that the restored catalog backup does not know is lost; compaction later removes those segments as orphans.
 - `segproxy bootstrap --from-segments` keeps every flushed object of both writers, but loses all tombstones.
+- If the error names a catalog backup with a corrupt or truncated header and no second writer exists, the local catalog is still intact. Removing that one file from the catalog remote lets the daemon start again and loses nothing. Then run `segproxy flush`, so that the catalog remote holds a current catalog backup again.
+
+Both forms of `bootstrap` replace the data directory's catalog, staging, cache and pinned objects, so staged objects that were never flushed are lost, and so is a change that `undelete` or `delete-repo` made but could not publish.
 
 This is a guard against an accidental second daemon, not a distributed lock: it relies on the catalog remote listing a file immediately after it is written.
 
@@ -162,11 +165,11 @@ Where the provider offers versioning or object lock, set it to at least the tomb
 
 ## Recovery
 
-`bootstrap` rebuilds the data directory named by `--data-dir` (default `/var/lib/segproxy`) and replaces its catalog, staging, cache and pinned objects. It needs both remotes and the same `--catalog-remote` and `--catalog-backup-key-file` the daemon runs with. It publishes a new catalog backup under a new writer ID, which stops any other daemon still using those remotes.
+`bootstrap` rebuilds the data directory named by `--data-dir`, which has no default, and replaces its catalog, staging, cache and pinned objects. It needs both remotes and the same `--catalog-remote` and `--catalog-backup-key-file` the daemon runs with; with `--from-segments`, a missing key publishes an unencrypted catalog backup. It publishes a new catalog backup under a new writer ID, which stops any other daemon still using those remotes, so do not point it at the remotes of a running daemon to rehearse a restore; `export` reads the remotes without changing them. When it has to fall back past unreadable newer catalog backups, it removes those from the catalog remote; a wrong key makes every catalog backup unreadable.
 
-- **Lost data directory.** `segproxy bootstrap --data-remote ...` restores the catalog from the newest readable catalog backup and adds the segments flushed after it. Uploads that were acknowledged but not yet flushed are gone, and deletions made after that catalog backup reappear. Pinned objects are fetched again when the daemon starts, in the background, or when restic first reads them.
-- **Lost catalog backups.** `segproxy bootstrap --from-segments --data-remote ...` rebuilds the catalog by scanning every segment. Segments record uploads only, so tombstones are lost and deleted objects still present in a segment reappear. The same holds for `export --from-segments`, and for a bootstrap that has to fall back past unreadable newer catalog backups.
-- **Damaged segments.** A segment that is corrupt or truncated partway is used up to the damage and logged as WARN `segment partly read`; `bootstrap` and `export` still exit 0. Check the log; `export --from-segments` also counts them in `segments_with_warnings`.
+- **Lost data directory.** `segproxy bootstrap --data-dir ... --data-remote ...` restores the catalog from the newest readable catalog backup and adds the segments flushed after it. Uploads that were acknowledged but not yet flushed are gone, and deletions made after that catalog backup reappear. Pinned objects are fetched again when the daemon starts, in the background, or when restic first reads them.
+- **Lost catalog backups.** `segproxy bootstrap --from-segments --data-dir ... --data-remote ...` rebuilds the catalog by scanning every segment. Segments record uploads only, so tombstones are lost and deleted objects still present in a segment reappear. The same holds for `export --from-segments`, and for a bootstrap that has to fall back past unreadable newer catalog backups.
+- **Damaged segments.** A segment that is corrupt or truncated partway is used up to the damage and logged as WARN `segment partly read`; `bootstrap` and `export` still exit 0. `segments_with_warnings` in the report counts them. Segments the command did not need to read are not checked; `verify --sample` is the check for those.
 - **Leaving.** `export` writes plain restic repositories that restic reads directly. Name the repository with `--repo` (`--repo ""` is the root repository) or pass `--all-repos`; without either, it exports the root repository only if no other exists.
 
   ```bash
@@ -182,7 +185,7 @@ Where the provider offers versioning or object lock, set it to at least the tomb
   restic -r /mnt/restic-repo check --read-data
   ```
 
-- **Routine check.** Run `segproxy verify --sample 5%` from a timer and alert on exit code 3.
+- **Routine check.** Run `segproxy verify --sample 5%` from a timer and alert on any non-zero exit: 3 means the report lists a problem, 1 means the check could not run.
 
 ## Future extensions
 

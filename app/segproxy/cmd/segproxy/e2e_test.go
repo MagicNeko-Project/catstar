@@ -568,7 +568,7 @@ func TestE2EResticLifecycleAndRecovery(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected flush to fail when split-brain fence triggers")
 	}
-	if !strings.Contains(string(flushOutput), "\nhint: another writer has published to the catalog remote") {
+	if !strings.Contains(string(flushOutput), "\nhint: the newest catalog backup on the catalog remote was not published from this data directory") {
 		t.Fatalf("expected the daemon's hint to reach the flush command, got:\n%s", flushOutput)
 	}
 	select {

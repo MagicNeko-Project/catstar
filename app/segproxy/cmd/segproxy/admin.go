@@ -90,7 +90,7 @@ func deleteRepository(ctx context.Context, st *store.Store, flusher *proxy.Flush
 	report := deleteRepoReport{Repo: repo, ObjectsTombstoned: deleted.Tombstoned}
 	report.ResticLocksRemoved, err = st.RemoveRepoLocks(repo)
 	if err != nil {
-		return report, fmt.Errorf("remove restic locks: %w", err)
+		return report, fmt.Errorf("the repository is deleted in the catalog, but its restic locks could not be removed: %w", err)
 	}
 	if flusher == nil {
 		return report, nil
@@ -339,6 +339,10 @@ func (a *adminClient) describeTransportError(err error) error {
 	return fmt.Errorf("contact daemon: %w", cause)
 }
 
+// singleWriterHint does not prescribe one recovery: which is right depends on
+// which data directory should continue, and every recovery discards something.
+const singleWriterHint = "the newest catalog backup on the catalog remote was not published from this data directory, or is unreadable; make sure only one daemon uses these remotes, then choose a recovery from 'Single writer' in the README. 'segproxy bootstrap' replaces this data directory's catalog and discards its staged objects"
+
 // hintFor returns the next action to suggest for a failed operation, or ""
 // when there is none. Command-line errors, admin API failures and the daemon's
 // final log record all take their hint from here.
@@ -352,9 +356,9 @@ func hintFor(err error) string {
 	case errors.Is(err, errAdminSocketDenied):
 		return "the admin socket is open only to the user the daemon runs as"
 	case errors.Is(err, store.ErrNoCatalog):
-		return "--data-dir must be the data directory of a stopped daemon; 'segproxy bootstrap' rebuilds one from the remotes"
+		return "--data-dir must name the data directory of a stopped daemon"
 	case errors.Is(err, store.ErrDataDirLocked):
-		return "another segproxy process holds this data directory; stop it first, or for undelete, delete-repo and verify drop --data-dir and the remote flags to go through the running daemon"
+		return "another segproxy process holds this data directory. undelete, delete-repo and verify can go through the running daemon instead: drop --data-dir and the remote flags. Other commands need that process stopped"
 	case errors.Is(err, proxy.ErrNoCatalogBackup):
 		return "check --data-remote and --catalog-remote; if every catalog backup is lost, --from-segments works from the segments alone, and deleted objects reappear"
 	case errors.Is(err, store.ErrKeyRequired):
@@ -363,10 +367,12 @@ func hintFor(err error) string {
 		return "pass --repo with one of these names, or --all-repos"
 	case errors.Is(err, proxy.ErrExportNeedsDataRemote):
 		return "add --data-remote so the missing objects can be read from it"
+	case errors.Is(err, errChangeNotPublished) && errors.Is(err, proxy.ErrSplitBrainFence):
+		return "the change exists only in this data directory's catalog, and a bootstrap would discard it: run the command again after recovering. " + singleWriterHint
 	case errors.Is(err, proxy.ErrSplitBrainFence):
-		return "another writer has published to the catalog remote, or its newest catalog backup is unreadable; make sure only one daemon uses these remotes. 'segproxy bootstrap' rebuilds this data directory from the remotes and discards everything that only this data directory holds"
+		return singleWriterHint
 	case errors.Is(err, errChangeNotPublished):
-		return "do not repeat the command; the daemon publishes a catalog backup once it can reach the catalog remote"
+		return "do not repeat the command; the daemon publishes a catalog backup of the change once it can"
 	}
 	return ""
 }

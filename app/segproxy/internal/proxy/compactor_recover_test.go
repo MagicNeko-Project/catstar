@@ -1669,6 +1669,22 @@ func TestStartupSingleWriterCheckReportsACorruptNewestCatalogBackup(t *testing.T
 	if strings.Contains(err.Error(), "this writer's ID") {
 		t.Fatalf("StartupRecoverLocalAndFence err = %q, must not misreport a corrupt header as another writer's catalog backup", err.Error())
 	}
+
+	// Removing the damaged file is a complete recovery: the catalog is intact,
+	// the check passes again, and the next publish continues the sequence.
+	if err := rem.Delete(ctx, "/meta/"+latest); err != nil {
+		t.Fatal(err)
+	}
+	if err := StartupRecoverLocalAndFence(ctx, st, rem, cm, sb, nil); err != nil {
+		t.Fatalf("StartupRecoverLocalAndFence after removing the damaged catalog backup = %v, want nil", err)
+	}
+	fl.MarkMetaDirty()
+	if err := fl.PublishMetaIfDirty(ctx); err != nil {
+		t.Fatalf("publish after removing the damaged catalog backup failed: %v", err)
+	}
+	if seq, err := st.MetaSeq(ctx); err != nil || seq != 2 {
+		t.Fatalf("catalog backup sequence after recovery = (%d, %v), want 2", seq, err)
+	}
 }
 
 type mutateAfterMetaPutRemote struct {

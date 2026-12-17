@@ -171,7 +171,13 @@ func commands() []command {
 			name:    "bootstrap",
 			summary: "Rebuild a data directory from the remotes",
 			description: "Rebuild a data directory from the remotes: restore the catalog from the latest\n" +
-				"readable catalog backup, then add the segments flushed after it.",
+				"readable catalog backup, then add the segments flushed after it. With\n" +
+				"--from-segments, rebuild the catalog by scanning every segment instead.\n\n" +
+				"Bootstrap replaces the catalog, staging, cache and pinned objects in --data-dir,\n" +
+				"so staged objects that were never flushed are lost. It then publishes a catalog\n" +
+				"backup as a new writer, which stops any daemon still using the same remotes.\n" +
+				"Give --catalog-remote and --catalog-backup-key-file exactly as the daemon runs\n" +
+				"with them.",
 			run: runBootstrap,
 		},
 		{
@@ -954,16 +960,21 @@ func initServeRemotes(
 
 func runBootstrap(c *cli, args []string) int {
 	var (
-		dataDir      = defaultDataDir
+		// No default: the command replaces the directory's contents, so the
+		// operator names the directory.
+		dataDir      string
 		remotes      remoteFlags
 		fromSegments bool
 	)
 	group := newFlagGroup("Flags")
-	group.flags.StringVar(&dataDir, "data-dir", dataDir, "Local `dir` to rebuild as a data directory")
+	group.flags.StringVar(&dataDir, "data-dir", dataDir, "Local `dir` to rebuild as a data directory; required; its catalog, staging, cache and pinned objects are replaced")
 	remotes.register(group.flags)
 	group.flags.BoolVar(&fromSegments, "from-segments", false, "Rebuild by scanning every segment instead of restoring a catalog backup; tombstones are lost, so deleted objects reappear")
 	if _, err := c.parseFlags([]flagGroup{group}, args); err != nil {
 		return c.fail(err)
+	}
+	if dataDir == "" {
+		return c.fail(usageErrorf("--data-dir is required"))
 	}
 	if remotes.dataRemoteURL == "" {
 		return c.fail(usageErrorf("--data-remote is required"))
@@ -1312,6 +1323,8 @@ func runDeleteRepo(c *cli, args []string) int {
 		undeleteCommand := fmt.Sprintf("%s undelete --repo %q --since %s", programName, report.Repo, deletionStart)
 		if target.direct() {
 			undeleteCommand += fmt.Sprintf(" --data-dir %q", target.dataDir)
+		} else if flags.Changed("admin-sock") {
+			undeleteCommand += fmt.Sprintf(" --admin-sock %q", target.adminSock)
 		}
 		c.printHint(fmt.Sprintf("for at least the tombstone grace, the objects can be undeleted with: %s", undeleteCommand))
 	}

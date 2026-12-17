@@ -738,7 +738,7 @@ func TestDaemonFailureAndItsHintReachTheCommand(t *testing.T) {
 
 	exitCode, stdout, stderr := runCLI("flush", "--admin-sock", socketPath)
 	wantStderr := "error: " + daemonFailure.Error() + "\nhint: " + hintFor(daemonFailure) + "\n"
-	if exitCode != 1 || stdout != "" || stderr != wantStderr || !strings.Contains(hintFor(daemonFailure), "'segproxy bootstrap'") {
+	if exitCode != 1 || stdout != "" || stderr != wantStderr || !strings.Contains(hintFor(daemonFailure), "discards its staged objects") {
 		t.Fatalf("flush against a failing daemon = exit %d, stdout %q, stderr %q; want exit 1 and %q with a hint naming bootstrap", exitCode, stdout, stderr, wantStderr)
 	}
 }
@@ -758,7 +758,7 @@ func TestDirectModeOnALockedDataDirectoryPointsToTheRunningDaemon(t *testing.T) 
 
 	exitCode, stdout, stderr := runCLI("undelete", "--data-dir", dataDir)
 	wantStderr := "error: data directory is in use: " + dataDir + "\nhint: " + hintFor(store.ErrDataDirLocked) + "\n"
-	if exitCode != 1 || stdout != "" || stderr != wantStderr || !strings.Contains(stderr, "drop --data-dir") {
+	if exitCode != 1 || stdout != "" || stderr != wantStderr || !strings.Contains(stderr, "go through the running daemon instead") {
 		t.Fatalf("undelete on a locked data directory = exit %d, stdout %q, stderr %q; want exit 1 and %q", exitCode, stdout, stderr, wantStderr)
 	}
 }
@@ -807,10 +807,19 @@ func TestChangeThatCannotBePublishedSaysNotToRepeatIt(t *testing.T) {
 	}
 }
 
-func TestSingleWriterFailureDuringPublishKeepsItsOwnHint(t *testing.T) {
+func TestSingleWriterFailureDuringPublishSaysToRunTheCommandAgainAfterRecovering(t *testing.T) {
 	publishFailure := fmt.Errorf("%w: %w", errChangeNotPublished, proxy.ErrSplitBrainFence)
-	if got := hintFor(publishFailure); got != hintFor(proxy.ErrSplitBrainFence) {
-		t.Fatalf("hint = %q, want the single-writer hint %q", got, hintFor(proxy.ErrSplitBrainFence))
+	got := hintFor(publishFailure)
+	if !strings.HasPrefix(got, "the change exists only in this data directory's catalog") || !strings.Contains(got, "run the command again after recovering") || !strings.HasSuffix(got, hintFor(proxy.ErrSplitBrainFence)) {
+		t.Fatalf("hint = %q, want the warning that a bootstrap discards the change, followed by the single-writer hint", got)
+	}
+}
+
+func TestBootstrapRequiresItsTargetToBeNamed(t *testing.T) {
+	exitCode, stdout, stderr := runCLI("bootstrap", "--data-remote", t.TempDir())
+	wantStderr := "error: --data-dir is required\nhint: run 'segproxy bootstrap --help' for usage\n"
+	if exitCode != 2 || stdout != "" || stderr != wantStderr {
+		t.Fatalf("bootstrap without --data-dir = exit %d, stdout %q, stderr %q; want exit 2 and %q", exitCode, stdout, stderr, wantStderr)
 	}
 }
 
@@ -833,7 +842,7 @@ func TestDaemonCommandsReportThatNoDaemonIsListening(t *testing.T) {
 func TestDirectModeRefusesADirectoryWithoutACatalog(t *testing.T) {
 	emptyDir := t.TempDir()
 	wantStderr := "error: no catalog found in " + emptyDir + "\n" +
-		"hint: --data-dir must be the data directory of a stopped daemon; 'segproxy bootstrap' rebuilds one from the remotes\n"
+		"hint: " + hintFor(store.ErrNoCatalog) + "\n"
 	exitCode, stdout, stderr := runCLI("undelete", "--data-dir", emptyDir)
 	if exitCode != 1 || stdout != "" || stderr != wantStderr {
 		t.Fatalf("undelete --data-dir <empty> = exit %d, stdout %q, stderr %q; want exit 1 and %q", exitCode, stdout, stderr, wantStderr)
