@@ -434,7 +434,7 @@ func sortedRemoteSegmentIDs(entries []remote.RemoteEntry, logger *slog.Logger) [
 		}
 		if _, err := format.ParseULIDTime(segID); err != nil {
 			if logger != nil {
-				logger.Warn("skipping non-ULID segment file", "file", ent.Name)
+				logger.Warn("unrecognized segment file skipped", "file", ent.Name)
 			}
 			continue
 		}

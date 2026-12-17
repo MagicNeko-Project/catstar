@@ -842,7 +842,7 @@ func serveUntilStopped(options serveOptions, logger *slog.Logger) error {
 		}()
 	}
 
-	logger.Info("daemon started", "listen", httpLn.Addr().String(), "tls", tlsCert != nil, "data_dir", options.dataDir)
+	logger.Info("daemon started", "addr", httpLn.Addr().String(), "tls", tlsCert != nil, "data_dir", options.dataDir)
 	notifiedReady := false
 	if runCtx.Err() == nil {
 		notifiedReady = true
@@ -946,6 +946,7 @@ func initServeRemotes(
 	}
 	res.unhydratedMeta = unhydrated
 	if res.initialDataErr == nil && remErr != nil {
+		logger.Warn("data remote failing", "error", remErr)
 		res.initialDataErr = remErr
 	}
 	return res, nil

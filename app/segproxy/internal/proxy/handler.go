@@ -151,11 +151,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if err := h.store.EnsureRepo(r.Context(), route.repo, time.Now().Unix()); err != nil {
-				h.internalErr(w, "ensure repo", err)
+				h.internalErr(w, r, "create repository", err)
 				return
 			}
 			if err := os.MkdirAll(h.store.LocksDir(route.repo), 0o750); err != nil {
-				h.internalErr(w, "create repo locks dir", err)
+				h.internalErr(w, r, "create restic lock directory", err)
 				return
 			}
 			if h.flusher != nil {
@@ -174,7 +174,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if route.repo != "" {
 		exists, err := h.store.RepoExists(r.Context(), route.repo)
 		if err != nil {
-			h.internalErr(w, "check repo exists", err)
+			h.internalErr(w, r, "look up repository", err)
 			return
 		}
 		if !exists {
@@ -349,9 +349,9 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request, repo string
 	if err != nil {
 		// Headers were not flushed unless bw overflowed; log error if mid-stream.
 		if first {
-			h.internalErr(w, "list objects", err)
+			h.internalErr(w, r, "list objects", err)
 		} else {
-			h.logger.Error("list objects mid-stream error", "type", objType, "err", err)
+			h.logger.Error("listing interrupted", "repo", repo, "type", string(objType), "error", err)
 		}
 		return
 	}
@@ -383,14 +383,14 @@ func (h *Handler) listLocks(repo string, fn func(store.ListItem) error) error {
 	return nil
 }
 
-func (h *Handler) handleHeadLock(w http.ResponseWriter, _ *http.Request, repo, name string) {
+func (h *Handler) handleHeadLock(w http.ResponseWriter, r *http.Request, repo, name string) {
 	info, err := os.Stat(filepath.Join(h.store.LocksDir(repo), name))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			httpError(w, http.StatusNotFound)
 			return
 		}
-		h.internalErr(w, "stat lock", err)
+		h.internalErr(w, r, "inspect restic lock", err)
 		return
 	}
 	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
@@ -405,7 +405,7 @@ func (h *Handler) handleGetLock(w http.ResponseWriter, r *http.Request, repo, na
 			httpError(w, http.StatusNotFound)
 			return
 		}
-		h.internalErr(w, "open lock", err)
+		h.internalErr(w, r, "open restic lock", err)
 		return
 	}
 	defer func() { _ = f.Close() }()
@@ -415,7 +415,7 @@ func (h *Handler) handleGetLock(w http.ResponseWriter, r *http.Request, repo, na
 func (h *Handler) handlePostLock(w http.ResponseWriter, r *http.Request, repo, name string) {
 	locksDir := h.store.LocksDir(repo)
 	if err := os.MkdirAll(locksDir, 0o750); err != nil {
-		h.internalErr(w, "create locks dir", err)
+		h.internalErr(w, r, "create restic lock directory", err)
 		return
 	}
 	lockPath := filepath.Join(locksDir, name)
@@ -427,7 +427,7 @@ func (h *Handler) handlePostLock(w http.ResponseWriter, r *http.Request, repo, n
 	tmpPath := filepath.Join(locksDir, ".tmp-"+format.NewULID())
 	defer func() { _ = os.Remove(tmpPath) }()
 	if _, _, err := writeVerifiedTempFile(tmpPath, r.Body, name, true); err != nil {
-		h.writeUploadError(w, err)
+		h.writeUploadError(w, r, err)
 		return
 	}
 
@@ -437,16 +437,16 @@ func (h *Handler) handlePostLock(w http.ResponseWriter, r *http.Request, repo, n
 			httpError(w, http.StatusForbidden)
 			return
 		}
-		h.internalErr(w, "link lock", err)
+		h.internalErr(w, r, "store restic lock", err)
 		return
 	}
 	w.WriteHeader(http.StatusOK)
 }
 
-func (h *Handler) handleDeleteLock(w http.ResponseWriter, _ *http.Request, repo, name string) {
+func (h *Handler) handleDeleteLock(w http.ResponseWriter, r *http.Request, repo, name string) {
 	err := os.Remove(filepath.Join(h.store.LocksDir(repo), name))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		h.internalErr(w, "remove lock", err)
+		h.internalErr(w, r, "remove restic lock", err)
 		return
 	}
 	w.WriteHeader(http.StatusOK)
@@ -455,7 +455,7 @@ func (h *Handler) handleDeleteLock(w http.ResponseWriter, _ *http.Request, repo,
 func (h *Handler) handleHead(w http.ResponseWriter, r *http.Request, repo string, objType format.ObjectType, name string) {
 	rec, ok, err := h.store.LookupActiveObject(r.Context(), repo, objType, name)
 	if err != nil {
-		h.internalErr(w, "lookup object", err)
+		h.internalErr(w, r, "look up object", err)
 		return
 	}
 	if !ok {
@@ -469,7 +469,7 @@ func (h *Handler) handleHead(w http.ResponseWriter, r *http.Request, repo string
 
 func (h *Handler) handlePost(w http.ResponseWriter, r *http.Request, repo string, objType format.ObjectType, name string) {
 	if err := CheckFreeDisk(h.store.DataDir(), h.minFreeDisk); err != nil {
-		h.logger.Warn("rejecting POST due to low disk space", "err", err)
+		h.logger.Warn("upload refused", "reason", "low disk space", "repo", repo, "type", string(objType), "name", name, "error", err)
 		httpError(w, http.StatusInsufficientStorage)
 		return
 	}
@@ -509,7 +509,7 @@ func (h *Handler) handlePost(w http.ResponseWriter, r *http.Request, repo string
 	if err != nil {
 		_ = os.Remove(tmpPath)
 		releaseReserved()
-		h.writeUploadError(w, err)
+		h.writeUploadError(w, r, err)
 		return
 	}
 
@@ -518,7 +518,7 @@ func (h *Handler) handlePost(w http.ResponseWriter, r *http.Request, repo string
 	if err := os.Rename(tmpPath, stagingPath); err != nil {
 		_ = os.Remove(tmpPath)
 		releaseReserved()
-		h.internalErr(w, "rename staged file", err)
+		h.internalErr(w, r, "stage upload", err)
 		return
 	}
 
@@ -527,7 +527,7 @@ func (h *Handler) handlePost(w http.ResponseWriter, r *http.Request, repo string
 	if err != nil {
 		_ = os.Remove(stagingPath)
 		releaseReserved()
-		h.internalErr(w, "upsert staged object", err)
+		h.internalErr(w, r, "record staged object", err)
 		return
 	}
 
@@ -554,14 +554,15 @@ func (h *Handler) handlePost(w http.ResponseWriter, r *http.Request, repo string
 		}
 		if format.IsPinnedMetadata(objType) {
 			if err := linkMetaFile(stagingPath, h.store.MetaPath(repo, objType, digest)); err != nil {
-				h.logger.Warn("failed to hardlink pinned meta file", "type", objType, "name", name, "err", err)
+				h.logger.Warn("pinned object link failed", "repo", repo, "type", string(objType), "name", name, "error", err)
 			}
 		}
 		if h.flusher != nil {
 			h.flusher.MarkMetaDirty()
 			if h.flushOnSnapshot && objType == format.TypeSnapshots {
-				if err := h.flusher.FlushAndPublishBestEffort(r.Context()); err != nil {
-					h.logger.Warn("flush on snapshot failed after local commit", "name", name, "err", err)
+				// A single-writer failure is logged where it is detected.
+				if err := h.flusher.FlushAndPublishBestEffort(r.Context()); err != nil && !errors.Is(err, ErrSplitBrainFence) {
+					h.logger.Warn("flush on snapshot failed", "repo", repo, "name", name, "error", err)
 				}
 			} else {
 				h.flusher.Trigger()
@@ -577,7 +578,7 @@ func (h *Handler) handleGet(w http.ResponseWriter, r *http.Request, repo string,
 	for attempt := range maxSegmentLookupTrials {
 		rec, ok, err := h.store.LookupActiveObject(ctx, repo, objType, name)
 		if err != nil {
-			h.internalErr(w, "lookup object", err)
+			h.internalErr(w, r, "look up object", err)
 			return
 		}
 		if !ok {
@@ -634,7 +635,7 @@ func (h *Handler) handleGet(w http.ResponseWriter, r *http.Request, repo string,
 		return
 	}
 
-	h.logger.Warn("object lookup retry budget exhausted", "type", objType, "name", name)
+	h.logger.Warn("object read retries exhausted", "repo", repo, "type", string(objType), "name", name)
 	w.Header().Set("Retry-After", "1")
 	httpError(w, http.StatusServiceUnavailable)
 }
@@ -656,12 +657,12 @@ func (h *Handler) serveRemoteObject(w http.ResponseWriter, r *http.Request, rec 
 	if rec.PinnedLocal {
 		metaPath := h.store.MetaPath(rec.Repo, rec.Type, rec.SHA256)
 		if err := h.fetchRemoteToFile(rec, metaPath, false); err != nil {
-			h.writeRemoteReadError(w, "hydrate meta object", err)
+			h.writeRemoteReadError(w, r, "fetch pinned object", err)
 			return
 		}
 		f, err := os.Open(metaPath)
 		if err != nil {
-			h.internalErr(w, "open hydrated meta object", err)
+			h.internalErr(w, r, "open pinned object", err)
 			return
 		}
 		defer func() { _ = f.Close() }()
@@ -674,12 +675,12 @@ func (h *Handler) serveRemoteObject(w http.ResponseWriter, r *http.Request, rec 
 		defer h.cache.Unpin(rec.Name)
 
 		if err := h.fetchRemoteToFile(rec, h.store.CachePath(rec.Name), true); err != nil {
-			h.writeRemoteReadError(w, "cache data pack", err)
+			h.writeRemoteReadError(w, r, "cache data pack", err)
 			return
 		}
 		f, err := os.Open(h.store.CachePath(rec.Name))
 		if err != nil {
-			h.internalErr(w, "open cached data pack", err)
+			h.internalErr(w, r, "open cached data pack", err)
 			return
 		}
 		defer func() { _ = f.Close() }()
@@ -791,7 +792,7 @@ func (h *Handler) serveRemotePassThrough(w http.ResponseWriter, r *http.Request,
 		}
 		rc, err := h.dataRemote.GetRange(r.Context(), "/segments/"+rec.SegID+".seg", rec.PayloadOffset, rec.PayloadOffset+rec.Size-1)
 		if err != nil {
-			h.writeRemoteReadError(w, "remote full pass-through", fmt.Errorf("%w: %w", errRemoteRead, err))
+			h.writeRemoteReadError(w, r, "read object from data remote", fmt.Errorf("%w: %w", errRemoteRead, err))
 			return
 		}
 		defer func() { _ = rc.Close() }()
@@ -815,7 +816,7 @@ func (h *Handler) serveRemotePassThrough(w http.ResponseWriter, r *http.Request,
 
 	rc, err := h.dataRemote.GetRange(r.Context(), "/segments/"+rec.SegID+".seg", rec.PayloadOffset+start, rec.PayloadOffset+end)
 	if err != nil {
-		h.writeRemoteReadError(w, "remote range pass-through", fmt.Errorf("%w: %w", errRemoteRead, err))
+		h.writeRemoteReadError(w, r, "read object range from data remote", fmt.Errorf("%w: %w", errRemoteRead, err))
 		return
 	}
 	defer func() { _ = rc.Close() }()
@@ -878,7 +879,7 @@ func parseSingleRange(header string, size int64) (start, end int64, ok bool) {
 func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request, repo string, objType format.ObjectType, name string) {
 	res, err := h.store.DeleteObject(r.Context(), repo, objType, name, time.Now().Unix())
 	if err != nil {
-		h.internalErr(w, "delete object", err)
+		h.internalErr(w, r, "tombstone object", err)
 		return
 	}
 	if res.Outcome == store.DeleteTombstoned && h.flusher != nil {
@@ -938,30 +939,37 @@ func linkMetaFile(stagingPath, metaPath string) error {
 	return nil
 }
 
-func (h *Handler) writeUploadError(w http.ResponseWriter, err error) {
+func (h *Handler) writeUploadError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, errHashMismatch), errors.Is(err, io.ErrUnexpectedEOF):
 		httpError(w, http.StatusBadRequest)
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		httpError(w, http.StatusRequestTimeout)
 	default:
-		h.internalErr(w, "write upload", err)
+		h.internalErr(w, r, "receive upload", err)
 	}
 }
 
-func (h *Handler) writeRemoteReadError(w http.ResponseWriter, op string, err error) {
+func (h *Handler) writeRemoteReadError(w http.ResponseWriter, r *http.Request, op string, err error) {
 	if errors.Is(err, errRemoteRead) {
-		h.logger.Warn(op, "err", err)
+		h.logRequestFailure(slog.LevelWarn, r, op, http.StatusServiceUnavailable, err)
 		w.Header().Set("Retry-After", "5")
 		httpError(w, http.StatusServiceUnavailable)
 		return
 	}
-	h.internalErr(w, op, err)
+	h.internalErr(w, r, op, err)
 }
 
-func (h *Handler) internalErr(w http.ResponseWriter, op string, err error) {
-	h.logger.Error(op, "err", err)
+func (h *Handler) internalErr(w http.ResponseWriter, r *http.Request, op string, err error) {
+	h.logRequestFailure(slog.LevelError, r, op, http.StatusInternalServerError, err)
 	httpError(w, http.StatusInternalServerError)
+}
+
+// logRequestFailure records why a request was answered with a failure status;
+// the response itself carries only the status text.
+func (h *Handler) logRequestFailure(level slog.Level, r *http.Request, operation string, status int, err error) {
+	h.logger.Log(r.Context(), level, "request failed",
+		"operation", operation, "method", r.Method, "request_path", r.URL.Path, "status", status, "error", err)
 }
 
 func httpError(w http.ResponseWriter, code int) {

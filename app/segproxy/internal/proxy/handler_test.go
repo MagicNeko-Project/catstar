@@ -10,11 +10,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1265,6 +1267,7 @@ func TestHandlerReturns503OnRemoteReadOutage(t *testing.T) {
 	cm, _ := NewCacheManager(st, 64<<20, sb)
 	pins := NewReaderPins()
 	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+	var logs bytes.Buffer
 	h, err := NewHandler(HandlerConfig{
 		Store:      st,
 		DataRemote: rem,
@@ -1272,12 +1275,11 @@ func TestHandlerReturns503OnRemoteReadOutage(t *testing.T) {
 		Staging:    sb,
 		Pins:       pins,
 		Flusher:    fl,
+		Logger:     slog.New(slog.NewTextHandler(&logs, nil)),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(h)
-	defer srv.Close()
 
 	pack := bytes.Repeat([]byte("P"), 128)
 	packName := stageTestObject(t, st, sb, format.TypeData, pack)
@@ -1288,13 +1290,21 @@ func TestHandlerReturns503OnRemoteReadOutage(t *testing.T) {
 	_ = os.Remove(st.CachePath(packName))
 	rem.failGet.Store(true)
 
-	resp, err := http.Get(srv.URL + "/data/" + packName)
-	if err != nil {
-		t.Fatal(err)
+	resp := httptest.NewRecorder()
+	h.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/data/"+packName, nil))
+	if resp.Code != http.StatusServiceUnavailable || resp.Header().Get("Retry-After") == "" {
+		t.Fatalf("GET cold pack during remote outage = (%d, Retry-After=%q), want 503 with Retry-After", resp.Code, resp.Header().Get("Retry-After"))
 	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
-		t.Fatalf("GET cold pack during remote outage = (%d, Retry-After=%q), want 503 with Retry-After", resp.StatusCode, resp.Header.Get("Retry-After"))
+
+	// The response carries only the status text; the cause is one log record with the request's context.
+	logged := logs.String()
+	for _, want := range []string{"level=WARN", `msg="request failed"`, `operation="cache data pack"`, "method=GET", "request_path=/data/" + packName, "status=503", "error="} {
+		if !strings.Contains(logged, want) {
+			t.Errorf("log record does not contain %q:\n%s", want, logged)
+		}
+	}
+	if strings.Count(logged, "\n") != 1 {
+		t.Errorf("logged %d records, want exactly one:\n%s", strings.Count(logged, "\n"), logged)
 	}
 }
 

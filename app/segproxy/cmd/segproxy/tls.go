@@ -96,12 +96,12 @@ func (rc *reloadingCert) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate,
 
 	cs, err := statFileStamp(rc.certPath)
 	if err != nil {
-		rc.logger.Warn("TLS cert reload stat failed; keeping previous certificate", "path", rc.certPath, "err", err)
+		rc.logger.Warn("TLS certificate reload failed", "path", rc.certPath, "error", err)
 		return rc.cert, nil
 	}
 	ks, err := statFileStamp(rc.keyPath)
 	if err != nil {
-		rc.logger.Warn("TLS key reload stat failed; keeping previous certificate", "path", rc.keyPath, "err", err)
+		rc.logger.Warn("TLS certificate reload failed", "path", rc.keyPath, "error", err)
 		return rc.cert, nil
 	}
 	if cs == rc.certStamp && ks == rc.keyStamp {
@@ -109,12 +109,12 @@ func (rc *reloadingCert) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate,
 	}
 	pair, err := tls.LoadX509KeyPair(rc.certPath, rc.keyPath)
 	if err != nil {
-		rc.logger.Warn("TLS key pair reload failed; keeping previous certificate", "err", err)
+		rc.logger.Warn("TLS certificate reload failed", "error", err)
 		return rc.cert, nil
 	}
 	rc.cert = &pair
 	rc.certStamp = cs
 	rc.keyStamp = ks
-	rc.logger.Info("reloaded TLS certificate", "cert", rc.certPath)
+	rc.logger.Info("TLS certificate reloaded", "path", rc.certPath)
 	return rc.cert, nil
 }

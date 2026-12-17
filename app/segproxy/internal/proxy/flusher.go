@@ -100,11 +100,15 @@ func (b *outageBackoff) reset() bool {
 	return wasDegraded
 }
 
-func (b *outageBackoff) record(err error, base, maxDelay time.Duration) {
+// record notes a failure and schedules the next attempt. It reports whether
+// this failure is the first since the remote last worked, so the caller logs
+// the start of a failing period once instead of on every retry.
+func (b *outageBackoff) record(err error, base, maxDelay time.Duration) (startedFailing bool) {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrSplitBrainFence) {
-		return
+		return false
 	}
 	b.mu.Lock()
+	startedFailing = b.lastErr == "" && b.until.IsZero()
 	delay := b.next
 	if delay <= 0 {
 		delay = base
@@ -118,6 +122,7 @@ func (b *outageBackoff) record(err error, base, maxDelay time.Duration) {
 		b.next = delay * 2
 	}
 	b.mu.Unlock()
+	return startedFailing
 }
 
 func (b *outageBackoff) health(now time.Time) RemoteHealth {
@@ -347,14 +352,32 @@ func (f *Flusher) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-f.triggerCh:
-			if err := f.flushIfTriggered(ctx, false); err != nil && !errors.Is(err, context.Canceled) {
-				f.logger.Error("triggered flush failed", "err", err)
-			}
+			f.logFlushFailure(f.flushIfTriggered(ctx, false))
 		case <-ticker.C:
-			if err := f.flushIfTriggered(ctx, true); err != nil && !errors.Is(err, context.Canceled) {
-				f.logger.Error("periodic flush check failed", "err", err)
-			}
+			f.logFlushFailure(f.flushIfTriggered(ctx, true))
 		}
+	}
+}
+
+// logFlushFailure reports a failed pass of the flusher. Cancellation is
+// shutdown, and a single-writer failure is logged where it is detected. A
+// failure the flusher is already retrying with backoff is a warning; anything
+// else is not known to heal on its own.
+func (f *Flusher) logFlushFailure(err error) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrSplitBrainFence) {
+		return
+	}
+	status := f.StatusSnapshot()
+	if status.DataRemote.Failing || status.MetaRemote.Failing {
+		f.logger.Warn("flush failed", "error", err)
+		return
+	}
+	f.logger.Error("flush failed", "error", err)
+}
+
+func (f *Flusher) recordDataRemoteFailure(err error) {
+	if f.dataBackoff.record(err, f.outageBackoffBase, f.outageBackoffMax) {
+		f.logger.Warn("data remote failing", "error", err)
 	}
 }
 
@@ -382,11 +405,11 @@ func (f *Flusher) flushIfTriggeredLocked(ctx context.Context, checkIdle bool) er
 	if !f.dataBackoff.active(now) {
 		if checkIdle && !f.segmentsDirReady.Load() {
 			if err := f.EnsureSegmentsDir(ctx); err != nil {
-				f.dataBackoff.record(err, f.outageBackoffBase, f.outageBackoffMax)
+				f.recordDataRemoteFailure(err)
 				return err
 			}
 			if f.unhydratedMeta.Load() == 0 && f.dataBackoff.reset() {
-				f.logger.Info("data-remote recovered")
+				f.logger.Info("data remote recovered")
 			}
 		}
 
@@ -397,11 +420,11 @@ func (f *Flusher) flushIfTriggeredLocked(ctx context.Context, checkIdle bool) er
 				return herr
 			}
 			if remErr != nil {
-				f.dataBackoff.record(remErr, f.outageBackoffBase, f.outageBackoffMax)
+				f.recordDataRemoteFailure(remErr)
 				return remErr
 			}
 			if f.dataBackoff.reset() {
-				f.logger.Info("data-remote recovered")
+				f.logger.Info("data remote recovered")
 			}
 		}
 
@@ -473,7 +496,7 @@ func (f *Flusher) FlushAndPublish(ctx context.Context) error {
 // preventing --flush-on-snapshot from stalling restic clients during data-remote outages.
 func (f *Flusher) FlushAndPublishBestEffort(ctx context.Context) error {
 	if f.dataBackoff.active(time.Now()) {
-		f.logger.Warn("deferring snapshot flush while data-remote is in outage backoff")
+		f.logger.Warn("flush on snapshot deferred", "reason", "data remote failing")
 		return nil
 	}
 	return f.FlushAndPublish(ctx)
@@ -507,7 +530,7 @@ func (f *Flusher) CheckFence(ctx context.Context) error {
 		if _, ferr := checkRemoteMetaFence(ctx, f.store, f.metaRemote); ferr != nil {
 			if errors.Is(ferr, ErrSplitBrainFence) {
 				f.fenceErr = ferr
-				f.logger.Error("split-brain fence triggered", "err", ferr)
+				f.logger.Error("single-writer check failed", "error", ferr)
 			}
 			err = ferr
 		}
@@ -661,10 +684,10 @@ func (f *Flusher) flushBatchesLocked(ctx context.Context, forceAll bool, metadat
 		f.pressure.Store(true)
 	}
 	if firstErr != nil {
-		f.dataBackoff.record(firstErr, f.outageBackoffBase, f.outageBackoffMax)
+		f.recordDataRemoteFailure(firstErr)
 	} else if flushedAny {
 		if f.dataBackoff.reset() {
-			f.logger.Info("data-remote recovered")
+			f.logger.Info("data remote recovered")
 		}
 	}
 	return sawHighPriMeta, firstErr
@@ -675,7 +698,7 @@ func (f *Flusher) revertFailedBatch(segID string, batch []store.ObjectRecord) {
 	superseded, rerr := f.store.RevertFlushingToStaged(commitCtx, batch)
 	cancel()
 	if rerr != nil {
-		f.logger.Error("revert FLUSHING to STAGED failed", "seg_id", segID, "err", rerr)
+		f.logger.Error("flush rollback failed", "segment", segID, "error", rerr)
 		return
 	}
 	for _, sup := range superseded {
@@ -774,7 +797,7 @@ func (f *Flusher) uploadAndCommitBatchCore(ctx context.Context, batch []store.Ob
 				_ = os.Chtimes(stagingPath, now, now)
 				if err := os.Rename(stagingPath, cachePath); err != nil {
 					f.cache.Unpin(out.Name)
-					f.logger.Warn("failed to promote flushed data pack to cache", "name", out.Name, "err", err)
+					f.logger.Warn("data pack caching failed", "repo", out.Repo, "name", out.Name, "segment", segID, "error", err)
 					_ = os.Remove(stagingPath)
 					f.staging.Release(sz)
 				} else {
@@ -803,7 +826,7 @@ func (f *Flusher) uploadAndCommitBatchCore(ctx context.Context, batch []store.Ob
 	f.lastActivity = now
 	f.stateMu.Unlock()
 
-	f.logger.Info("flushed segment", "seg_id", segID, "objects", committedCount, "bytes", totalBytes)
+	f.logger.Info("segment flushed", "segment", segID, "objects", committedCount, "bytes", totalBytes)
 	return segID, hadHighPri, nil
 }
 
@@ -817,16 +840,18 @@ func segmentCreatedAtUnix(segID string) int64 {
 func (f *Flusher) publishMetaLocked(ctx context.Context, allowSameSeqOwnerMismatch bool) (retErr error) {
 	defer func() {
 		if retErr != nil {
-			f.metaBackoff.record(retErr, f.outageBackoffBase, f.outageBackoffMax)
+			if f.metaBackoff.record(retErr, f.outageBackoffBase, f.outageBackoffMax) {
+				f.logger.Warn("catalog remote failing", "error", retErr)
+			}
 		} else if f.metaBackoff.reset() {
-			f.logger.Info("meta-remote recovered")
+			f.logger.Info("catalog remote recovered")
 		}
 	}()
 	fc, err := checkRemoteMetaFenceWithOpts(ctx, f.store, f.metaRemote, allowSameSeqOwnerMismatch)
 	if err != nil {
 		if errors.Is(err, ErrSplitBrainFence) {
 			f.fenceErr = err
-			f.logger.Error("split-brain fence triggered", "err", err)
+			f.logger.Error("single-writer check failed", "error", err)
 		}
 		return err
 	}
@@ -886,7 +911,7 @@ func (f *Flusher) publishMetaLocked(ctx context.Context, allowSameSeqOwnerMismat
 	}
 	if hdr.WriterID != fc.writerID || hdr.MetaSeq != newSeq {
 		f.fenceErr = fmt.Errorf("%w: catalog backup %s read back as writer %s sequence %d, published as writer %s sequence %d", ErrSplitBrainFence, remoteFilename, hdr.WriterID, hdr.MetaSeq, fc.writerID, newSeq)
-		f.logger.Error("split-brain fence triggered on meta publish read-back", "err", f.fenceErr)
+		f.logger.Error("single-writer check failed", "error", f.fenceErr)
 		return f.fenceErr
 	}
 
@@ -905,9 +930,9 @@ func (f *Flusher) publishMetaLocked(ctx context.Context, allowSameSeqOwnerMismat
 	f.pruneOldRemoteMeta(commitCtx, fc.parsedMeta, newSeq, remoteFilename)
 
 	if err := f.store.CheckpointWAL(commitCtx); err != nil {
-		f.logger.Warn("wal_checkpoint after meta publish failed", "err", err)
+		f.logger.Warn("catalog checkpoint failed", "error", err)
 	}
-	f.logger.Info("published metadata snapshot", "seq", newSeq, "file", remoteFilename, "bytes", info.Size())
+	f.logger.Info("catalog backup published", "catalog_backup_sequence", newSeq, "file", remoteFilename, "bytes", info.Size())
 	return nil
 }
 
@@ -919,7 +944,7 @@ func (f *Flusher) pruneOldRemoteMeta(ctx context.Context, existing []MetaSnapsho
 		if e.Seq == newSeq {
 			if e.Name != newFilename {
 				if err := f.metaRemote.Delete(ctx, "/meta/"+e.Name); err != nil {
-					f.logger.Warn("failed to delete duplicate meta snapshot", "file", e.Name, "err", err)
+					f.logger.Warn("duplicate catalog backup removal failed", "file", e.Name, "error", err)
 				}
 			}
 			continue
@@ -939,7 +964,7 @@ func (f *Flusher) pruneOldRemoteMeta(ctx context.Context, existing []MetaSnapsho
 	for _, e := range existing {
 		if e.Seq < minKeepSeq {
 			if err := f.metaRemote.Delete(ctx, "/meta/"+e.Name); err != nil {
-				f.logger.Warn("failed to prune old meta snapshot", "file", e.Name, "err", err)
+				f.logger.Warn("old catalog backup removal failed", "file", e.Name, "error", err)
 			}
 		}
 	}

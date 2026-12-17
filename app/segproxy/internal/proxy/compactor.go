@@ -183,11 +183,12 @@ func (c *Compactor) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := c.CompactOnce(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			// A single-writer failure is logged where it is detected and stops the daemon.
+			if err := c.CompactOnce(ctx); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, ErrSplitBrainFence) {
 				if errors.Is(err, ErrInsufficientDisk) {
-					c.logger.Warn("periodic compaction skipped due to low disk headroom", "err", err)
+					c.logger.Warn("compaction skipped", "reason", "low disk space", "error", err)
 				} else {
-					c.logger.Error("periodic compaction failed", "err", err)
+					c.logger.Error("compaction failed", "error", err)
 				}
 			}
 		}
@@ -302,7 +303,7 @@ func (c *Compactor) CompactOnceReport(ctx context.Context) (CompactReport, error
 
 	skipped, err := c.store.CountCompactSkipped(ctx, minSegCreatedAt, graceCutoff, c.compactThreshold, drainNow)
 	if err != nil {
-		c.logger.Warn("count skipped compaction segments failed", "err", err)
+		c.logger.Warn("compaction skip count failed", "error", err)
 	} else {
 		report.SkippedMinSegmentAge = skipped.MinSegmentAge
 		report.SkippedTombstoneGrace = skipped.TombstoneGrace
@@ -310,18 +311,21 @@ func (c *Compactor) CompactOnceReport(ctx context.Context) (CompactReport, error
 	}
 
 	c.logger.Info(
-		"compaction sweep complete",
-		"read_mode", c.readMode,
-		"candidates", report.CandidatesFound,
-		"repacked", report.SegmentsRepacked,
+		"compaction finished",
+		"read_mode", string(c.readMode),
+		"segments_eligible", report.CandidatesFound,
+		"segments_compacted", report.SegmentsRepacked,
+		"segments_written", report.NewSegments,
+		"objects_purged", report.TombstonesPurged,
+		"draining_segments_removed", report.DrainingDeleted,
+		"orphan_segments_removed", report.OrphansDeleted,
+		"segments_skipped_min_segment_age", report.SkippedMinSegmentAge,
+		"segments_skipped_tombstone_grace", report.SkippedTombstoneGrace,
+		"draining_segments_skipped_drain_delay", report.SkippedDrainDelay,
+		"draining_segments_skipped_in_use", report.SkippedPinnedDraining,
+		"orphan_segments_skipped_min_age", report.SkippedOrphanMinAge,
 		"range_requests", repackStats.rangeRequests,
 		"bytes_downloaded", repackStats.bytesDownloaded,
-		"draining_deleted", report.DrainingDeleted,
-		"orphans_deleted", report.OrphansDeleted,
-		"skipped_min_age", report.SkippedMinSegmentAge,
-		"skipped_tombstone_grace", report.SkippedTombstoneGrace,
-		"skipped_drain_delay", report.SkippedDrainDelay,
-		"skipped_orphan_age", report.SkippedOrphanMinAge,
 	)
 	return report, nil
 }
@@ -592,7 +596,7 @@ func (c *Compactor) deleteReadyDrainingSegments(ctx context.Context, nowUnix int
 		}
 		if err := c.dataRemote.Delete(ctx, "/segments/"+segID+".seg"); err != nil {
 			c.pins.UnmarkDeleting(segID)
-			c.logger.Warn("failed to delete draining segment", "seg_id", segID, "err", err)
+			c.logger.Warn("draining segment removal failed", "segment", segID, "error", err)
 			continue
 		}
 		commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postUploadCommitGrace)
@@ -604,7 +608,7 @@ func (c *Compactor) deleteReadyDrainingSegments(ctx context.Context, nowUnix int
 		}
 		c.flusher.MarkMetaDirty()
 		deleted++
-		c.logger.Info("deleted drained segment", "seg_id", segID)
+		c.logger.Info("draining segment removed", "segment", segID)
 	}
 	return deleted, pinnedSkipped, nil
 }
@@ -639,11 +643,11 @@ func (c *Compactor) sweepOrphanSegments(ctx context.Context, now time.Time) (del
 			continue
 		}
 		if err := c.dataRemote.Delete(ctx, "/segments/"+ent.Name); err != nil {
-			c.logger.Warn("failed to delete orphan segment", "file", ent.Name, "err", err)
+			c.logger.Warn("orphan segment removal failed", "file", ent.Name, "error", err)
 			continue
 		}
 		deleted++
-		c.logger.Info("deleted crash-orphan segment", "file", ent.Name)
+		c.logger.Info("orphan segment removed", "file", ent.Name)
 	}
 	return deleted, skippedAge, nil
 }

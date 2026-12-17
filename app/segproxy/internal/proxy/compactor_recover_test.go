@@ -1907,7 +1907,7 @@ func TestRawRecoveryAndFallbackWarnOnDeletedSnapshots(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Export(FromSegments) failed: %v", err)
 	}
-	if !strings.Contains(expLogs.String(), "previously deleted snapshots") {
+	if !strings.Contains(expLogs.String(), "tombstones unavailable") || !strings.Contains(expLogs.String(), "deleted objects reappear") {
 		t.Fatalf("Export(FromSegments) logs = %q, want deletion resurrection warning", expLogs.String())
 	}
 
@@ -1922,7 +1922,7 @@ func TestRawRecoveryAndFallbackWarnOnDeletedSnapshots(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("RebuildFromSegments failed: %v", err)
 	}
-	if !strings.Contains(rebuildLogs.String(), "previously deleted snapshots") {
+	if !strings.Contains(rebuildLogs.String(), "tombstones unavailable") || !strings.Contains(rebuildLogs.String(), "deleted objects reappear") {
 		t.Fatalf("RebuildFromSegments logs = %q, want deletion resurrection warning", rebuildLogs.String())
 	}
 
@@ -1944,7 +1944,7 @@ func TestRawRecoveryAndFallbackWarnOnDeletedSnapshots(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Bootstrap fallback failed: %v", err)
 	}
-	if !strings.Contains(bootLogs.String(), "fell back to an older metadata snapshot") {
+	if !strings.Contains(bootLogs.String(), "older catalog backup used") {
 		t.Fatalf("Bootstrap fallback logs = %q, want fallback warning", bootLogs.String())
 	}
 }

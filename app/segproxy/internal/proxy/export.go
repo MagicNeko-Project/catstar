@@ -446,7 +446,7 @@ func exportFromRemoteMeta(
 				continue
 			}
 			if exists {
-				logger.Warn("overwriting corrupt or truncated existing export file", "path", dstPath)
+				logger.Warn("corrupt export file found", "path", dstPath)
 			}
 			needed = append(needed, rec)
 		}
@@ -550,7 +550,7 @@ func exportFromLocalDataDir(
 				continue
 			}
 			if exists {
-				logger.Warn("overwriting corrupt or truncated existing export file", "path", dstPath)
+				logger.Warn("corrupt export file found", "path", dstPath)
 			}
 		}
 		if copied, err := tryCopyVerifiedLocalObject(st, rec, dstPath); err != nil {
@@ -652,7 +652,7 @@ func exportObjectsFromSegments(
 		if err != nil {
 			return err
 		}
-		logger.Debug("exported objects from segment", "seg_id", segID, "range_requests", stats.RangeRequests)
+		logger.Debug("segment exported", "segment", segID, "range_requests", stats.RangeRequests)
 	}
 	return nil
 }
@@ -666,7 +666,7 @@ func exportFromRawSegments(
 	dataRemote remote.RemoteStore,
 	logger *slog.Logger,
 ) (ExportReport, error) {
-	logger.Warn("exporting from raw segments cannot observe metadata tombstones; previously deleted snapshots and objects in uncompacted segments may reappear")
+	logger.Warn("tombstones unavailable", "reason", "an export from segments reads no catalog backup, so deleted objects reappear")
 	segIDs, err := ListSegmentIDs(ctx, dataRemote, logger)
 	if err != nil {
 		return ExportReport{}, err
@@ -728,7 +728,7 @@ func exportFromRawSegments(
 		}
 		report.RemoteSegments++
 		if scanStats.Warning != nil {
-			logger.Warn("raw segment export ended with warning", "seg_id", segID, "err", scanStats.Warning)
+			logger.Warn("segment partly read", "segment", segID, "error", scanStats.Warning)
 			report.Warnings++
 		}
 	}

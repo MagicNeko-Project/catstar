@@ -72,7 +72,7 @@ func StartupRecoverLocalAndFence(
 		return fmt.Errorf("return an interrupted flush to staging: %w", err)
 	}
 	if reverted > 0 {
-		logger.Info("reverted interrupted FLUSHING objects to STAGED", "count", reverted)
+		logger.Info("interrupted flush returned to staging", "objects", reverted)
 	}
 
 	if err := reconcileOrphanStagingFiles(ctx, st, cacheMgr, logger); err != nil {
@@ -86,6 +86,9 @@ func StartupRecoverLocalAndFence(
 	staging.SetUsed(stagedBytes)
 
 	if _, err := checkRemoteMetaFence(ctx, st, metaRemote); err != nil {
+		if errors.Is(err, ErrSplitBrainFence) {
+			logger.Error("single-writer check failed", "error", err)
+		}
 		return err
 	}
 
@@ -181,8 +184,8 @@ func reconcileOrphanStagingFiles(ctx context.Context, st *store.Store, cacheMgr 
 				}
 			}
 		}
-		logger.Debug("removing unreferenced staging file", "file", name)
 		_ = os.Remove(stagingPath)
+		logger.Debug("unreferenced staging file removed", "path", stagingPath)
 	}
 	return nil
 }
@@ -449,7 +452,7 @@ func restoreLatestMetaSnapshot(
 			if ctx.Err() != nil {
 				return restoredMetaSnapshot{}, ctx.Err()
 			}
-			logger.Warn("failed to download meta snapshot candidate", "file", cand.Name, "err", err)
+			logger.Warn("catalog backup download failed", "file", cand.Name, "error", err)
 			continue
 		}
 		_, err := store.ImportSnapshot(ctx, tmpMeta, cand.Name, destDBPath, metaKey)
@@ -461,13 +464,13 @@ func restoreLatestMetaSnapshot(
 			if errors.Is(err, store.ErrKeyRequired) || errors.Is(err, store.ErrUnencryptedSnapshot) {
 				return restoredMetaSnapshot{}, fmt.Errorf("%s: %w", cand.Name, err)
 			}
-			logger.Warn("corrupt or unreadable meta snapshot; falling back", "file", cand.Name, "err", err)
+			logger.Warn("catalog backup unreadable", "file", cand.Name, "error", err)
 			res.BadNames = append(res.BadNames, cand.Name)
 			continue
 		}
-		logger.Info("restored meta.db from snapshot", "file", cand.Name, "seq", cand.Seq)
+		logger.Info("catalog backup loaded", "file", cand.Name, "catalog_backup_sequence", cand.Seq)
 		if len(res.BadNames) > 0 {
-			logger.Warn("fell back to an older metadata snapshot; deletions recorded only in corrupt trailing snapshot(s) may reappear", "corrupt_snapshots", res.BadNames)
+			logger.Warn("older catalog backup used", "reason", "newer catalog backups are unreadable, so objects deleted after this one reappear", "unreadable_files", strings.Join(res.BadNames, ","))
 		}
 		return res, nil
 	}
@@ -539,8 +542,7 @@ func HydrateMissingPinnedMetaBestEffort(
 				firstRemoteErr = ctx.Err()
 			}
 			remaining := len(missingRemote) - hydrated
-			logger.Warn("deferred pinned metadata hydration after data-remote probe deadline",
-				"remaining", remaining, "err", ctx.Err())
+			logger.Warn("pinned object fetch deferred", "pinned_objects_missing", remaining, "error", ctx.Err())
 			return remaining, firstRemoteErr, nil
 		}
 
@@ -558,7 +560,7 @@ func HydrateMissingPinnedMetaBestEffort(
 				return err
 			}
 			hydrated++
-			logger.Debug("hydrated pinned metadata object", "type", rec.Type, "name", rec.Name)
+			logger.Debug("pinned object fetched", "repo", rec.Repo, "type", string(rec.Type), "name", rec.Name)
 			return nil
 		})
 		if ferr != nil {
@@ -570,8 +572,7 @@ func HydrateMissingPinnedMetaBestEffort(
 					firstRemoteErr = ferr
 				}
 				remaining := len(missingRemote) - hydrated
-				logger.Warn("deferred pinned metadata hydration during data-remote outage",
-					"remaining", remaining, "err", ferr)
+				logger.Warn("pinned object fetch deferred", "segment", segID, "pinned_objects_missing", remaining, "error", ferr)
 				return remaining, firstRemoteErr, nil
 			}
 			return unhydrated, firstRemoteErr, fmt.Errorf("fetch pinned objects from segment %s: %w", segID, ferr)
@@ -699,7 +700,7 @@ func Bootstrap(ctx context.Context, cfg BootstrapConfig) (BootstrapReport, error
 	if purged, err := st.PurgeUnuploadedOnBootstrap(ctx); err != nil {
 		return BootstrapReport{}, fmt.Errorf("drop staged objects that were never flushed: %w", err)
 	} else if purged > 0 {
-		logger.Info("purged un-uploaded staged rows from restored snapshot", "count", purged)
+		logger.Warn("unflushed objects dropped", "objects", purged)
 	}
 
 	// Replay any tail .seg files not yet indexed in the restored snapshot.
@@ -830,9 +831,7 @@ func replayTailSegments(ctx context.Context, st *store.Store, dataRemote remote.
 			return err
 		}
 		if warn != nil {
-			logger.Warn("tail segment scan ended with warning", "seg_id", segID, "err", warn)
-		} else {
-			logger.Info("replayed post-snapshot tail segment", "seg_id", segID)
+			logger.Warn("segment partly read", "segment", segID, "error", warn)
 		}
 	}
 	return nil
@@ -854,7 +853,7 @@ func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) (BootstrapRep
 	if logger == nil {
 		logger = slog.Default()
 	}
-	logger.Warn("rebuilding from raw segments cannot observe metadata tombstones; previously deleted snapshots and objects in uncompacted segments may reappear")
+	logger.Warn("tombstones unavailable", "reason", "a rebuild from segments reads no catalog backup, so deleted objects reappear")
 
 	lock, err := store.AcquireLock(cfg.DataDir)
 	if err != nil {
@@ -901,7 +900,7 @@ func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) (BootstrapRep
 			return BootstrapReport{}, err
 		}
 		if warn != nil {
-			logger.Warn("segment scan ended with warning", "seg_id", segID, "err", warn)
+			logger.Warn("segment partly read", "segment", segID, "error", warn)
 		}
 	}
 
@@ -977,7 +976,7 @@ func scanAndApplySegment(ctx context.Context, st *store.Store, dataRemote remote
 		if err := st.ApplyRecoveredSegment(ctx, segID, scanStats.ValidBytes, ts.Unix(), items); err != nil {
 			return nil, fmt.Errorf("record segment %s in the catalog: %w", segID, err)
 		}
-		logger.Info("recovered segment records", "seg_id", segID, "objects", len(items), "bytes", scanStats.ValidBytes)
+		logger.Info("segment added", "segment", segID, "objects", len(items), "bytes", scanStats.ValidBytes)
 	}
 	return scanStats.Warning, nil
 }

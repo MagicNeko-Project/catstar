@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"path"
 	"sort"
@@ -1323,5 +1324,70 @@ func TestFlusherIdleDataRemoteRecoveryClearsDegradedStatus(t *testing.T) {
 	got := fl.StatusSnapshot()
 	if got.Degraded || got.DataRemote.Failing || !got.SegmentsDirReady {
 		t.Fatalf("StatusSnapshot after idle recovery = %+v, want healthy", got)
+	}
+}
+
+func TestFlusherLogsTheStartAndEndOfADataRemoteFailureOnce(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := &trackingEnsureRemote{fullMemRemote: newFullMemRemote()}
+	rem.failEnsure.Store(true)
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+	var logs bytes.Buffer
+	fl, err := NewFlusher(FlusherConfig{
+		Store:             st,
+		DataRemote:        rem,
+		Cache:             cm,
+		Staging:           sb,
+		OutageBackoffBase: 5 * time.Second,
+		OutageBackoffMax:  10 * time.Second,
+		SegmentsDirReady:  false,
+		Logger:            slog.New(slog.NewTextHandler(&logs, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expireDataBackoff := func() {
+		fl.dataBackoff.mu.Lock()
+		fl.dataBackoff.until = time.Time{}
+		fl.dataBackoff.mu.Unlock()
+	}
+
+	for attempt := range 3 {
+		expireDataBackoff()
+		if err := fl.flushIfTriggered(ctx, true); err == nil {
+			t.Fatalf("attempt %d succeeded while the data remote is down", attempt)
+		}
+	}
+	if got := strings.Count(logs.String(), `level=WARN msg="data remote failing"`); got != 1 {
+		t.Fatalf("logged %d \"data remote failing\" records over three failed attempts, want 1:\n%s", got, logs.String())
+	}
+
+	rem.failEnsure.Store(false)
+	for range 2 {
+		expireDataBackoff()
+		if err := fl.flushIfTriggered(ctx, true); err != nil {
+			t.Fatalf("attempt after the data remote came back failed: %v", err)
+		}
+	}
+	if got := strings.Count(logs.String(), `level=INFO msg="data remote recovered"`); got != 1 {
+		t.Fatalf("logged %d \"data remote recovered\" records, want 1:\n%s", got, logs.String())
+	}
+
+	// A second failing period is announced again.
+	rem.failEnsure.Store(true)
+	fl.InvalidateSegmentsDir()
+	expireDataBackoff()
+	if err := fl.flushIfTriggered(ctx, true); err == nil {
+		t.Fatal("attempt succeeded while the data remote is down again")
+	}
+	if got := strings.Count(logs.String(), `level=WARN msg="data remote failing"`); got != 2 {
+		t.Fatalf("logged %d \"data remote failing\" records over two failing periods, want 2:\n%s", got, logs.String())
 	}
 }
