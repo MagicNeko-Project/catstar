@@ -1592,12 +1592,38 @@ class TestPreflightAndCli(GitEditTestCase):
         self.assertNotEqual(code_s, 0)
         shallow.unlink()
 
-        # refs/replace
+        # refs/replace (both replaced key and replacement target are rejected)
         self._run_git(self.repo, ["replace", c2, c1])
         code_r, _, _ = self._run_main(
             ["-C", str(self.repo), "--author-name", "X", "-c", c2]
         )
         self.assertNotEqual(code_r, 0)
+        self._run_git(self.repo, ["replace", "-d", c2])
+
+        self._run_git(self.repo, ["replace", c1, c2])
+        before_target_objs = self._loose_objects(self.repo)
+        code_rt, _, _ = self._run_main(
+            ["-C", str(self.repo), "--author-name", "X", "-c", c2]
+        )
+        self.assertNotEqual(code_rt, 0)
+        self.assertEqual(self._loose_objects(self.repo), before_target_objs)
+        self._run_git(self.repo, ["replace", "-d", c1])
+
+        # Unrelated replace ref does not block editing c2
+        c0_tree = self._rev_parse(self.repo, f"{c1}^{{tree}}")
+        unrelated = self._hash_commit(
+            self.repo,
+            (
+                f"tree {c0_tree}\n"
+                "author U <u@example.com> 1700000000 +0000\n"
+                "committer U <u@example.com> 1700000000 +0000\n\nUnrelated\n"
+            ).encode(),
+        )
+        self._run_git(self.repo, ["replace", c1, unrelated])
+        code_ru, _, err_ru = self._run_main(
+            ["-C", str(self.repo), "--author-name", "Unrelated OK", "-c", c2]
+        )
+        self.assertEqual(code_ru, 0, msg=err_ru)
 
     def test_selector_and_validation_rejections(self) -> None:
         c1 = self._commit_file(self.repo, "a.txt", "a\n", "First\n")
@@ -2589,9 +2615,47 @@ class TestFsckGpgAndCliHardening(GitEditTestCase):
                 ).encode("ascii")
             )
 
-        # Reject ASCII-incompatible encodings (UTF-16, UTF-32, UTF-7)
+        huge_digits = "9" * 5000
+        with self.assertRaises(GitEditError):
+            parse_git_timestamp(f"{huge_digits} +0000")
+        with self.assertRaises(GitEditError):
+            parse_git_timestamp(f"{'0' * 5000} +0000")
+        with self.assertRaises(GitEditError):
+            parse_commit(
+                (
+                    f"tree {'a' * 40}\n"
+                    f"author A <a@example.com> {huge_digits} +0000\n"
+                    "committer B <b@example.com> 0 +0000\n\nmsg\n"
+                ).encode("ascii")
+            )
+        code_huge, _, err_huge = self._run_main(
+            ["-C", str(self.repo), "--author-date", f"{huge_digits} +0000", "-c", c1]
+        )
+        self.assertEqual(code_huge, 1)
+        self.assertIn("Error:", err_huge)
+
+        # Reject ASCII-incompatible, non-identity, and pseudo-codecs
         tree = self._rev_parse(self.repo, f"{c1}^{{tree}}")
-        for bad_enc in ("UTF-16", "UTF-16LE", "UTF-32", "UTF-7"):
+        for bad_enc in (
+            "UTF-16",
+            "UTF-16LE",
+            "UTF-32",
+            "UTF-7",
+            "utf-8-sig",
+            "cp037",
+            "cp500",
+            "cp864",
+            "idna",
+            "punycode",
+            "undefined",
+            "raw_unicode_escape",
+            "hz",
+            "iso2022_jp",
+            "iso2022_jp_2",
+            "iso2022_kr",
+            "shift_jis_2004",
+            "rot_13",
+        ):
             enc_oid = self._hash_commit(
                 self.repo,
                 (
@@ -2609,6 +2673,25 @@ class TestFsckGpgAndCliHardening(GitEditTestCase):
                 ["-C", str(self.repo), "--author-name", "New A", "-c", enc_oid]
             )
             self.assertNotEqual(code_enc, 0, msg=f"Should reject {bad_enc}")
+
+        for good_enc in ("cp1252", "shift_jis", "gb18030"):
+            enc_oid = self._hash_commit(
+                self.repo,
+                (
+                    f"tree {tree}\n"
+                    f"parent {c1}\n"
+                    "author A <a@example.com> 1700000100 +0000\n"
+                    "committer B <b@example.com> 1700000100 +0000\n"
+                    f"encoding {good_enc}\n"
+                    "\n"
+                    "Message\n"
+                ).encode("ascii"),
+            )
+            self._run_git(self.repo, ["update-ref", "refs/heads/main", enc_oid])
+            code_ok, _, err_ok = self._run_main(
+                ["-C", str(self.repo), "--author-name", "New A", "-c", enc_oid]
+            )
+            self.assertEqual(code_ok, 0, msg=f"Should accept {good_enc}: {err_ok}")
 
     def test_gpg_tag_armor_prose_quoting_and_chained_mergetag(self) -> None:
         base = self._commit_file(self.repo, "a.txt", "a\n", "Base\n")
@@ -3328,3 +3411,134 @@ class TestMultiMetadataCombos(GitEditTestCase):
             self.assertNotEqual(code, 0, msg=f"Should reject combo: {args}")
             self.assertEqual(self._rev_parse(self.repo, "HEAD"), c2)
             self.assertEqual(self._loose_objects(self.repo), objs_before)
+
+    def test_custom_symbolic_head_rejected(self) -> None:
+        c1 = self._commit_file(self.repo, "a.txt", "a\n", "Init\n")
+        self._run_git(self.repo, ["update-ref", "refs/custom/current", c1])
+        self._run_git(self.repo, ["symbolic-ref", "HEAD", "refs/custom/current"])
+        before_objs = self._loose_objects(self.repo)
+        code, _, err = self._run_main(
+            ["-C", str(self.repo), "--author-name", "Blocked", "-c", "HEAD"]
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("refs/custom/current", err)
+        self.assertEqual(self._rev_parse(self.repo, "main"), c1)
+        self.assertEqual(self._rev_parse(self.repo, "refs/custom/current"), c1)
+        self.assertEqual(self._loose_objects(self.repo), before_objs)
+
+        # Restore main HEAD and verify linked worktree with custom HEAD is rejected too
+        self._run_git(self.repo, ["symbolic-ref", "HEAD", "refs/heads/main"])
+        wt = self.root / "wt_custom"
+        self._run_git(self.repo, ["worktree", "add", "--detach", str(wt), c1])
+        self._run_git(wt, ["symbolic-ref", "HEAD", "refs/custom/current"])
+        code_wt, _, err_wt = self._run_main(
+            ["-C", str(self.repo), "--author-name", "Blocked", "-c", c1]
+        )
+        self.assertEqual(code_wt, 1)
+        self.assertIn("refs/custom/current", err_wt)
+
+    def test_editor_window_mutations_abort_without_writes(self) -> None:
+        c1 = self._commit_file(self.repo, "a.txt", "a\n", "Init\n")
+        git_dir = self._git_dir(self.repo)
+
+        scenarios = [
+            (
+                "late_branch",
+                f"subprocess.run(['git', '-C', {str(self.repo)!r}, 'branch', 'late', 'HEAD'], check=True)\n",
+                lambda: self._run_git(self.repo, ["branch", "-D", "late"]),
+            ),
+            (
+                "custom_head",
+                (
+                    f"subprocess.run(['git', '-C', {str(self.repo)!r}, 'update-ref', 'refs/custom/ed', 'HEAD'], check=True)\n"
+                    f"subprocess.run(['git', '-C', {str(self.repo)!r}, 'symbolic-ref', 'HEAD', 'refs/custom/ed'], check=True)\n"
+                ),
+                lambda: (
+                    self._run_git(
+                        self.repo, ["symbolic-ref", "HEAD", "refs/heads/main"]
+                    ),
+                    self._run_git(self.repo, ["update-ref", "-d", "refs/custom/ed"]),
+                ),
+            ),
+            (
+                "merge_head",
+                f"Path({str(git_dir / 'MERGE_HEAD')!r}).write_text({(c1 + chr(10))!r})\n",
+                lambda: (git_dir / "MERGE_HEAD").unlink(),
+            ),
+            (
+                "dirty_tracked",
+                f"Path({str(self.repo / 'a.txt')!r}).write_text('dirty\\n')\n",
+                lambda: (self.repo / "a.txt").write_text("a\n"),
+            ),
+        ]
+        for label, mutation, cleanup in scenarios:
+            editor = self._make_editor_script(
+                f"ed_{label}.py",
+                (
+                    "import subprocess, sys\n"
+                    "from pathlib import Path\n"
+                    f"{mutation}"
+                    "Path(sys.argv[1]).write_text('Edited\\n', encoding='utf-8')\n"
+                ),
+            )
+            before_objs = self._loose_objects(self.repo)
+            try:
+                code, _, _ = self._run_main(
+                    ["-C", str(self.repo), "-e", "-c", c1],
+                    env={"GIT_EDITOR": str(editor)},
+                )
+                self.assertEqual(code, 1, msg=f"Scenario {label} should abort")
+                self.assertEqual(self._rev_parse(self.repo, "refs/heads/main"), c1)
+                self.assertEqual(self._loose_objects(self.repo), before_objs)
+            finally:
+                cleanup()
+
+    def test_batched_hash_object_writes_once_per_object_type(self) -> None:
+        c1 = self._commit_file(self.repo, "a.txt", "a\n", "One\n")
+        c2 = self._commit_file(self.repo, "b.txt", "b\n", "Two\n")
+        tree = self._rev_parse(self.repo, f"{c2}^{{tree}}")
+        bodyless = self._hash_commit(
+            self.repo,
+            (
+                f"tree {tree}\nparent {c2}\n"
+                "author A <a@example.com> 1700000200 +0000\n"
+                "committer B <b@example.com> 1700000200 +0000\n"
+            ).encode("ascii"),
+        )
+        self._run_git(self.repo, ["update-ref", "refs/heads/main", bodyless])
+        self._run_git(self.repo, ["tag", "-a", "v-batch", "-m", "Tag", bodyless])
+        self._run_git(self.repo, ["notes", "add", "-m", "note", c1])
+
+        weird_tmp = self.root / 'weird "tmp" dir'
+        weird_tmp.mkdir()
+        real_run = subprocess.run
+        hash_calls: list[list[str]] = []
+
+        def spy_run(cmd: object, *args: object, **kwargs: object) -> object:
+            if isinstance(cmd, list) and "hash-object" in cmd:
+                hash_calls.append(cmd)
+            return real_run(cmd, *args, **kwargs)  # type: ignore[call-overload]
+
+        with (
+            patch("scripts.git_edit.subprocess.run", side_effect=spy_run),
+            patch("tempfile.tempdir", None),
+        ):
+            code, _, err = self._run_main(
+                [
+                    "-C",
+                    str(self.repo),
+                    "--author-name",
+                    "Batched Author",
+                    "-c",
+                    c1,
+                    "--rewrite-tags",
+                    "--rewrite-notes",
+                ],
+                env={"TMPDIR": str(weird_tmp)},
+            )
+        self.assertEqual(code, 0, msg=err)
+        self.assertEqual(len(hash_calls), 3)
+        self.assertTrue(
+            all(any(str(weird_tmp) in arg for arg in cmd) for cmd in hash_calls)
+        )
+        self._assert_fsck(self.repo)

@@ -384,6 +384,17 @@ def parse_timezone_offset(tz: str) -> bytes:
     return f"{sign}{hh:02d}{mm:02d}".encode("ascii")
 
 
+def _parse_git_epoch(digits: str, label: str, context: str | None = None) -> int:
+    try:
+        epoch = int(digits)
+    except ValueError as exc:
+        raise GitEditError(f"{label} exceeds integer digit limit.") from exc
+    if epoch > MAX_GIT_EPOCH:
+        detail = context if context is not None else str(epoch)
+        raise GitEditError(f"{label} exceeds 64-bit signed maximum: {detail}")
+    return epoch
+
+
 def parse_git_timestamp(value: str) -> tuple[int, bytes]:
     """Parses ISO-8601 (with explicit tz) or raw Git timestamp into (epoch, tz)."""
     iso_match = ISO_DATETIME_PATTERN.fullmatch(value)
@@ -416,14 +427,8 @@ def parse_git_timestamp(value: str) -> tuple[int, bytes]:
 
     raw_match = RAW_TIMESTAMP_PATTERN.fullmatch(value)
     if raw_match is not None:
-        epoch = int(raw_match.group(1))
+        epoch = _parse_git_epoch(raw_match.group(1), "Timestamp epoch", repr(value))
         tz_bytes = parse_timezone_offset(raw_match.group(2))
-        if epoch < 0:
-            raise GitEditError(f"Timestamp epoch must be non-negative: {value!r}")
-        if epoch > MAX_GIT_EPOCH:
-            raise GitEditError(
-                f"Timestamp epoch exceeds 64-bit signed maximum: {value!r}"
-            )
         return epoch, tz_bytes
 
     raise GitEditError(
@@ -463,11 +468,7 @@ def _parse_person_ident(raw: bytes) -> PersonIdent:
     epoch_bytes, tz_bytes = parts
     if not epoch_bytes.isdigit():
         raise GitEditError("Malformed person identity epoch.")
-    epoch = int(epoch_bytes.decode("ascii"))
-    if epoch > MAX_GIT_EPOCH:
-        raise GitEditError(
-            f"Person identity epoch exceeds 64-bit signed maximum: {epoch}"
-        )
+    epoch = _parse_git_epoch(epoch_bytes.decode("ascii"), "Person identity epoch")
     try:
         tz_str = tz_bytes.decode("ascii")
     except UnicodeDecodeError as exc:
@@ -722,17 +723,21 @@ def _commit_encoding(commit: RawCommit) -> str:
         codec_info = codecs.lookup(charset)
     except LookupError as exc:
         raise GitEditError(f"Unknown commit encoding: {charset!r}") from exc
-    if codec_info.name.lower().startswith(("utf-16", "utf-32", "utf-7")):
+    if codec_info.name.startswith("iso2022"):
         raise GitEditError(
             f"ASCII-incompatible commit encoding is not supported: {charset!r}"
         )
+    probe_bytes = bytes(range(1, 0x80)) + b"\\u0041\x1b$B\x1b$@\x1b(J"
+    probe_text = probe_bytes.decode("ascii")
     try:
-        probe = b"abc+-\n"
-        if probe.decode(charset).encode(charset) != probe:
+        if (
+            probe_bytes.decode(charset) != probe_text
+            or probe_text.encode(charset) != probe_bytes
+        ):
             raise GitEditError(
                 f"ASCII-incompatible commit encoding is not supported: {charset!r}"
             )
-    except (UnicodeDecodeError, UnicodeEncodeError, LookupError) as exc:
+    except (UnicodeError, LookupError) as exc:
         raise GitEditError(
             f"ASCII-incompatible commit encoding is not supported: {charset!r}"
         ) from exc
@@ -744,7 +749,7 @@ def _encode_for_commit(text: str, charset: str, field_label: str) -> bytes:
         raise GitEditError(f"{field_label} must not contain NUL bytes.")
     try:
         encoded = text.encode(charset)
-    except (UnicodeEncodeError, LookupError) as exc:
+    except (UnicodeError, LookupError) as exc:
         raise GitEditError(
             f"Cannot encode {field_label} using commit encoding {charset!r}: {exc}"
         ) from exc
@@ -758,7 +763,7 @@ def _encode_for_commit(text: str, charset: str, field_label: str) -> bytes:
 def _decode_for_commit(raw: bytes, charset: str, field_label: str) -> str:
     try:
         return raw.decode(charset)
-    except (UnicodeDecodeError, LookupError) as exc:
+    except (UnicodeError, LookupError) as exc:
         raise GitEditError(
             f"Cannot decode {field_label} using commit encoding {charset!r}: {exc}"
         ) from exc
@@ -1373,6 +1378,18 @@ def _apply_person_edits(
         if resolved_email is not None
         else ident.email
     )
+    if resolved_name is not None and any(
+        b in new_name for b in (b"<", b">", b"\r", b"\n")
+    ):
+        raise GitEditError(
+            f"Encoded {field_kind} name contains forbidden delimiter bytes for {charset!r}."
+        )
+    if resolved_email is not None and any(
+        b in new_email for b in (b"<", b">", b"\r", b"\n")
+    ):
+        raise GitEditError(
+            f"Encoded {field_kind} email contains forbidden delimiter bytes for {charset!r}."
+        )
     new_has_space = True if resolved_name is not None else ident.has_space_before_email
 
     if date_str is not None:
@@ -2047,6 +2064,41 @@ def _plan_notes_rewrites(
     )
 
 
+@dataclass(frozen=True)
+class _RepoSnapshot:
+    worktrees: tuple[WorktreeInfo, ...]
+    branch_refs: tuple[RefEntry, ...]
+    raw_tag_refs: tuple[RefEntry, ...]
+    note_refs: tuple[RefEntry, ...]
+    replace_refs: tuple[RefEntry, ...]
+    cur_sym_head: str | None
+    cur_detached_oid: str | None
+    shallow_oids: frozenset[str]
+
+
+def _capture_repo_snapshot(ctx: RepoContext, allow_dirty: bool) -> _RepoSnapshot:
+    _check_in_progress_ops(ctx)
+    worktrees = tuple(_discover_worktrees(ctx))
+    _check_clean_worktree(ctx, worktrees, allow_dirty)
+    _check_grafts(ctx)
+    branch_refs = tuple(_list_refs(ctx, "refs/heads/"))
+    raw_tag_refs = tuple(_list_refs(ctx, "refs/tags/"))
+    note_refs = tuple(_list_refs(ctx, "refs/notes/"))
+    replace_refs = tuple(_list_refs(ctx, "refs/replace/"))
+    cur_sym_head, cur_detached_oid = _head_status(ctx)
+    shallow_oids = frozenset(_read_shallow_oids(ctx))
+    return _RepoSnapshot(
+        worktrees=worktrees,
+        branch_refs=branch_refs,
+        raw_tag_refs=raw_tag_refs,
+        note_refs=note_refs,
+        replace_refs=replace_refs,
+        cur_sym_head=cur_sym_head,
+        cur_detached_oid=cur_detached_oid,
+        shallow_oids=shallow_oids,
+    )
+
+
 def _plan_rewrites(
     ctx: RepoContext,
     spec: EditSpec,
@@ -2063,19 +2115,22 @@ def _plan_rewrites(
 
     Returns (plan, has_changes).
     """
-    _check_in_progress_ops(ctx)
-    worktrees = _discover_worktrees(ctx)
-    _check_clean_worktree(ctx, worktrees, allow_dirty)
-    _check_grafts(ctx)
+    pre_snapshot = _capture_repo_snapshot(ctx, allow_dirty)
+    worktrees = pre_snapshot.worktrees
+    branch_refs = pre_snapshot.branch_refs
+    note_refs = pre_snapshot.note_refs
+    replace_refs = pre_snapshot.replace_refs
+    cur_sym_head = pre_snapshot.cur_sym_head
+    cur_detached_oid = pre_snapshot.cur_detached_oid
+    shallow_oids = pre_snapshot.shallow_oids
 
-    branch_refs = _list_refs(ctx, "refs/heads/")
-    tag_refs = _list_refs(ctx, "refs/tags/")
-    note_refs = _list_refs(ctx, "refs/notes/")
-    replace_refs = _list_refs(ctx, "refs/replace/")
-
-    _check_no_symbolic_refs([*branch_refs, *tag_refs, *note_refs])
-    tag_refs = _peel_tag_refs(ctx, tag_refs)
-    cur_sym_head, cur_detached_oid = _head_status(ctx)
+    _check_no_symbolic_refs([*branch_refs, *pre_snapshot.raw_tag_refs, *note_refs])
+    for sym_head in (cur_sym_head, *(wt.symbolic_ref for wt in worktrees)):
+        if sym_head is not None and not sym_head.startswith("refs/heads/"):
+            raise GitEditError(
+                f"Symbolic HEAD -> {sym_head} outside refs/heads/ is not supported."
+            )
+    tag_refs = _peel_tag_refs(ctx, pre_snapshot.raw_tag_refs)
 
     branch_and_head_tips: list[str] = []
     seen_bh_tips: set[str] = set()
@@ -2173,18 +2228,18 @@ def _plan_rewrites(
             "(pass --rewrite-tags to update)."
         )
 
-    shallow_oids = _read_shallow_oids(ctx)
     if shallow_oids & affected_set:
         bad = min(shallow_oids & affected_set)
         raise GitEditError(
             f"Target rewrite set includes shallow boundary commit {bad}."
         )
 
-    replace_oids = {
-        entry.refname[len("refs/replace/") :]
-        for entry in replace_refs
-        if entry.refname.startswith("refs/replace/")
-    }
+    replace_oids: set[str] = set()
+    for entry in replace_refs:
+        if entry.refname.startswith("refs/replace/"):
+            replace_oids.add(entry.refname[len("refs/replace/") :])
+            if entry.obj_oid:
+                replace_oids.add(entry.obj_oid)
     if replace_oids & affected_set:
         bad = min(replace_oids & affected_set)
         raise GitEditError(
@@ -2228,6 +2283,8 @@ def _plan_rewrites(
             )
         initial_text = _decode_for_commit(raw_commit.message, charset, "message")
         edited_text = _launch_interactive_editor(ctx, initial_text)
+        if _capture_repo_snapshot(ctx, allow_dirty) != pre_snapshot:
+            raise GitEditError("Repository state changed while the editor was open.")
         effective_spec = replace(
             spec,
             edit_interactive=False,
@@ -2576,57 +2633,62 @@ def _plan_tag_rewrites(
     return tag_ref_updates
 
 
+def _write_objects_batch(
+    ctx: RepoContext,
+    obj_type: Literal["tree", "commit", "tag"],
+    objects: dict[str, bytes],
+) -> None:
+    if not objects:
+        return
+    items = list(objects.items())
+    with tempfile.TemporaryDirectory(prefix="git-edit-objs-") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        for idx, (_, raw_bytes) in enumerate(items):
+            (tmp_root / str(idx)).write_bytes(raw_bytes)
+        stdin_paths = ("\n".join(str(idx) for idx in range(len(items))) + "\n").encode(
+            "ascii"
+        )
+        res = _run_git(
+            ctx,
+            [
+                f"--git-dir={ctx.git_dir}",
+                "-C",
+                tmp_dir,
+                "hash-object",
+                "-t",
+                obj_type,
+                "-w",
+                "--no-filters",
+                "--stdin-paths",
+            ],
+            input_bytes=stdin_paths,
+            check=False,
+        )
+    if res.returncode != 0:
+        err = res.stderr.decode("utf-8", errors="replace").strip()
+        raise GitEditError(f"git hash-object failed for {obj_type}: {err}")
+    written_oids = [
+        line.strip() for line in res.stdout.decode("ascii").splitlines() if line.strip()
+    ]
+    if len(written_oids) != len(items):
+        raise GitEditError(
+            f"git hash-object returned {len(written_oids)} OID(s) for "
+            f"{len(items)} {obj_type} object(s)."
+        )
+    for (expected_oid, _), written_oid in zip(items, written_oids):
+        if written_oid != expected_oid:
+            raise GitEditError(
+                f"Written {obj_type} OID {written_oid} != computed {expected_oid}."
+            )
+
+
 def _write_objects_and_commit_refs(
     ctx: RepoContext, plan: RewritePlan, reflog_message: str
 ) -> None:
-    for expected_oid, raw_bytes in plan.notes_tree_objects.items():
-        res = _run_git(
-            ctx,
-            ["hash-object", "-t", "tree", "-w", "--stdin"],
-            input_bytes=raw_bytes,
-            check=False,
-        )
-        if res.returncode != 0:
-            err = res.stderr.decode("utf-8", errors="replace").strip()
-            raise GitEditError(f"git hash-object failed for tree: {err}")
-        written_oid = res.stdout.decode("ascii").strip()
-        if written_oid != expected_oid:
-            raise GitEditError(
-                f"Written tree OID {written_oid} != computed {expected_oid}."
-            )
-
+    _write_objects_batch(ctx, "tree", plan.notes_tree_objects)
     all_commits = {**plan.rewritten_commits, **plan.notes_commit_objects}
-    for expected_oid, raw_bytes in all_commits.items():
-        res = _run_git(
-            ctx,
-            ["hash-object", "-t", "commit", "-w", "--stdin"],
-            input_bytes=raw_bytes,
-            check=False,
-        )
-        if res.returncode != 0:
-            err = res.stderr.decode("utf-8", errors="replace").strip()
-            raise GitEditError(f"git hash-object failed for commit: {err}")
-        written_oid = res.stdout.decode("ascii").strip()
-        if written_oid != expected_oid:
-            raise GitEditError(
-                f"Written commit OID {written_oid} != computed {expected_oid}."
-            )
-
-    for expected_oid, raw_bytes in plan.rewritten_tags.items():
-        res = _run_git(
-            ctx,
-            ["hash-object", "-t", "tag", "-w", "--stdin"],
-            input_bytes=raw_bytes,
-            check=False,
-        )
-        if res.returncode != 0:
-            err = res.stderr.decode("utf-8", errors="replace").strip()
-            raise GitEditError(f"git hash-object failed for tag: {err}")
-        written_oid = res.stdout.decode("ascii").strip()
-        if written_oid != expected_oid:
-            raise GitEditError(
-                f"Written tag OID {written_oid} != computed {expected_oid}."
-            )
+    _write_objects_batch(ctx, "commit", all_commits)
+    _write_objects_batch(ctx, "tag", plan.rewritten_tags)
 
     if not plan.ref_updates:
         return
