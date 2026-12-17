@@ -1,99 +1,189 @@
 # segproxy
 
-Single-writer, local-authoritative segment-coalescing HTTP proxy implementing the restic REST Backend API v1/v2 over WebDAV (`rclone serve webdav`).
-
-## Architecture
-
-`segproxy` lets low-resource restic clients write small packs (8–16 MiB) while storing large immutable `.seg` objects (256–512 MiB) on high-latency or small-file-hostile remote backends:
+A restic REST server that packs many small restic objects into a few large files before they reach a slow or small-file-hostile remote. One daemon writes to the remote; restic clients talk only to the daemon.
 
 ```text
 restic clients (RESTIC_PACK_SIZE=8..16)
-        │  HTTP / Basic Auth (restic REST API v1/v2)
+        │  restic REST API v1/v2, optional Basic Auth and TLS
         ▼
-segproxy (SQLite WAL + local meta/ staging/ cache/ + local locks/)
-        │  Sequential streaming PUT / byte-range GET over loopback
+segproxy serve   (data directory: catalog, staging, cache, restic locks)
+        │  sequential PUT, byte-range GET
         ▼
-rclone serve webdav --vfs-cache-mode off
+rclone serve webdav --vfs-cache-mode off   (or a local directory)
         │
         ▼
-Remote storage (/segments/<ulid>.seg + /meta/meta-<seq>.db.zst[.enc])
+remote   /segments/<id>.seg   /meta/meta-<sequence>.db.zst[.enc]
 ```
 
-- **Local control plane:** `locks/`, `LIST`, `HEAD`, and metadata `GET` (`config`, `keys`, `snapshots`, `index`) are served locally without contacting the remote. Data packs up to `--cache-max-pack-size` (default `32MiB`; raise to `64MiB`–`128MiB` for migrated large-pack repositories) are coalesced into `cache/`.
-- **Split metadata remote (`--catalog-remote`):** Optionally sends `meta-{seq}` snapshots to a separate low-latency WebDAV endpoint so `--data-remote` handles only `.seg` files.
-- **Durability & shutdown:** Unflushed uploads stay fsynced in `staging/` until a size-packed segment (or solo oversized object) reaches `--segment-size` (`256MiB`), or until `--flush-max-age` (`2h`) / `--staging-cap` pressure / `--flush-on-snapshot` force-flushes remaining objects (up to `--flush-concurrency` `2` parallel `.seg` uploads). `SIGTERM` drains active HTTP requests, cancels background workers/admin RPCs, closes SQLite, and exits without blocking on remote uploads; the next start resumes flushing `staging/`. Under systemd `Type=notify`, `segproxy serve` emits `READY=1` once startup recovery, fencing, and listeners are ready and `STOPPING=1` when the 90s shutdown drain begins (set `TimeoutStartSec >= 120s` and `TimeoutStopSec >= 105s`). Run `segproxy flush` before decommissioning or wiping `--data-dir`; `flush` exit `0` durability equals remote `PUT`-ack durability.
-- **Multi-repo & `--private-repos`:** Supports both root (`/`) and 1–2 segment repo subpaths (`/<repo>/`, `/<user>/<repo>/`, created via `restic init`) sharing one `meta.db`, `staging/`, `cache/`, and remote `.seg` pool. With `--htpasswd` and `--private-repos`, each user is restricted to `/<user>` and `/<user>/*` (root `/` is forbidden). Use `--repo <name>` with `export`, `undelete`, or `delete-repo` to target a specific repository (or `--all-repos` with `export` to materialize every active repository under `--dest`).
-- **Compaction & reclaim gates:** Repacking fetches retained objects via gap-coalesced byte-range reads by default (`--compact-read-mode range`, or `stream` to download full candidate segments) and stages a temporary `.seg` up to `--segment-max-size` (`512MiB`) in `tmp/`. Keep at least `--segment-max-size + 512MiB` free beyond `--disk-cap`, or compaction skips repacking with a warning rather than starving incoming writes. Reclamation is gated by `--tombstone-grace` (`336h`), `--compact-min-segment-age` (`24h`), `--compact-drain-delay` (`1h`), and a `24h` minimum age before sweeping unrecorded crash-orphan `.seg` files. `segproxy compact` prints a JSON report of repacked, deleted, and skipped counts.
-- **Single-writer fencing:** Fencing requires strong list-after-write consistency on `--catalog-remote` (or `--data-remote` when unsplit) and performs header read-back verification after each `meta-{seq}` publish. It is a safety net against accidental dual-writer deployment, not a distributed lock over eventually-consistent `LIST` remotes.
+## Terms
 
-## Build
+Help text, errors, logs, JSON reports and this document use one word per concept.
+
+| Term | Meaning | On disk |
+| --- | --- | --- |
+| repository | One restic repository, named by zero, one or two path components: `/`, `/laptop`, `/alice/laptop`. Flags and JSON keys shorten it to `repo`. | |
+| object | One file a restic client uploads, of type `config`, `keys`, `snapshots`, `index` or `data`. A `data` object is a data pack. | |
+| restic lock | A restic `locks` file. Unlike objects, it lives only on local disk, is not in the catalog, and is deleted at once. | `locks/` |
+| staged object | An uploaded object held on local disk until it is flushed. | `staging/` |
+| flush | Pack staged objects into a segment and upload it to the data remote. | |
+| segment | A large immutable file of objects, written by a flush or by compaction. | `/segments/<id>.seg` on the data remote |
+| catalog | The local database that records every object, segment and tombstone. It is the authority. | `meta.db` |
+| catalog backup | A compressed, optionally encrypted copy of the catalog, published under an increasing sequence. Recovery starts from it. The five newest are kept. | `/meta/meta-<sequence>.db.zst[.enc]` on the catalog remote |
+| data remote | Where segments are stored (`--data-remote`). | |
+| catalog remote | Where catalog backups are stored: the data remote, unless `--catalog-remote` names another. | |
+| pinned object | A `config`, `keys`, `snapshots` or `index` object. A copy stays on local disk so restic never waits on the data remote for it. | `meta/` |
+| cache | Local copies of data packs that were read or recently flushed. | `cache/` |
+| data directory | The daemon's local state (`--data-dir`). One process holds it at a time, and all of it must be on one filesystem. | also `tmp/`, `proxy.lock` |
+| tombstoned | Deleted but recoverable. A tombstoned object can be undeleted until compaction purges it, which happens no sooner than the tombstone grace. | |
+| compaction | The scheduled job that rewrites sparse segments without their purged objects. A replaced segment is draining until the drain delay passes and is then removed. An orphan segment is a segment file the catalog does not know. | |
+| writer | Whatever publishes catalog backups from one data directory: the daemon, `bootstrap`, or a command in direct mode. Each data directory has its own writer ID. | |
+| degraded | The daemon is serving, but a remote is failing or pinned objects are missing locally. | |
+| failing | The daemon's last attempt to work with a remote failed and is being retried. The cause is usually the remote, but `last_error` can also name a local problem such as a full disk. | |
+
+On disk, "meta" names three different things: `meta.db` is the catalog, `/meta/` on the catalog remote holds catalog backups, and `meta/` in the data directory holds pinned objects.
+
+## Commands
+
+| Command | Purpose | Needs |
+| --- | --- | --- |
+| `serve` | Run the daemon. | |
+| `status` | Show whether the daemon is degraded, the health of each remote, the latest catalog backup sequence, and staging and cache sizes. | running daemon |
+| `flush` | Flush every staged object and publish a catalog backup now. | running daemon |
+| `compact` | Run compaction now. | running daemon |
+| `verify` | Check the remotes against the catalog; `--sample` also reads objects back and compares their SHA-256. | running daemon, or `--data-dir` with `--data-remote` |
+| `delete-repo` | Tombstone every object of the repository named by `--repo` and remove its restic locks. | running daemon, or `--data-dir` |
+| `undelete` | Undelete tombstoned objects. | running daemon, or `--data-dir` |
+| `bootstrap` | Rebuild a data directory from the remotes. | stopped daemon, both remotes |
+| `export` | Write repositories out as plain restic repositories. | the remotes, optionally a stopped daemon's data directory |
+
+`segproxy <command> --help` lists every flag with its default; that output is the flag reference.
+
+**Daemon or direct.** `verify`, `delete-repo` and `undelete` talk to the running daemon through `--admin-sock`. With `--data-dir` they work directly on the data directory of a stopped daemon instead. The command never chooses for you. In direct mode `delete-repo` and `undelete` publish a catalog backup of their change only if `--data-remote` is given; otherwise the daemon publishes it some minutes after its next start. Give `--catalog-remote` and `--catalog-backup-key-file` exactly as the daemon runs with them: a missing key publishes an unencrypted catalog backup, and a missing catalog remote publishes to the data remote.
+
+**Output.** A command prints one JSON report on stdout. Errors print on stderr as `error: <what failed>`, often followed by `hint: <what to do>`. Hints after a success also go to stderr, so stdout is always safe to pipe into `jq`.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Success. |
+| 1 | The command failed. |
+| 2 | The command line is wrong. |
+| 3 | `verify` ran and its report lists a problem. |
+
+Three results need a second look:
+
+- `status` exits 0 whenever the daemon answers. Monitoring must read `degraded`. `pinned_objects_missing` counts pinned objects still to be fetched from the data remote, `segments` counts segments in use (not draining ones), and `staged_bytes` counts staged data packs.
+- `delete-repo` and `undelete` report `"catalog_backup_sequence": null` when no catalog backup of the change was published. If publishing fails after the change was made, they exit 1 with `the change is recorded in the catalog but no catalog backup was published`; do not repeat the command, the daemon publishes once it can.
+- `verify` exits 3 for a missing segment, a size mismatch, a failed sample, and a catalog backup that is unreadable, missing after one was published, or cannot be listed. It exits 1 if it could not run, for example when the data remote cannot be listed.
+
+## Running the daemon
 
 ```bash
 CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/segproxy ./cmd/segproxy
+
+segproxy serve --data-remote http://127.0.0.1:8081 --catalog-backup-key-file /etc/segproxy/catalog-backup.key
 ```
 
-## Subcommands
+- **Remotes.** `--data-remote` and `--catalog-remote` accept `http://`, `https://` (honoring `SSL_CERT_FILE` and `SSL_CERT_DIR`), `unix:///path/to.sock` (pair with `rclone serve webdav --addr unix:///path/to.sock`), or a local directory (`file:///abs/path` or `/abs/path`). A separate, low-latency catalog remote keeps catalog backups off a slow data remote.
+- **Clients.** `--listen` serves plain HTTP on `127.0.0.1:8000` by default. Pass `--tls-cert` and `--tls-key` to serve HTTPS (TLS 1.2 or newer; the files are reloaded when they change), or put the daemon behind a reverse proxy or tunnel before exposing it beyond loopback. `--htpasswd` enables Basic Auth with bcrypt or `{SHA}` entries and is read once at startup. With `--private-repos` each user reaches only `/<user>` and `/<user>/*`, not the root repository. Clients hold REST credentials only, never the remote's. Repositories are created by `restic init` and share one catalog, staging, cache and pool of segments.
+- **Encryption.** `--catalog-backup-key-file` names a 32-byte key; catalog backups are then encrypted with XChaCha20-Poly1305. Segments hold restic's own ciphertext either way.
+- **Disk.** `--disk-cap` is a budget for the data directory that the daemon keeps by evicting cached data packs; staging, pinned objects and the catalog count toward it but are never evicted. Independently of the budget, the filesystem needs free space: below 512 MiB free, uploads are refused with status 507, and compaction is skipped unless `--segment-max-size` plus 512 MiB is free, because it builds its segment in `tmp/`.
+- **systemd.** Under `Type=notify` the daemon sends `READY=1` once startup recovery has finished and both listeners accept connections, and `STOPPING=1` when shutdown begins. Shutdown waits up to 90 seconds for client requests and does not wait for segments to finish uploading; the next start resumes from staging. Set `TimeoutStartSec` to at least 120 s and `TimeoutStopSec` to at least 105 s. Use `Restart=on-failure`: a start fails when the catalog remote does not answer. `GOMEMLIMIT=192MiB` suits small hosts.
+- **Admin socket.** `--admin-sock` (default `/run/segproxy/admin.sock`, so the unit needs `RuntimeDirectory=segproxy`) is open only to the user the daemon runs as. An empty value disables it, and with it every command that needs the running daemon.
 
-- `serve`: Run the restic REST proxy, background flusher, metadata publisher, and compactor.
-- `bootstrap`: Rebuild `--data-dir` from the latest valid remote `meta-{seq}` and replay newer tail `.seg` files (`meta/` hydrates lazily on `serve` startup, in the background, and on read).
-- `bootstrap --from-segments`: Rebuild local state by scanning raw 48-byte `RSEG` headers across all remote `.seg` files.
-- `export`: Extract one (`--repo`) or all (`--all-repos`) standard local restic repositories into `--dest <dir>` (from remote `meta-{seq}`, `--from-segments`, or local `--data-dir`).
-- `undelete`: Revive tombstoned objects within `--tombstone-grace`.
-- `delete-repo`: Tombstone a repository's active objects (reversible via `undelete` within `--tombstone-grace`), remove its local `locks/`, and publish `meta-{seq}`.
-- `verify`: Verify remote segment inventory, latest metadata snapshot integrity, and optional SHA-256 range sampling.
-- `flush`: Trigger immediate flush and `meta-{seq}` publish on a running daemon via `--admin-sock`.
-- `compact`: Trigger immediate compaction, draining-segment cleanup, and orphan `.seg` sweep via `--admin-sock`.
-- `version`: Print version and build metadata.
-
-## Client Configuration
+Restic clients:
 
 ```bash
 export RESTIC_REPOSITORY="rest:http://segproxy-host:8000/"
 export RESTIC_PASSWORD_FILE="/etc/restic/password"
-export RESTIC_PACK_SIZE=8          # 8 MiB for <=1 GiB RAM hosts; 16 MiB default
+export RESTIC_PACK_SIZE=8          # 8 MiB for hosts with 1 GiB of RAM or less; 16 MiB is restic's default
 
-# Backup
 restic backup /data
 
-# Routine retention (daily/weekly): zero remote data downloads; deletes 100%-unused packs
+# Routine retention: no data is downloaded; only wholly unused packs are deleted
 restic forget --keep-daily 14 --keep-weekly 8 --keep-monthly 12 --prune --repack-cacheable-only
 
-# Periodic defrag (monthly/quarterly, or when `restic prune --dry-run` shows high unused %):
-# reclaims dead blobs inside partially-used data packs (encrypted packs are opaque to segproxy)
+# Occasional defragmentation of partly used packs, which the daemon cannot see into
 restic prune --max-unused 15% --max-repack-size 2G
 ```
 
-## Outage Behavior
+## How data moves
 
-- **Runtime:** Uploads continue into `staging/` up to `--staging-cap` (`3.5GiB`), then return `503 Service Unavailable` with `Retry-After: 5`. Failed segment uploads revert `FLUSHING` to `STAGED`, and the flusher backs off exponentially (`15s`–`5m`) until connectivity returns or `segproxy flush` runs. Local reads remain available.
-- **Startup:** `--catalog-remote` (and `--data-remote` when unsplit) is always fail-closed for the single-writer fence check. When `--catalog-remote` is separate, `--data-remote` fails fast on a fresh `--data-dir` and starts degraded on an initialized `--data-dir`, recovering automatically once reachable.
+- **Client uploads** are written and fsynced to staging, then acknowledged. Listings, existence checks, restic locks and pinned objects are answered from local disk without contacting a remote.
+- **Flush** happens when staged data reaches `--segment-size`, when a staged object is older than `--flush-max-age`, when a data pack no longer fits under `--staging-cap`, and on `segproxy flush`. With `--flush-on-snapshot` the daemon also tries to flush before acknowledging each restic snapshot. Up to `--flush-concurrency` segments upload in parallel.
+- **Catalog backups** are published after a flush that carried a restic snapshot, config or key object, after every 16 segments, and after five idle minutes with unpublished changes. Compaction, `flush`, `bootstrap`, and `delete-repo` and `undelete` through the daemon publish one as well.
+- **Reads** of data packs up to `--cache-max-pack-size` fetch the whole pack into the cache once; larger packs are streamed from the data remote by byte range. Raise the limit to 64–128 MiB for repositories migrated with large packs.
+- **Before decommissioning** a host or wiping its data directory, stop the restic clients and run `segproxy flush`. When it exits 0, everything acknowledged before it ran is on the remotes.
 
-## Security, Recovery, and Export
+## When a remote fails
 
-- **Reversible deletes:** `DELETE` and `delete-repo` mark objects `TOMBSTONED` until `--tombstone-grace` (`336h`) expires and compaction reclaims them. To recover within the grace window:
+- The daemon keeps accepting uploads into staging. Once a data pack no longer fits under `--staging-cap`, its upload waits up to 30 seconds for a flush to free space and is then answered 503 with `Retry-After: 5`. Other object types are always accepted. Reads that local disk can answer keep working. Failed flushes retry with a backoff from 15 seconds to 5 minutes.
+- `segproxy status` reports `degraded` and, per remote, `failing`, `last_error` and, while a retry is pending, `retry_at`.
+- At startup the catalog remote must answer, because the single-writer check depends on it; otherwise the start fails. With a separate catalog remote, a failing data remote still stops the first start on a fresh data directory, but lets a later start proceed degraded.
+
+Log records worth alerting on:
+
+| Level | Message | Meaning |
+| --- | --- | --- |
+| ERROR | `daemon stopped` | The daemon exited on a fatal error; `error` and `hint` say why. The exit code is 1 for every cause. |
+| ERROR | `single-writer check failed` | See below. The daemon stops. |
+| WARN | `data remote failing`, `catalog remote failing` | Logged once when a remote starts failing; `data remote recovered` or `catalog remote recovered` follows when it works again. |
+| WARN, ERROR | `flush failed` | One failed attempt. WARN while the daemon is retrying against a failing remote; ERROR for anything else. |
+| ERROR, WARN | `request failed` | A restic request was answered with status 500, or with 503 because the data remote could not be read; `operation`, `method`, `request_path` and `error` say why. |
+| WARN | `upload refused` | An upload was answered 507 because the filesystem is nearly full. |
+| ERROR, WARN | `compaction failed`, `compaction skipped` | A scheduled compaction did not run to the end, or was skipped for lack of disk space. |
+| ERROR | `flush rollback failed` | Objects of a failed flush could not be returned to staging. |
+| WARN | `TLS certificate reload failed` | The previous certificate stays in use. |
+
+## Single writer
+
+Two writers on the same remotes would overwrite each other's catalog backups. At startup, before every publish and before every compaction, the daemon compares its own sequence and writer ID with the newest catalog backup on the catalog remote, and after every publish it reads the file's header back. If the check fails, the daemon logs `single-writer check failed` and stops, and a restart fails the same way until an operator intervenes.
+
+The check fails when the catalog remote holds a newer catalog backup than this data directory published, when the newest one at the same sequence carries another writer ID, or when its header is truncated, corrupt or of an unsupported format.
+
+To recover, make sure only one daemon uses the remotes, then rebuild the data directory that should continue:
+
+- `segproxy bootstrap` restores the newest catalog backup on the catalog remote, whichever writer published it, and adds only the segments newer than that backup knows. Everything that exists only in this data directory is lost: staged objects, and the record of segments this daemon flushed that the restored catalog backup does not know. Compaction later removes those segments as orphans.
+- `segproxy bootstrap --from-segments` keeps every flushed object of both writers, but loses all tombstones.
+
+This is a guard against an accidental second daemon, not a distributed lock: it relies on the catalog remote listing a file immediately after it is written.
+
+## Deleting and undeleting
+
+A restic `DELETE` of an object and `segproxy delete-repo` only tombstone. Tombstoned objects stay recoverable for at least `--tombstone-grace` (336 hours by default):
+
+```bash
+segproxy undelete --since 24h
+restic repair index   # only needed if restic prune had removed the objects
+```
+
+Compaction runs every `--compact-interval`. It rewrites a segment once less than `--compact-threshold` of its bytes is still needed and the segment is older than `--compact-min-segment-age`, and that rewrite purges the segment's objects whose tombstone grace has expired. A tombstoned object in a segment that is not yet sparse enough is kept, and can still be undeleted with an older `--since`. Compaction reads the objects it keeps by byte range (`--compact-read-mode stream` downloads whole segments instead), keeps the replaced segment as draining for `--compact-drain-delay`, and removes orphan segments older than 24 hours. `segproxy compact` reports what it did and what each of these waits held back.
+
+Where the provider offers versioning or object lock, set it to at least the tombstone grace; it protects against a compromised or misbehaving daemon host. Under object lock, the daemon's own removals fail with a warning and are retried until the lock expires.
+
+## Recovery
+
+`bootstrap` rebuilds the data directory named by `--data-dir` (default `/var/lib/segproxy`) and replaces its catalog, staging, cache and pinned objects. It needs both remotes and the same `--catalog-remote` and `--catalog-backup-key-file` the daemon runs with. It publishes a new catalog backup under a new writer ID, which stops any other daemon still using those remotes.
+
+- **Lost data directory.** `segproxy bootstrap --data-remote ...` restores the catalog from the newest readable catalog backup and adds the segments flushed after it. Uploads that were acknowledged but not yet flushed are gone, and deletions made after that catalog backup reappear. Pinned objects are fetched again when the daemon starts, in the background, or when restic first reads them.
+- **Lost catalog backups.** `segproxy bootstrap --from-segments --data-remote ...` rebuilds the catalog by scanning every segment. Segments record uploads only, so tombstones are lost and deleted objects still present in a segment reappear. The same holds for `export --from-segments`, and for a bootstrap that has to fall back past unreadable newer catalog backups.
+- **Damaged segments.** A segment that is corrupt or truncated partway is used up to the damage and logged as WARN `segment partly read`; `bootstrap` and `export` still exit 0. Check the log, and `segments_with_warnings` in the export report.
+- **Leaving.** `export` writes plain restic repositories that restic reads directly. Name the repository with `--repo` (`--repo ""` is the root repository) or pass `--all-repos`; without either, it exports the root repository only if no other exists.
+
   ```bash
-  segproxy undelete --since 24h
-  restic repair index   # reads pack headers in data/ (caches uncached packs <= --cache-max-pack-size)
-  ```
-- **Host hardening & transport:** `--listen` defaults to plain HTTP on `127.0.0.1:8000`; pass `--tls-cert` and `--tls-key` to serve HTTPS directly (TLS 1.2+, auto-reloads on file change without restart), or terminate TLS in a reverse proxy or encrypted tunnel (WireGuard/Tailscale) whenever exposing `segproxy` beyond loopback, especially with `--htpasswd`. `--data-remote` and `--catalog-remote` accept `http://`, `https://` (honoring `SSL_CERT_FILE` and `SSL_CERT_DIR` for custom CAs), `unix:///path/to.sock` (pair with `rclone serve webdav --addr unix:///path/to.sock` to avoid opening a loopback TCP port), or a local/mounted directory (`file:///abs/path` or `/abs/path`). Clients hold only REST credentials, not backend storage credentials. Harden the proxy host with `--catalog-backup-key-file` (32-byte `XChaCha20-Poly1305` key for `meta-{seq}`), `GOMEMLIMIT=192MiB`, restricted SSH/admin access, and provider-side versioning or object lock (`>= --tombstone-grace`) where available.
-- **Raw-segment recovery semantics:** `.seg` files are immutable and record object additions only; `DELETE` tombstones live in `meta-{seq}`. Consequently, `export --from-segments`, `bootstrap --from-segments`, and `bootstrap` falling back past corrupt trailing `meta-{seq}` snapshots perform fail-safe superset recovery and may resurrect previously deleted snapshots or objects still present in uncompacted segments.
-- **Exporting to a standard restic repository:**
-  ```bash
-  # Remote only (pass --resume to continue an interrupted export or skip SHA-256 verified files):
-  segproxy export --dest /mnt/restic-repo --data-remote http://127.0.0.1:8081 --catalog-backup-key-file /etc/segproxy/meta.key
+  # From the remotes alone; add --resume to continue an interrupted export
+  segproxy export --dest /mnt/restic-repo --repo alice/laptop --data-remote http://127.0.0.1:8081 --catalog-backup-key-file /etc/segproxy/catalog-backup.key
 
-  # Accelerated with a stopped local --data-dir:
-  segproxy export --dest /mnt/restic-repo --data-dir /var/lib/segproxy --data-remote http://127.0.0.1:8081
+  # Faster, with the data directory of a stopped daemon; the data remote supplies what it no longer holds
+  segproxy export --dest /mnt/restic-repo --repo alice/laptop --data-dir /var/lib/segproxy --data-remote http://127.0.0.1:8081
 
-  # Export all repositories (root repo at --dest, named repos at --dest/<repo>):
-  segproxy export --dest /mnt/restic-repos --all-repos --data-remote http://127.0.0.1:8081 --catalog-backup-key-file /etc/segproxy/meta.key
-
-  # Without remote meta-{seq} snapshots:
-  segproxy export --dest /mnt/restic-repo --data-remote http://127.0.0.1:8081 --from-segments
+  # Every repository: the root repository at --dest, the others at --dest/<repo>
+  segproxy export --dest /mnt/restic-repos --all-repos --data-remote http://127.0.0.1:8081 --catalog-backup-key-file /etc/segproxy/catalog-backup.key
 
   restic -r /mnt/restic-repo check --read-data
   ```
 
-## Future Extensions
+- **Routine check.** Run `segproxy verify --sample 5%` from a timer and alert on exit code 3.
 
-- **Split-privilege remote GC:** Separate daily append-only proxy operation (`--no-delete`, `PUT`/`GET`/`LIST` credentials only) from a scheduled privileged GC job (`gc-remote`, `DELETE` credentials) for cryptographic defense against full proxy-host compromise without provider-side object locks.
+## Future extensions
+
+- **Split-privilege remote cleanup:** separate the daemon's daily append-only operation (`--no-delete`, with `PUT`/`GET`/`LIST` credentials only) from a scheduled privileged job (`gc-remote`, with `DELETE` credentials) that removes draining and orphan segments, as a defense against a fully compromised daemon host where the provider has no object lock.
