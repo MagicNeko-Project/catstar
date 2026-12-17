@@ -693,7 +693,7 @@ func TestCatalogCommandsThroughTheDaemonAndDirectly(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("bootstrap = exit %d, stderr %q; want 0", code, stderr)
 	}
-	assertJSONKeys(t, "bootstrap", stdout, "catalog_backup_sequence", "segments")
+	assertJSONKeys(t, "bootstrap", stdout, "catalog_backup_sequence", "segments", "segments_with_warnings")
 
 	segmentFiles, err := filepath.Glob(filepath.Join(remoteDir, "segments", "*.seg"))
 	if err != nil || len(segmentFiles) == 0 {

@@ -702,7 +702,8 @@ func Bootstrap(ctx context.Context, cfg BootstrapConfig) (BootstrapReport, error
 	}
 
 	// Replay any tail .seg files not yet indexed in the restored snapshot.
-	if err := replayTailSegments(ctx, st, cfg.DataRemote, logger); err != nil {
+	segmentsWithWarnings, err := replayTailSegments(ctx, st, cfg.DataRemote, logger)
+	if err != nil {
 		return BootstrapReport{}, fmt.Errorf("add segments newer than the catalog backup: %w", err)
 	}
 
@@ -741,19 +742,22 @@ func Bootstrap(ctx context.Context, cfg BootstrapConfig) (BootstrapReport, error
 	for _, bad := range badMetaName {
 		_ = metaRemote.Delete(ctx, "/meta/"+bad)
 	}
-	return readBootstrapReport(ctx, st)
+	return readBootstrapReport(ctx, st, segmentsWithWarnings)
 }
 
 // BootstrapReport summarizes a data directory rebuilt from the remotes.
+// SegmentsWithWarnings counts segments that were corrupt or truncated partway
+// and were used only up to the damage.
 type BootstrapReport struct {
 	Segments              int    `json:"segments"`
+	SegmentsWithWarnings  int    `json:"segments_with_warnings"`
 	CatalogBackupSequence uint64 `json:"catalog_backup_sequence"`
 }
 
 // readBootstrapReport runs after the rebuild has been published, so it does
 // not honour cancellation: an interrupt at that point must not report a
 // finished rebuild as failed.
-func readBootstrapReport(ctx context.Context, st *store.Store) (BootstrapReport, error) {
+func readBootstrapReport(ctx context.Context, st *store.Store, segmentsWithWarnings int) (BootstrapReport, error) {
 	ctx = context.WithoutCancel(ctx)
 	segments, err := st.ActiveSegments(ctx)
 	if err != nil {
@@ -763,7 +767,7 @@ func readBootstrapReport(ctx context.Context, st *store.Store) (BootstrapReport,
 	if err != nil {
 		return BootstrapReport{}, err
 	}
-	return BootstrapReport{Segments: len(segments), CatalogBackupSequence: sequence}, nil
+	return BootstrapReport{Segments: len(segments), SegmentsWithWarnings: segmentsWithWarnings, CatalogBackupSequence: sequence}, nil
 }
 
 func downloadToFile(ctx context.Context, r remote.RemoteStore, remotePath, dstPath string) error {
@@ -787,17 +791,19 @@ func downloadToFile(ctx context.Context, r remote.RemoteStore, remotePath, dstPa
 	return f.Close()
 }
 
-func replayTailSegments(ctx context.Context, st *store.Store, dataRemote remote.RemoteStore, logger *slog.Logger) error {
+// replayTailSegments adds the segments newer than the catalog knows and
+// reports how many of them could only be read partway.
+func replayTailSegments(ctx context.Context, st *store.Store, dataRemote remote.RemoteStore, logger *slog.Logger) (segmentsWithWarnings int, err error) {
 	entries, err := dataRemote.List(ctx, "/segments")
 	if errors.Is(err, remote.ErrNotFound) {
-		return nil
+		return 0, nil
 	}
 	if err != nil {
-		return fmt.Errorf("list segments on the data remote: %w", err)
+		return 0, fmt.Errorf("list segments on the data remote: %w", err)
 	}
 	known, err := st.KnownSegmentIDs(ctx)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	var tailSegs []string
@@ -827,13 +833,14 @@ func replayTailSegments(ctx context.Context, st *store.Store, dataRemote remote.
 	for _, segID := range tailSegs {
 		warn, err := scanAndApplySegment(ctx, st, dataRemote, segID, false, logger)
 		if err != nil {
-			return err
+			return segmentsWithWarnings, err
 		}
 		if warn != nil {
+			segmentsWithWarnings++
 			logger.Warn("segment partly read", "segment", segID, "error", warn)
 		}
 	}
-	return nil
+	return segmentsWithWarnings, nil
 }
 
 // RebuildFromSegments performs catastrophic recovery by scanning raw 48-byte RSEG headers across all remote .seg files.
@@ -893,12 +900,14 @@ func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) (BootstrapRep
 
 	segIDs := sortedRemoteSegmentIDs(entries, logger)
 
+	segmentsWithWarnings := 0
 	for _, segID := range segIDs {
 		warn, err := scanAndApplySegment(ctx, st, cfg.DataRemote, segID, true, logger)
 		if err != nil {
 			return BootstrapReport{}, err
 		}
 		if warn != nil {
+			segmentsWithWarnings++
 			logger.Warn("segment partly read", "segment", segID, "error", warn)
 		}
 	}
@@ -937,7 +946,7 @@ func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) (BootstrapRep
 	if err := fl.PublishMetaTakeover(ctx); err != nil {
 		return BootstrapReport{}, fmt.Errorf("publish catalog backup: %w", err)
 	}
-	return readBootstrapReport(ctx, st)
+	return readBootstrapReport(ctx, st, segmentsWithWarnings)
 }
 
 func scanAndApplySegment(ctx context.Context, st *store.Store, dataRemote remote.RemoteStore, segID string, writePinnedMeta bool, logger *slog.Logger) (warn error, err error) {

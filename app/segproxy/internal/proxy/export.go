@@ -384,7 +384,8 @@ func exportFromRemoteMeta(
 	if _, err := st.PurgeUnuploadedOnBootstrap(ctx); err != nil {
 		return ExportReport{}, fmt.Errorf("drop staged objects that were never flushed: %w", err)
 	}
-	if err := replayTailSegments(ctx, st, dataRemote, logger); err != nil {
+	segmentsWithWarnings, err := replayTailSegments(ctx, st, dataRemote, logger)
+	if err != nil {
 		return ExportReport{}, fmt.Errorf("add segments newer than the catalog backup: %w", err)
 	}
 
@@ -429,7 +430,7 @@ func exportFromRemoteMeta(
 		purgeExportTempFiles(destDir)
 	}
 
-	report := ExportReport{Repos: exportedRepos}
+	report := ExportReport{Repos: exportedRepos, Warnings: segmentsWithWarnings}
 	needed := objs
 	if resume {
 		needed = make([]store.ObjectRecord, 0, len(objs))
