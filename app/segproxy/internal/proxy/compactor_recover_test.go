@@ -1633,7 +1633,7 @@ func TestVerifyDoesNotLeakPinOnZeroByteRefresh(t *testing.T) {
 	}
 }
 
-func TestStartupSingleWriterCheckReportsACorruptNewestCatalogBackup(t *testing.T) {
+func TestStartupRecoverCorruptCatalogBackupHeader(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(t.TempDir())
 	if err != nil {
@@ -2449,7 +2449,7 @@ func TestDeleteRepoHandler404AndCompactorReclaim(t *testing.T) {
 	}
 }
 
-func TestVerifyReportsAProblemWhenThePublishedCatalogBackupIsGone(t *testing.T) {
+func TestVerifyFlagsMissingPublishedCatalogBackup(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(t.TempDir())
 	if err != nil {

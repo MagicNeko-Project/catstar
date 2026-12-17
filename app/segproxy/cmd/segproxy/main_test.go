@@ -27,7 +27,7 @@ import (
 	"github.com/MagicNeko-Project/segproxy/internal/store"
 )
 
-func TestAdminRequestStopsWhenItsContextIsCancelled(t *testing.T) {
+func TestAdminRequestContextCancellation(t *testing.T) {
 	sockPath := filepath.Join(t.TempDir(), "admin.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
@@ -73,7 +73,7 @@ func runCLI(args ...string) (exitCode int, stdout, stderr string) {
 	return exitCode, stdoutBuffer.String(), stderrBuffer.String()
 }
 
-func TestHelpIsPrintedToStdoutAndSucceeds(t *testing.T) {
+func TestHelpOutputToStdout(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		args       []string
@@ -101,7 +101,7 @@ func TestHelpIsPrintedToStdoutAndSucceeds(t *testing.T) {
 	}
 }
 
-func TestHelpCommandPrintsTheSameTextAsTheCommandsOwnHelpFlag(t *testing.T) {
+func TestHelpCommandMatchesHelpFlag(t *testing.T) {
 	_, viaHelpCommand, _ := runCLI("help", "flush")
 	exitCode, viaHelpFlag, _ := runCLI("flush", "--help")
 	if exitCode != 0 || viaHelpFlag == "" || viaHelpCommand != viaHelpFlag {
@@ -109,7 +109,7 @@ func TestHelpCommandPrintsTheSameTextAsTheCommandsOwnHelpFlag(t *testing.T) {
 	}
 }
 
-func TestCommandsRejectFlagsTheyDoNotUse(t *testing.T) {
+func TestCommandsRejectUnusedFlags(t *testing.T) {
 	for _, tc := range []struct {
 		command    string
 		unusedFlag string
@@ -130,7 +130,7 @@ func TestCommandsRejectFlagsTheyDoNotUse(t *testing.T) {
 	}
 }
 
-func TestUsageMistakesExitTwoWithOneErrorLineAndAHint(t *testing.T) {
+func TestUsageErrorsExitTwo(t *testing.T) {
 	const dataRemoteURL = "http://127.0.0.1:8081"
 	for _, tc := range []struct {
 		name       string
@@ -253,14 +253,14 @@ func TestUsageMistakesExitTwoWithOneErrorLineAndAHint(t *testing.T) {
 	}
 }
 
-func TestNoArgumentsPrintsCommandListToStderrAndExitsTwo(t *testing.T) {
+func TestNoArgsPrintsCommandsAndExitsTwo(t *testing.T) {
 	exitCode, stdout, stderr := runCLI()
 	if exitCode != 2 || stdout != "" || !strings.Contains(stderr, "Usage: segproxy <command> [flags]") {
 		t.Fatalf("run() = (%d, stdout %q, stderr %q), want exit 2 with the command list on stderr", exitCode, stdout, stderr)
 	}
 }
 
-func TestServeLogsAFatalStartupErrorExactlyOnce(t *testing.T) {
+func TestServeLogsFatalStartupErrorOnce(t *testing.T) {
 	exitCode, stdout, stderr := runCLI("serve",
 		"--data-remote", t.TempDir(),
 		"--data-dir", t.TempDir(),
@@ -277,7 +277,7 @@ func TestServeLogsAFatalStartupErrorExactlyOnce(t *testing.T) {
 	}
 }
 
-func TestCommandsRejectInvalidFlagValuesAndCombinations(t *testing.T) {
+func TestFlagValueAndCombinationValidation(t *testing.T) {
 	cases := [][]string{
 		{"--data-remote", "http://127.0.0.1:8081", "--compact-threshold", "35"},
 		{"--data-remote", "http://127.0.0.1:8081", "--compact-threshold", "1.0"},
@@ -429,7 +429,7 @@ func TestRunDeleteRepoFlagValidation(t *testing.T) {
 	}
 }
 
-func TestCatalogCommandsThroughTheDaemonAndDirectly(t *testing.T) {
+func TestCatalogCommandsDaemonAndDirect(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()
 	remoteDir := t.TempDir()
@@ -723,7 +723,7 @@ func assertJSONKeys(t *testing.T, command, stdout string, wantKeys ...string) {
 	}
 }
 
-func TestDaemonFailureAndItsHintReachTheCommand(t *testing.T) {
+func TestDaemonFailurePropagatesHint(t *testing.T) {
 	socketPath := filepath.Join(t.TempDir(), "admin.sock")
 	listener, err := net.Listen("unix", socketPath)
 	if err != nil {
@@ -743,7 +743,7 @@ func TestDaemonFailureAndItsHintReachTheCommand(t *testing.T) {
 	}
 }
 
-func TestDirectModeOnALockedDataDirectoryPointsToTheRunningDaemon(t *testing.T) {
+func TestDirectModeLockedDataDirHint(t *testing.T) {
 	dataDir := t.TempDir()
 	st, err := store.Open(dataDir)
 	if err != nil {
@@ -763,7 +763,7 @@ func TestDirectModeOnALockedDataDirectoryPointsToTheRunningDaemon(t *testing.T) 
 	}
 }
 
-func TestBootstrapFromARemoteWithoutCatalogBackupsSuggestsWhatToCheck(t *testing.T) {
+func TestBootstrapEmptyRemoteHint(t *testing.T) {
 	exitCode, stdout, stderr := runCLI("bootstrap", "--data-dir", filepath.Join(t.TempDir(), "rebuilt"), "--data-remote", t.TempDir())
 	wantStderr := "error: no catalog backup found on the catalog remote\nhint: " + hintFor(proxy.ErrNoCatalogBackup) + "\n"
 	if exitCode != 1 || stdout != "" || stderr != wantStderr || !strings.Contains(stderr, "--from-segments") {
@@ -771,7 +771,7 @@ func TestBootstrapFromARemoteWithoutCatalogBackupsSuggestsWhatToCheck(t *testing
 	}
 }
 
-func TestChangeThatCannotBePublishedSaysNotToRepeatIt(t *testing.T) {
+func TestUnpublishedCatalogChangeHint(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()
 	st, err := store.Open(dataDir)
@@ -807,7 +807,7 @@ func TestChangeThatCannotBePublishedSaysNotToRepeatIt(t *testing.T) {
 	}
 }
 
-func TestSingleWriterFailureDuringPublishSaysToRunTheCommandAgainAfterRecovering(t *testing.T) {
+func TestSingleWriterPublishFailureHint(t *testing.T) {
 	publishFailure := fmt.Errorf("%w: %w", errChangeNotPublished, proxy.ErrSplitBrainFence)
 	got := hintFor(publishFailure)
 	if !strings.HasPrefix(got, "the change exists only in this data directory's catalog") || !strings.Contains(got, "run the command again after recovering") || !strings.HasSuffix(got, hintFor(proxy.ErrSplitBrainFence)) {
@@ -815,7 +815,7 @@ func TestSingleWriterFailureDuringPublishSaysToRunTheCommandAgainAfterRecovering
 	}
 }
 
-func TestBootstrapRequiresItsTargetToBeNamed(t *testing.T) {
+func TestBootstrapRequiresDataDir(t *testing.T) {
 	exitCode, stdout, stderr := runCLI("bootstrap", "--data-remote", t.TempDir())
 	wantStderr := "error: --data-dir is required\nhint: run 'segproxy bootstrap --help' for usage\n"
 	if exitCode != 2 || stdout != "" || stderr != wantStderr {
@@ -823,7 +823,7 @@ func TestBootstrapRequiresItsTargetToBeNamed(t *testing.T) {
 	}
 }
 
-func TestDaemonCommandsReportThatNoDaemonIsListening(t *testing.T) {
+func TestDaemonCommandsMissingSocket(t *testing.T) {
 	missingSocket := filepath.Join(t.TempDir(), "admin.sock")
 	wantStderr := "error: no daemon is listening on " + missingSocket + "\n" +
 		"hint: " + hintFor(errNoDaemonListening) + "\n"
@@ -839,7 +839,7 @@ func TestDaemonCommandsReportThatNoDaemonIsListening(t *testing.T) {
 	}
 }
 
-func TestDirectModeRefusesADirectoryWithoutACatalog(t *testing.T) {
+func TestDirectModeRequiresExistingCatalog(t *testing.T) {
 	emptyDir := t.TempDir()
 	wantStderr := "error: no catalog found in " + emptyDir + "\n" +
 		"hint: " + hintFor(store.ErrNoCatalog) + "\n"

@@ -339,8 +339,8 @@ func (a *adminClient) describeTransportError(err error) error {
 	return fmt.Errorf("contact daemon: %w", cause)
 }
 
-// singleWriterHint does not prescribe one recovery: which is right depends on
-// which data directory should continue, and every recovery discards something.
+// singleWriterHint leaves the recovery choice to the operator because the right
+// option depends on which data directory should continue and what may be discarded.
 const singleWriterHint = "the newest catalog backup on the catalog remote was not published from this data directory, or is unreadable; make sure only one daemon uses these remotes, then choose a recovery from 'Single writer' in the README. 'segproxy bootstrap' replaces this data directory's catalog and discards its staged objects"
 
 // hintFor returns the next action to suggest for a failed operation, or ""

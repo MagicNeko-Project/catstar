@@ -1327,7 +1327,7 @@ func TestFlusherIdleDataRemoteRecoveryClearsDegradedStatus(t *testing.T) {
 	}
 }
 
-func TestFlusherLogsTheStartAndEndOfADataRemoteFailureOnce(t *testing.T) {
+func TestFlusherLogsRemoteOutageTransitionsOnce(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(t.TempDir())
 	if err != nil {

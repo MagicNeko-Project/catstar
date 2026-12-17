@@ -58,7 +58,7 @@ On disk, "meta" names three different things: `meta.db` is the catalog, `/meta/`
 
 `segproxy <command> --help` lists every flag with its default; that output is the flag reference.
 
-**Daemon or direct.** `verify`, `delete-repo` and `undelete` talk to the running daemon through `--admin-sock`. With `--data-dir` they work directly on the data directory of a stopped daemon instead. The command never chooses for you. In direct mode `delete-repo` and `undelete` publish a catalog backup of their change only if `--data-remote` is given; otherwise the daemon publishes it some minutes after its next start. Give `--catalog-remote` and `--catalog-backup-key-file` exactly as the daemon runs with them: a missing key publishes an unencrypted catalog backup, and a missing catalog remote publishes to the data remote.
+**Daemon or direct.** `verify`, `delete-repo` and `undelete` talk to the running daemon through `--admin-sock`. With `--data-dir` they work directly on the data directory of a stopped daemon instead. Daemon mode and direct mode are selected explicitly, with no automatic fallback. In direct mode `delete-repo` and `undelete` publish a catalog backup of their change only if `--data-remote` is given; otherwise the daemon publishes it some minutes after its next start. Give `--catalog-remote` and `--catalog-backup-key-file` exactly as the daemon runs with them: a missing key publishes an unencrypted catalog backup, and a missing catalog remote publishes to the data remote.
 
 **Output.** A command prints one JSON report on stdout. Errors print on stderr as `error: <what failed>`, often followed by `hint: <what to do>`. Hints after a success also go to stderr, so stdout is always safe to pipe into `jq`.
 

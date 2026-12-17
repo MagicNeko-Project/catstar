@@ -59,7 +59,7 @@ func TestParseHelpers(t *testing.T) {
 	}
 }
 
-func TestParseSinceReadsBareIntegersAsUnixSeconds(t *testing.T) {
+func TestParseSinceBareUnixSeconds(t *testing.T) {
 	for _, tc := range []struct {
 		raw  string
 		want int64
