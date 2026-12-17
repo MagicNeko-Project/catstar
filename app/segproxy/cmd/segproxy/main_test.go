@@ -7,13 +7,16 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -24,7 +27,7 @@ import (
 	"github.com/MagicNeko-Project/segproxy/internal/store"
 )
 
-func TestPostAdminRespectsContextCancellation(t *testing.T) {
+func TestAdminRequestStopsWhenItsContextIsCancelled(t *testing.T) {
 	sockPath := filepath.Join(t.TempDir(), "admin.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
@@ -50,10 +53,10 @@ func TestPostAdminRespectsContextCancellation(t *testing.T) {
 		cancel()
 	}()
 
-	client := unixHTTPClient(sockPath)
-	_, err = postAdmin(ctx, client, "/verify")
+	client := newAdminClient(sockPath)
+	err = client.request(ctx, http.MethodPost, "/verify", nil, &proxy.VerifyReport{})
 	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("postAdmin after cancel got err=%v, want context.Canceled", err)
+		t.Fatalf("admin request after cancel got err=%v, want context.Canceled", err)
 	}
 	select {
 	case <-serverSawCancel:
@@ -191,6 +194,26 @@ func TestUsageMistakesExitTwoWithOneErrorLineAndAHint(t *testing.T) {
 			"malformed since",
 			[]string{"undelete", "--since", "yesterday"},
 			"error: invalid argument \"yesterday\" for \"--since\" flag: expected a duration such as 24h, an RFC 3339 time, or Unix seconds\nhint: run 'segproxy undelete --help' for usage\n",
+		},
+		{
+			"daemon socket and data directory together",
+			[]string{"undelete", "--data-dir", "/nonexistent/data", "--admin-sock", "/nonexistent/admin.sock"},
+			"error: --admin-sock cannot be combined with --data-dir\nhint: run 'segproxy undelete --help' for usage\n",
+		},
+		{
+			"remote given without a data directory",
+			[]string{"delete-repo", "--repo", "alice", "--data-remote", dataRemoteURL},
+			"error: --data-remote applies only with --data-dir\nhint: run 'segproxy delete-repo --help' for usage\n",
+		},
+		{
+			"direct verify without a data remote",
+			[]string{"verify", "--data-dir", "/nonexistent/data"},
+			"error: --data-remote is required with --data-dir\nhint: run 'segproxy verify --help' for usage\n",
+		},
+		{
+			"empty data directory",
+			[]string{"delete-repo", "--repo", "alice", "--data-dir", ""},
+			"error: --data-dir must not be empty\nhint: run 'segproxy delete-repo --help' for usage\n",
 		},
 		{
 			"export without any source",
@@ -373,7 +396,7 @@ func TestInitServeRemotesFreshVsInitializedDegradedStartup(t *testing.T) {
 
 func TestAdminVerifyRejectsInvalidSampleQueryParams(t *testing.T) {
 	mux := buildAdminMux(nil, nil, nil, nil, nil, nil, nil, nil, nil)
-	for _, query := range []string{"sample=abc", "sample=-1", "sample_percent=abc", "sample_percent=-5", "sample_percent=101", "sample_percent=NaN", "sample_percent=Inf"} {
+	for _, query := range []string{"sample=abc", "sample=-1", "sample=abc%25", "sample=-5%25", "sample=101%25", "sample=NaN%25", "sample=Inf%25"} {
 		req := httptest.NewRequest(http.MethodPost, "/verify?"+query, nil)
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, req)
@@ -397,7 +420,7 @@ func TestRunDeleteRepoFlagValidation(t *testing.T) {
 	}
 }
 
-func TestDeleteRepoOnlineAndOfflineRoundtrip(t *testing.T) {
+func TestCatalogCommandsThroughTheDaemonAndDirectly(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()
 	remoteDir := t.TempDir()
@@ -490,6 +513,10 @@ func TestDeleteRepoOnlineAndOfflineRoundtrip(t *testing.T) {
 		if rec.Code != tc.want {
 			t.Fatalf("POST %s status = %d, want %d", tc.target, rec.Code, tc.want)
 		}
+		var failure adminFailure
+		if err := json.NewDecoder(rec.Body).Decode(&failure); err != nil || failure.Error == "" {
+			t.Fatalf("POST %s failure body = (%+v, %v), want a JSON object with a non-empty error", tc.target, failure, err)
+		}
 	}
 
 	// Serve admin mux over unix socket to exercise the delete-repo and undelete daemon path.
@@ -501,9 +528,21 @@ func TestDeleteRepoOnlineAndOfflineRoundtrip(t *testing.T) {
 	srv := &http.Server{Handler: mux}
 	go func() { _ = srv.Serve(ln) }()
 
-	if code, _, stderr := runCLI("delete-repo", "--admin-sock", sockPath, "--repo", "alice/laptop"); code != 0 {
+	code, stdout, stderr := runCLI("delete-repo", "--admin-sock", sockPath, "--repo", "alice/laptop")
+	if code != 0 {
 		t.Fatalf("online delete-repo alice/laptop = %d, want 0 (stderr: %s)", code, stderr)
 	}
+	var deleted deleteRepoReport
+	if err := json.Unmarshal([]byte(stdout), &deleted); err != nil {
+		t.Fatalf("online delete-repo stdout is not one JSON report: %v\n%s", err, stdout)
+	}
+	if deleted.Repo != "alice/laptop" || deleted.ObjectsTombstoned != 1 || deleted.ResticLocksRemoved != 1 || deleted.CatalogBackupSequence == nil {
+		t.Fatalf("online delete-repo report = %+v, want 1 tombstoned object, 1 removed restic lock and a published catalog backup", deleted)
+	}
+	if !strings.HasPrefix(stderr, "hint: until the tombstone grace expires, the objects can be undeleted with: segproxy undelete --repo \"alice/laptop\" --since ") {
+		t.Fatalf("online delete-repo stderr = %q, want the undelete hint", stderr)
+	}
+	assertJSONKeys(t, "delete-repo", stdout, "catalog_backup_sequence", "objects_tombstoned", "repo", "restic_locks_removed")
 	if exists, _ := st.RepoExists(ctx, "alice/laptop"); exists {
 		t.Fatal("alice/laptop must not exist after online delete-repo")
 	}
@@ -516,12 +555,43 @@ func TestDeleteRepoOnlineAndOfflineRoundtrip(t *testing.T) {
 	}
 
 	// Verify online undelete restores alice/laptop cleanly.
-	if code, _, stderr := runCLI("undelete", "--admin-sock", sockPath, "--repo", "alice/laptop", "--since", "1h"); code != 0 {
+	code, stdout, stderr = runCLI("undelete", "--admin-sock", sockPath, "--repo", "alice/laptop", "--since", "1h")
+	if code != 0 {
 		t.Fatalf("online undelete alice/laptop = %d, want 0 (stderr: %s)", code, stderr)
+	}
+	var undeleted undeleteReport
+	if err := json.Unmarshal([]byte(stdout), &undeleted); err != nil || undeleted.ObjectsUndeleted != 1 || undeleted.CatalogBackupSequence == nil {
+		t.Fatalf("online undelete report = (%+v, %v), want 1 undeleted object and a published catalog backup\n%s", undeleted, err, stdout)
 	}
 	if exists, _ := st.RepoExists(ctx, "alice/laptop"); !exists {
 		t.Fatal("alice/laptop must exist again after online undelete")
 	}
+	assertJSONKeys(t, "undelete", stdout, "catalog_backup_sequence", "objects_undeleted")
+
+	// The daemon-only commands print the daemon's report.
+	code, stdout, stderr = runCLI("status", "--admin-sock", sockPath)
+	var status statusReport
+	if err := json.Unmarshal([]byte(stdout), &status); code != 0 || err != nil || status.Degraded || status.CatalogBackupSequence != *undeleted.CatalogBackupSequence || status.Segments == 0 {
+		t.Fatalf("status = exit %d, report (%+v, %v), stderr %q; want a healthy daemon at the latest catalog backup sequence", code, status, err, stderr)
+	}
+	assertJSONKeys(t, "status", stdout, "cache_bytes", "catalog_backup_sequence", "catalog_remote", "data_remote", "degraded", "pinned_objects_missing", "segments", "staged_bytes", "staging_cap_bytes")
+	if !strings.Contains(stdout, `"failing": false`) {
+		t.Fatalf("status stdout does not report the remotes as not failing:\n%s", stdout)
+	}
+	code, stdout, stderr = runCLI("flush", "--admin-sock", sockPath)
+	var flushed flushReport
+	if err := json.Unmarshal([]byte(stdout), &flushed); code != 0 || err != nil || flushed.CatalogBackupSequence <= status.CatalogBackupSequence {
+		t.Fatalf("flush = exit %d, report (%+v, %v), stderr %q; want a newer catalog backup sequence than %d", code, flushed, err, stderr, status.CatalogBackupSequence)
+	}
+	assertJSONKeys(t, "flush", stdout, "catalog_backup_sequence")
+	code, stdout, stderr = runCLI("compact", "--admin-sock", sockPath)
+	if code != 0 {
+		t.Fatalf("compact = exit %d, stderr %q; want 0", code, stderr)
+	}
+	assertJSONKeys(t, "compact", stdout,
+		"draining_segments_removed", "draining_segments_skipped_drain_delay", "draining_segments_skipped_in_use",
+		"objects_purged", "orphan_segments_removed", "orphan_segments_skipped_min_age",
+		"segments_compacted", "segments_eligible", "segments_skipped_min_segment_age", "segments_skipped_tombstone_grace", "segments_written")
 
 	// Also verify JSON payload returned by POST /delete-repo directly.
 	rec := httptest.NewRecorder()
@@ -529,25 +599,31 @@ func TestDeleteRepoOnlineAndOfflineRoundtrip(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /delete-repo?repo=alice/laptop status = %d, want 200", rec.Code)
 	}
-	var payload struct {
-		Repo         string `json:"repo"`
-		Tombstoned   int64  `json:"tombstoned"`
-		LocksRemoved int    `json:"locks_removed"`
-	}
+	var payload deleteRepoReport
 	if err := json.NewDecoder(rec.Body).Decode(&payload); err != nil {
 		t.Fatal(err)
 	}
-	if payload.Repo != "alice/laptop" || payload.Tombstoned != 1 || payload.LocksRemoved != 0 {
+	if payload.Repo != "alice/laptop" || payload.ObjectsTombstoned != 1 || payload.ResticLocksRemoved != 0 {
 		t.Fatalf("unexpected delete-repo JSON payload: %+v", payload)
 	}
 
 	_ = srv.Close()
 	_ = st.Close()
 
+	// Direct mode without a data remote changes the catalog, reports that no
+	// catalog backup holds the change, and says who will publish it.
+	code, stdout, stderr = runCLI("undelete", "--data-dir", dataDir, "--repo", "alice/laptop", "--since", "1h")
+	var undeletedDirectly undeleteReport
+	if err := json.Unmarshal([]byte(stdout), &undeletedDirectly); code != 0 || err != nil || undeletedDirectly.ObjectsUndeleted != 1 || undeletedDirectly.CatalogBackupSequence != nil {
+		t.Fatalf("direct undelete without a data remote = exit %d, report (%+v, %v); want 1 undeleted object and a null catalog backup sequence", code, undeletedDirectly, err)
+	}
+	if !strings.Contains(stdout, `"catalog_backup_sequence": null`) || !strings.Contains(stderr, "hint: "+catalogBackupPendingHint+"\n") {
+		t.Fatalf("direct undelete without a data remote: stdout %s, stderr %q; want a null sequence and the pending-backup hint", stdout, stderr)
+	}
+
 	// Offline path: invalid --catalog-backup-key-file must fail before mutating store or removing locks,
 	// as a failed operation: one error line, no usage hint, exit 1.
-	code, _, stderr := runCLI("delete-repo",
-		"--admin-sock", filepath.Join(t.TempDir(), "missing.sock"),
+	code, _, stderr = runCLI("delete-repo",
 		"--data-dir", dataDir,
 		"--data-remote", remoteDir,
 		"--catalog-backup-key-file", filepath.Join(t.TempDir(), "nonexistent.key"),
@@ -559,7 +635,6 @@ func TestDeleteRepoOnlineAndOfflineRoundtrip(t *testing.T) {
 
 	// Offline path: delete "bob" with daemon stopped and verify meta-{seq} advances on remoteDir.
 	if code, _, stderr := runCLI("delete-repo",
-		"--admin-sock", filepath.Join(t.TempDir(), "missing.sock"),
 		"--data-dir", dataDir,
 		"--data-remote", remoteDir,
 		"--repo", "bob",
@@ -571,7 +646,6 @@ func TestDeleteRepoOnlineAndOfflineRoundtrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = st2.Close() }()
 	if exists, _ := st2.RepoExists(ctx, "bob"); exists {
 		t.Fatal("bob must not exist after offline delete-repo")
 	}
@@ -581,5 +655,102 @@ func TestDeleteRepoOnlineAndOfflineRoundtrip(t *testing.T) {
 	seqAfterOffline, _ := st2.MetaSeq(ctx)
 	if seqAfterOffline <= seqAfterOnline {
 		t.Fatalf("expected meta_seq to advance after offline delete-repo: before=%d after=%d", seqAfterOnline, seqAfterOffline)
+	}
+	_ = st2.Close()
+
+	// Offline verify exits 0 on a consistent remote and 3 once a segment is missing.
+	verifyArgs := []string{"verify", "--data-dir", dataDir, "--data-remote", remoteDir, "--sample", "100%"}
+	code, stdout, stderr = runCLI(verifyArgs...)
+	if code != 0 || !strings.Contains(stdout, `"missing_segments": []`) || !strings.Contains(stdout, `"failed_samples": []`) {
+		t.Fatalf("offline verify = exit %d, stdout %s, stderr %q; want exit 0 with empty problem lists", code, stdout, stderr)
+	}
+	assertJSONKeys(t, "verify", stdout, "catalog_backup_file", "catalog_backup_verified", "failed_samples", "missing_segments", "samples_checked", "segments_checked", "size_mismatches")
+
+	code, stdout, stderr = runCLI("export", "--all-repos", "--dest", filepath.Join(t.TempDir(), "export"), "--data-remote", remoteDir)
+	if code != 0 {
+		t.Fatalf("export = exit %d, stderr %q; want 0", code, stderr)
+	}
+	assertJSONKeys(t, "export", stdout, "bytes_exported", "objects_already_present", "objects_exported", "objects_from_data_dir", "repos", "segments_read", "segments_with_warnings")
+	code, stdout, stderr = runCLI("bootstrap", "--data-dir", filepath.Join(t.TempDir(), "rebuilt"), "--data-remote", remoteDir)
+	if code != 0 {
+		t.Fatalf("bootstrap = exit %d, stderr %q; want 0", code, stderr)
+	}
+	assertJSONKeys(t, "bootstrap", stdout, "catalog_backup_sequence", "segments")
+
+	segmentFiles, err := filepath.Glob(filepath.Join(remoteDir, "segments", "*.seg"))
+	if err != nil || len(segmentFiles) == 0 {
+		t.Fatalf("list remote segments = (%v, %v), want at least one", segmentFiles, err)
+	}
+	if err := os.Remove(segmentFiles[0]); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, _ = runCLI(verifyArgs...)
+	var verified proxy.VerifyReport
+	if err := json.Unmarshal([]byte(stdout), &verified); code != 3 || err != nil || len(verified.MissingSegments) != 1 {
+		t.Fatalf("offline verify with a missing segment = exit %d, report (%+v, %v); want exit 3 and one missing segment", code, verified, err)
+	}
+}
+
+// assertJSONKeys pins the key names of a command's JSON result, which scripts
+// depend on and which decoding into the production types would not check.
+func assertJSONKeys(t *testing.T, command, stdout string, wantKeys ...string) {
+	t.Helper()
+	var result map[string]any
+	if err := json.Unmarshal([]byte(stdout), &result); err != nil {
+		t.Fatalf("%s stdout is not one JSON object: %v\n%s", command, err, stdout)
+	}
+	gotKeys := slices.Sorted(maps.Keys(result))
+	if !slices.Equal(gotKeys, wantKeys) {
+		t.Errorf("%s result keys = %v, want %v", command, gotKeys, wantKeys)
+	}
+}
+
+func TestDaemonFailureAndItsHintReachTheCommand(t *testing.T) {
+	socketPath := filepath.Join(t.TempDir(), "admin.sock")
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	daemonFailure := fmt.Errorf("flush: %w", proxy.ErrSplitBrainFence)
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeAdminFailure(w, daemonFailure)
+	})}
+	go func() { _ = server.Serve(listener) }()
+	defer func() { _ = server.Close() }()
+
+	exitCode, stdout, stderr := runCLI("flush", "--admin-sock", socketPath)
+	wantStderr := "error: " + daemonFailure.Error() + "\nhint: " + hintFor(daemonFailure) + "\n"
+	if exitCode != 1 || stdout != "" || stderr != wantStderr || hintFor(daemonFailure) == "" {
+		t.Fatalf("flush against a failing daemon = exit %d, stdout %q, stderr %q; want exit 1 and %q", exitCode, stdout, stderr, wantStderr)
+	}
+}
+
+func TestDaemonCommandsReportThatNoDaemonIsListening(t *testing.T) {
+	missingSocket := filepath.Join(t.TempDir(), "admin.sock")
+	wantStderr := "error: no daemon is listening on " + missingSocket + "\n" +
+		"hint: " + hintFor(errNoDaemonListening) + "\n"
+	for _, args := range [][]string{
+		{"status", "--admin-sock", missingSocket},
+		{"flush", "--admin-sock", missingSocket},
+		{"undelete", "--admin-sock", missingSocket},
+	} {
+		exitCode, stdout, stderr := runCLI(args...)
+		if exitCode != 1 || stdout != "" || stderr != wantStderr {
+			t.Errorf("%v = exit %d, stdout %q, stderr %q; want exit 1 and %q", args, exitCode, stdout, stderr, wantStderr)
+		}
+	}
+}
+
+func TestDirectModeRefusesADirectoryWithoutACatalog(t *testing.T) {
+	emptyDir := t.TempDir()
+	wantStderr := "error: no catalog found in " + emptyDir + "\n" +
+		"hint: --data-dir must be the data directory of a stopped daemon; 'segproxy bootstrap' rebuilds one from the remotes\n"
+	exitCode, stdout, stderr := runCLI("undelete", "--data-dir", emptyDir)
+	if exitCode != 1 || stdout != "" || stderr != wantStderr {
+		t.Fatalf("undelete --data-dir <empty> = exit %d, stdout %q, stderr %q; want exit 1 and %q", exitCode, stdout, stderr, wantStderr)
+	}
+	entries, err := os.ReadDir(emptyDir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("directory after refusal = (%v, %v), want it left empty", entries, err)
 	}
 }

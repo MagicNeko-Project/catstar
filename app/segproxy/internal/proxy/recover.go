@@ -628,12 +628,12 @@ type BootstrapConfig struct {
 // Bootstrap rebuilds an empty or wiped dataDir from the highest valid remote meta-{seq} snapshot,
 // replays any newer tail .seg files, rotates writer_id, and publishes meta-(max_seen+1).
 // Local meta/ files hydrate lazily on serve startup, in the background, or on read.
-func Bootstrap(ctx context.Context, cfg BootstrapConfig) error {
+func Bootstrap(ctx context.Context, cfg BootstrapConfig) (BootstrapReport, error) {
 	if cfg.DataDir == "" || cfg.DataRemote == nil {
-		return errors.New("BootstrapConfig missing DataDir or DataRemote")
+		return BootstrapReport{}, errors.New("BootstrapConfig missing DataDir or DataRemote")
 	}
 	if len(cfg.MetaKey) != 0 && len(cfg.MetaKey) != store.MetaKeySize {
-		return fmt.Errorf("meta key must be %d bytes, got %d", store.MetaKeySize, len(cfg.MetaKey))
+		return BootstrapReport{}, fmt.Errorf("meta key must be %d bytes, got %d", store.MetaKeySize, len(cfg.MetaKey))
 	}
 	metaRemote := cfg.MetaRemote
 	if metaRemote == nil {
@@ -646,12 +646,12 @@ func Bootstrap(ctx context.Context, cfg BootstrapConfig) error {
 
 	lock, err := store.AcquireLock(cfg.DataDir)
 	if err != nil {
-		return err
+		return BootstrapReport{}, err
 	}
 	defer func() { _ = lock.Release() }()
 
 	if err := store.EnsureLayout(cfg.DataDir); err != nil {
-		return err
+		return BootstrapReport{}, err
 	}
 
 	tmpDir := filepath.Join(cfg.DataDir, "tmp")
@@ -661,24 +661,24 @@ func Bootstrap(ctx context.Context, cfg BootstrapConfig) error {
 	// Download and verify a valid snapshot and pre-flight both remotes BEFORE wiping local state.
 	restoredMeta, err := restoreLatestMetaSnapshot(ctx, metaRemote, tmpDir, stagedDB, cfg.MetaKey, logger)
 	if err != nil {
-		return err
+		return BootstrapReport{}, err
 	}
 	if _, err := cfg.DataRemote.List(ctx, "/segments"); err != nil && !errors.Is(err, remote.ErrNotFound) {
-		return fmt.Errorf("list remote /segments/: %w", err)
+		return BootstrapReport{}, fmt.Errorf("list remote /segments/: %w", err)
 	}
 	if err := metaRemote.EnsureDirs(ctx, "meta"); err != nil {
-		return fmt.Errorf("ensure remote /meta/: %w", err)
+		return BootstrapReport{}, fmt.Errorf("ensure remote /meta/: %w", err)
 	}
 
 	clearDirFiles(filepath.Join(cfg.DataDir, "meta"))
 	clearDirFiles(filepath.Join(cfg.DataDir, "staging"))
 	clearDirFiles(filepath.Join(cfg.DataDir, "cache"))
 
-	dbPath := filepath.Join(cfg.DataDir, "meta.db")
+	dbPath := store.CatalogPath(cfg.DataDir)
 	_ = os.Remove(dbPath + "-wal")
 	_ = os.Remove(dbPath + "-shm")
 	if err := os.Rename(stagedDB, dbPath); err != nil {
-		return fmt.Errorf("install restored meta.db: %w", err)
+		return BootstrapReport{}, fmt.Errorf("install restored meta.db: %w", err)
 	}
 	purgeTempFiles(tmpDir, false)
 	maxSeenSeq := restoredMeta.MaxSeenSeq
@@ -686,33 +686,33 @@ func Bootstrap(ctx context.Context, cfg BootstrapConfig) error {
 
 	st, err := store.Open(cfg.DataDir)
 	if err != nil {
-		return err
+		return BootstrapReport{}, err
 	}
 	defer func() { _ = st.Close() }()
 
 	if purged, err := st.PurgeUnuploadedOnBootstrap(ctx); err != nil {
-		return fmt.Errorf("purge unuploaded staged rows: %w", err)
+		return BootstrapReport{}, fmt.Errorf("purge unuploaded staged rows: %w", err)
 	} else if purged > 0 {
 		logger.Info("purged un-uploaded staged rows from restored snapshot", "count", purged)
 	}
 
 	// Replay any tail .seg files not yet indexed in the restored snapshot.
 	if err := replayTailSegments(ctx, st, cfg.DataRemote, logger); err != nil {
-		return fmt.Errorf("replay tail segments: %w", err)
+		return BootstrapReport{}, fmt.Errorf("replay tail segments: %w", err)
 	}
 
 	// Rotate writer_id and publish meta-(maxSeenSeq+1) to fence any stale zombie writer.
 	if _, err := st.RotateWriterID(ctx); err != nil {
-		return err
+		return BootstrapReport{}, err
 	}
 	if err := st.AdvanceMetaSeq(ctx, maxSeenSeq); err != nil {
-		return err
+		return BootstrapReport{}, err
 	}
 
 	sb := NewStagingBudget(cfg.StagingCap, 0)
 	cm, err := NewCacheManager(st, cfg.DiskCap, sb)
 	if err != nil {
-		return err
+		return BootstrapReport{}, err
 	}
 	fl, err := NewFlusher(FlusherConfig{
 		Store:      st,
@@ -724,18 +724,40 @@ func Bootstrap(ctx context.Context, cfg BootstrapConfig) error {
 		Logger:     logger,
 	})
 	if err != nil {
-		return err
+		return BootstrapReport{}, err
 	}
 	fl.MarkMetaDirty()
 	if err := fl.PublishMetaTakeover(ctx); err != nil {
-		return fmt.Errorf("publish post-bootstrap snapshot: %w", err)
+		return BootstrapReport{}, fmt.Errorf("publish post-bootstrap snapshot: %w", err)
 	}
 
 	// Clean up any corrupt trailing snapshots identified during fallback.
 	for _, bad := range badMetaName {
 		_ = metaRemote.Delete(ctx, "/meta/"+bad)
 	}
-	return nil
+	return readBootstrapReport(ctx, st)
+}
+
+// BootstrapReport summarizes a data directory rebuilt from the remotes.
+type BootstrapReport struct {
+	Segments              int    `json:"segments"`
+	CatalogBackupSequence uint64 `json:"catalog_backup_sequence"`
+}
+
+// readBootstrapReport runs after the rebuild has been published, so it does
+// not honour cancellation: an interrupt at that point must not report a
+// finished rebuild as failed.
+func readBootstrapReport(ctx context.Context, st *store.Store) (BootstrapReport, error) {
+	ctx = context.WithoutCancel(ctx)
+	segments, err := st.ActiveSegments(ctx)
+	if err != nil {
+		return BootstrapReport{}, err
+	}
+	sequence, err := st.MetaSeq(ctx)
+	if err != nil {
+		return BootstrapReport{}, err
+	}
+	return BootstrapReport{Segments: len(segments), CatalogBackupSequence: sequence}, nil
 }
 
 func downloadToFile(ctx context.Context, r remote.RemoteStore, remotePath, dstPath string) error {
@@ -811,12 +833,12 @@ func replayTailSegments(ctx context.Context, st *store.Store, dataRemote remote.
 }
 
 // RebuildFromSegments performs catastrophic recovery by scanning raw 48-byte RSEG headers across all remote .seg files.
-func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) error {
+func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) (BootstrapReport, error) {
 	if cfg.DataDir == "" || cfg.DataRemote == nil {
-		return errors.New("RebuildFromSegments missing DataDir or DataRemote")
+		return BootstrapReport{}, errors.New("RebuildFromSegments missing DataDir or DataRemote")
 	}
 	if len(cfg.MetaKey) != 0 && len(cfg.MetaKey) != store.MetaKeySize {
-		return fmt.Errorf("meta key must be %d bytes, got %d", store.MetaKeySize, len(cfg.MetaKey))
+		return BootstrapReport{}, fmt.Errorf("meta key must be %d bytes, got %d", store.MetaKeySize, len(cfg.MetaKey))
 	}
 	metaRemote := cfg.MetaRemote
 	if metaRemote == nil {
@@ -830,38 +852,38 @@ func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) error {
 
 	lock, err := store.AcquireLock(cfg.DataDir)
 	if err != nil {
-		return err
+		return BootstrapReport{}, err
 	}
 	defer func() { _ = lock.Release() }()
 
 	// Pre-flight remote endpoints before wiping any existing local state.
 	entries, err := cfg.DataRemote.List(ctx, "/segments")
 	if err != nil && !errors.Is(err, remote.ErrNotFound) {
-		return fmt.Errorf("list remote /segments/: %w", err)
+		return BootstrapReport{}, fmt.Errorf("list remote /segments/: %w", err)
 	}
 	if err := metaRemote.EnsureDirs(ctx, "meta"); err != nil {
-		return fmt.Errorf("ensure remote /meta/: %w", err)
+		return BootstrapReport{}, fmt.Errorf("ensure remote /meta/: %w", err)
 	}
 	metaEntries, err := metaRemote.List(ctx, "/meta")
 	if err != nil && !errors.Is(err, remote.ErrNotFound) {
-		return fmt.Errorf("list remote /meta/: %w", err)
+		return BootstrapReport{}, fmt.Errorf("list remote /meta/: %w", err)
 	}
 
 	if err := store.EnsureLayout(cfg.DataDir); err != nil {
-		return err
+		return BootstrapReport{}, err
 	}
 	clearDirFiles(filepath.Join(cfg.DataDir, "meta"))
 	clearDirFiles(filepath.Join(cfg.DataDir, "staging"))
 	clearDirFiles(filepath.Join(cfg.DataDir, "cache"))
 	// Reset meta.db for clean catastrophic rebuild.
-	dbPath := filepath.Join(cfg.DataDir, "meta.db")
+	dbPath := store.CatalogPath(cfg.DataDir)
 	_ = os.Remove(dbPath)
 	_ = os.Remove(dbPath + "-wal")
 	_ = os.Remove(dbPath + "-shm")
 
 	st, err := store.Open(cfg.DataDir)
 	if err != nil {
-		return err
+		return BootstrapReport{}, err
 	}
 	defer func() { _ = st.Close() }()
 
@@ -870,7 +892,7 @@ func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) error {
 	for _, segID := range segIDs {
 		warn, err := scanAndApplySegment(ctx, st, cfg.DataRemote, segID, true, logger)
 		if err != nil {
-			return fmt.Errorf("scan segment %s: %w", segID, err)
+			return BootstrapReport{}, fmt.Errorf("scan segment %s: %w", segID, err)
 		}
 		if warn != nil {
 			logger.Warn("segment scan ended with warning", "seg_id", segID, "err", warn)
@@ -883,16 +905,16 @@ func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) error {
 		maxRemoteSeq = parsed[len(parsed)-1].Seq
 	}
 	if _, err := st.RotateWriterID(ctx); err != nil {
-		return err
+		return BootstrapReport{}, err
 	}
 	if err := st.AdvanceMetaSeq(ctx, maxRemoteSeq); err != nil {
-		return err
+		return BootstrapReport{}, err
 	}
 
 	sb := NewStagingBudget(cfg.StagingCap, 0)
 	cm, err := NewCacheManager(st, cfg.DiskCap, sb)
 	if err != nil {
-		return err
+		return BootstrapReport{}, err
 	}
 	fl, err := NewFlusher(FlusherConfig{
 		Store:      st,
@@ -904,10 +926,13 @@ func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) error {
 		Logger:     logger,
 	})
 	if err != nil {
-		return err
+		return BootstrapReport{}, err
 	}
 	fl.MarkMetaDirty()
-	return fl.PublishMetaTakeover(ctx)
+	if err := fl.PublishMetaTakeover(ctx); err != nil {
+		return BootstrapReport{}, err
+	}
+	return readBootstrapReport(ctx, st)
 }
 
 func scanAndApplySegment(ctx context.Context, st *store.Store, dataRemote remote.RemoteStore, segID string, writePinnedMeta bool, logger *slog.Logger) (warn error, err error) {

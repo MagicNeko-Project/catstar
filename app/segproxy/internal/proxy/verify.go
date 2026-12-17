@@ -29,14 +29,20 @@ type VerifyConfig struct {
 
 // VerifyReport summarizes remote consistency and sample verification results.
 type VerifyReport struct {
-	ActiveSegments   int      `json:"active_segments"`
-	MissingSegments  []string `json:"missing_segments,omitempty"`
-	SizeMismatches   []string `json:"size_mismatches,omitempty"`
-	LatestMetaFile   string   `json:"latest_meta_file,omitempty"`
-	MetaVerified     bool     `json:"meta_verified"`
-	MetaError        string   `json:"meta_error,omitempty"`
-	SamplesAttempted int      `json:"samples_attempted"`
-	SamplesFailed    []string `json:"samples_failed,omitempty"`
+	ActiveSegments   int      `json:"segments_checked"`
+	MissingSegments  []string `json:"missing_segments"`
+	SizeMismatches   []string `json:"size_mismatches"`
+	LatestMetaFile   string   `json:"catalog_backup_file,omitempty"`
+	MetaVerified     bool     `json:"catalog_backup_verified"`
+	MetaError        string   `json:"catalog_backup_error,omitempty"`
+	SamplesAttempted int      `json:"samples_checked"`
+	SamplesFailed    []string `json:"failed_samples"`
+}
+
+// HasProblems reports whether any check failed or could not be completed.
+func (r VerifyReport) HasProblems() bool {
+	catalogBackupUnverified := r.LatestMetaFile != "" && !r.MetaVerified
+	return len(r.MissingSegments) > 0 || len(r.SizeMismatches) > 0 || len(r.SamplesFailed) > 0 || r.MetaError != "" || catalogBackupUnverified
 }
 
 // Verify performs read-only remote inventory verification and optional SHA-256 range sampling.
@@ -49,7 +55,12 @@ func Verify(ctx context.Context, cfg VerifyConfig) (VerifyReport, error) {
 		metaRemote = cfg.DataRemote
 	}
 
-	var report VerifyReport
+	// The problem lists start empty rather than nil so the report always encodes them as JSON arrays.
+	report := VerifyReport{
+		MissingSegments: []string{},
+		SizeMismatches:  []string{},
+		SamplesFailed:   []string{},
+	}
 
 	activeSegs, err := cfg.Store.ActiveSegments(ctx)
 	if err != nil {
@@ -75,7 +86,7 @@ func Verify(ctx context.Context, cfg VerifyConfig) (VerifyReport, error) {
 			continue
 		}
 		if ent.Size >= 0 && ent.Size != seg.TotalBytes {
-			report.SizeMismatches = append(report.SizeMismatches, fmt.Sprintf("%s (local=%d remote=%d)", seg.SegID, seg.TotalBytes, ent.Size))
+			report.SizeMismatches = append(report.SizeMismatches, fmt.Sprintf("%s (catalog %d bytes, remote %d bytes)", seg.SegID, seg.TotalBytes, ent.Size))
 		}
 	}
 
@@ -119,6 +130,9 @@ func Verify(ctx context.Context, cfg VerifyConfig) (VerifyReport, error) {
 		if k > 0 {
 			perm := rand.Perm(len(objs))
 			for i := range k {
+				if err := ctx.Err(); err != nil {
+					return report, err
+				}
 				obj := objs[perm[i]]
 				pinnedSegID := ""
 				if cfg.Pins != nil && obj.Size > 0 {
@@ -150,6 +164,11 @@ func Verify(ctx context.Context, cfg VerifyConfig) (VerifyReport, error) {
 		}
 	}
 
+	// A check cut short by cancellation records its last read as a failure;
+	// that is an interrupted run, not a problem found on the remotes.
+	if err := ctx.Err(); err != nil {
+		return report, err
+	}
 	return report, nil
 }
 

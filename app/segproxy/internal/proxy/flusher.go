@@ -61,20 +61,20 @@ type FlusherConfig struct {
 	Logger                  *slog.Logger
 }
 
-// RemoteHealth describes the observed health and backoff state of a remote endpoint.
+// RemoteHealth describes whether a remote is failing and when it is retried.
 type RemoteHealth struct {
-	OK           bool   `json:"ok"`
-	BackoffUntil string `json:"backoff_until,omitempty"`
+	Failing      bool   `json:"failing"`
+	BackoffUntil string `json:"retry_at,omitempty"`
 	LastError    string `json:"last_error,omitempty"`
 }
 
 // FlusherStatus summarizes background remote health and pending recovery work for admin status.
 type FlusherStatus struct {
-	Degraded            bool         `json:"degraded"`
-	SegmentsDirReady    bool         `json:"segments_dir_ready"`
-	UnhydratedMetaCount int          `json:"unhydrated_meta_count"`
-	DataRemote          RemoteHealth `json:"data_remote"`
-	MetaRemote          RemoteHealth `json:"meta_remote"`
+	Degraded            bool
+	SegmentsDirReady    bool
+	UnhydratedMetaCount int
+	DataRemote          RemoteHealth
+	MetaRemote          RemoteHealth
 }
 
 type outageBackoff struct {
@@ -124,10 +124,10 @@ func (b *outageBackoff) health(now time.Time) RemoteHealth {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.lastErr == "" && (b.until.IsZero() || !now.Before(b.until)) {
-		return RemoteHealth{OK: true}
+		return RemoteHealth{}
 	}
 	h := RemoteHealth{
-		OK:        false,
+		Failing:   true,
 		LastError: b.lastErr,
 	}
 	if !b.until.IsZero() && now.Before(b.until) {
@@ -296,7 +296,7 @@ func (f *Flusher) StatusSnapshot() FlusherStatus {
 	metaH := f.metaBackoff.health(now)
 	unhydrated := int(f.unhydratedMeta.Load())
 	return FlusherStatus{
-		Degraded:            !dataH.OK || !metaH.OK || unhydrated > 0,
+		Degraded:            dataH.Failing || metaH.Failing || unhydrated > 0,
 		SegmentsDirReady:    f.segmentsDirReady.Load(),
 		UnhydratedMetaCount: unhydrated,
 		DataRemote:          dataH,

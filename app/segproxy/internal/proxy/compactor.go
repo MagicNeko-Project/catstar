@@ -196,17 +196,17 @@ func (c *Compactor) Run(ctx context.Context) {
 
 // CompactReport summarizes work performed and segments held back by safety gates during one compaction cycle.
 type CompactReport struct {
-	CandidatesFound       int `json:"candidates_found"`
-	SegmentsRepacked      int `json:"segments_repacked"`
-	NewSegments           int `json:"new_segments"`
-	TombstonesPurged      int `json:"tombstones_purged"`
-	DrainingDeleted       int `json:"draining_deleted"`
-	OrphansDeleted        int `json:"orphans_deleted"`
-	SkippedMinSegmentAge  int `json:"skipped_min_segment_age"`
-	SkippedTombstoneGrace int `json:"skipped_tombstone_grace"`
-	SkippedDrainDelay     int `json:"skipped_drain_delay"`
-	SkippedPinnedDraining int `json:"skipped_pinned_draining"`
-	SkippedOrphanMinAge   int `json:"skipped_orphan_min_age"`
+	CandidatesFound       int `json:"segments_eligible"`
+	SegmentsRepacked      int `json:"segments_compacted"`
+	NewSegments           int `json:"segments_written"`
+	TombstonesPurged      int `json:"objects_purged"`
+	DrainingDeleted       int `json:"draining_segments_removed"`
+	OrphansDeleted        int `json:"orphan_segments_removed"`
+	SkippedMinSegmentAge  int `json:"segments_skipped_min_segment_age"`
+	SkippedTombstoneGrace int `json:"segments_skipped_tombstone_grace"`
+	SkippedDrainDelay     int `json:"draining_segments_skipped_drain_delay"`
+	SkippedPinnedDraining int `json:"draining_segments_skipped_in_use"`
+	SkippedOrphanMinAge   int `json:"orphan_segments_skipped_min_age"`
 }
 
 // CompactOnce runs one full compaction, draining cleanup, and orphan .seg sweep cycle.

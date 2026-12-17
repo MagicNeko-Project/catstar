@@ -53,10 +53,10 @@ type ExportReport struct {
 	Repos           []string `json:"repos,omitempty"`
 	ObjectsExported int64    `json:"objects_exported"`
 	BytesExported   int64    `json:"bytes_exported"`
-	SkippedExisting int64    `json:"skipped_existing,omitempty"`
-	LocalHits       int64    `json:"local_hits"`
-	RemoteSegments  int      `json:"remote_segments"`
-	Warnings        int      `json:"warnings"`
+	SkippedExisting int64    `json:"objects_already_present"`
+	LocalHits       int64    `json:"objects_from_data_dir"`
+	RemoteSegments  int      `json:"segments_read"`
+	Warnings        int      `json:"segments_with_warnings"`
 }
 
 // Export materializes a standard local restic repository into cfg.DestDir without modifying remote state.
@@ -466,7 +466,7 @@ func exportFromLocalDataDir(
 	resume bool,
 	logger *slog.Logger,
 ) (ExportReport, error) {
-	dbPath := filepath.Join(dataDir, "meta.db")
+	dbPath := store.CatalogPath(dataDir)
 	info, err := os.Stat(dbPath)
 	if err != nil || info.IsDir() {
 		return ExportReport{}, fmt.Errorf("local metadata database not found at %s", dbPath)

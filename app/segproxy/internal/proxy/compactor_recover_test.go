@@ -200,7 +200,7 @@ func TestBootstrapFallbackTailReplayAndRebuildFromSegments(t *testing.T) {
 
 	// 1. Cold Bootstrap into fresh directory.
 	bootDir := t.TempDir()
-	if err := Bootstrap(ctx, BootstrapConfig{
+	if _, err := Bootstrap(ctx, BootstrapConfig{
 		DataDir:    bootDir,
 		DataRemote: rem,
 		MetaKey:    key[:],
@@ -261,7 +261,7 @@ func TestBootstrapFallbackTailReplayAndRebuildFromSegments(t *testing.T) {
 	rem.mu.Unlock()
 
 	rebuildDir := t.TempDir()
-	if err := RebuildFromSegments(ctx, BootstrapConfig{
+	if _, err := RebuildFromSegments(ctx, BootstrapConfig{
 		DataDir:    rebuildDir,
 		DataRemote: rem,
 		MetaKey:    key[:],
@@ -423,7 +423,7 @@ func TestCompactorCrashBeforePublishAndFatalRecoveryError(t *testing.T) {
 		return io.NopCloser(strings.NewReader("0123456789")), nil
 	})
 	failRem := &failGetStreamRemote{fullMemRemote: rem}
-	err = RebuildFromSegments(ctx, BootstrapConfig{
+	_, err = RebuildFromSegments(ctx, BootstrapConfig{
 		DataDir:    t.TempDir(),
 		DataRemote: failRem,
 		DiskCap:    64 << 20,
@@ -489,7 +489,7 @@ func TestRebuildFromSegmentsEnsuresMetaDirOnStrictWebDAV(t *testing.T) {
 	rem.metaDirExists.Store(false)
 
 	rebuildDir := t.TempDir()
-	if err := RebuildFromSegments(ctx, BootstrapConfig{
+	if _, err := RebuildFromSegments(ctx, BootstrapConfig{
 		DataDir:    rebuildDir,
 		DataRemote: rem,
 		DiskCap:    16 << 20,
@@ -560,7 +560,7 @@ func TestBootstrapAndExportFailFastOnKeyMismatchAndPreserveLocalState(t *testing
 	_ = os.WriteFile(sentinelDB, []byte("old-db"), 0o600)
 
 	// Missing key must fail fast with ErrKeyRequired, preserve local sentinels, and NOT delete seq=2!
-	err = Bootstrap(ctx, BootstrapConfig{
+	_, err = Bootstrap(ctx, BootstrapConfig{
 		DataDir:    targetDir,
 		DataRemote: rem,
 		MetaKey:    nil,
@@ -591,7 +591,7 @@ func TestBootstrapAndExportFailFastOnKeyMismatchAndPreserveLocalState(t *testing
 
 	// Unencrypted latest with key configured must fail fast with ErrUnencryptedSnapshot.
 	_ = rem.Delete(ctx, "/meta/meta-000000000002.db.zst.enc")
-	err = Bootstrap(ctx, BootstrapConfig{
+	_, err = Bootstrap(ctx, BootstrapConfig{
 		DataDir:    targetDir,
 		DataRemote: rem,
 		MetaKey:    metaKey[:],
@@ -959,7 +959,7 @@ func TestMultiRepoMixedSegmentCoalesceCompactRebuildAndExport(t *testing.T) {
 		_ = rem.Delete(ctx, "/meta/"+m.Name)
 	}
 	rebDir := t.TempDir()
-	if err := RebuildFromSegments(ctx, BootstrapConfig{
+	if _, err := RebuildFromSegments(ctx, BootstrapConfig{
 		DataDir:    rebDir,
 		DataRemote: rem,
 		DiskCap:    64 << 20,
@@ -1313,7 +1313,7 @@ func TestBootstrapTailReplayPreservesCompactedTombstone(t *testing.T) {
 	_ = rem.Delete(ctx, "/meta/"+MetaSnapshotFilename(3, false))
 
 	bootDir := t.TempDir()
-	if err := Bootstrap(ctx, BootstrapConfig{
+	if _, err := Bootstrap(ctx, BootstrapConfig{
 		DataDir:    bootDir,
 		DataRemote: rem,
 		DiskCap:    64 << 20,
@@ -1913,7 +1913,7 @@ func TestRawRecoveryAndFallbackWarnOnDeletedSnapshots(t *testing.T) {
 
 	// 2) RebuildFromSegments warns loudly about tombstone resurrection.
 	var rebuildLogs bytes.Buffer
-	if err := RebuildFromSegments(ctx, BootstrapConfig{
+	if _, err := RebuildFromSegments(ctx, BootstrapConfig{
 		DataDir:    t.TempDir(),
 		DataRemote: rem,
 		DiskCap:    64 << 20,
@@ -1935,7 +1935,7 @@ func TestRawRecoveryAndFallbackWarnOnDeletedSnapshots(t *testing.T) {
 		t.Fatal(err)
 	}
 	var bootLogs bytes.Buffer
-	if err := Bootstrap(ctx, BootstrapConfig{
+	if _, err := Bootstrap(ctx, BootstrapConfig{
 		DataDir:    t.TempDir(),
 		DataRemote: rem,
 		DiskCap:    64 << 20,

@@ -139,12 +139,17 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
+// CatalogPath returns the location of the catalog database inside dataDir.
+func CatalogPath(dataDir string) string {
+	return filepath.Join(dataDir, "meta.db")
+}
+
 // Open initializes or opens meta.db under dataDir.
 func Open(dataDir string) (*Store, error) {
 	if err := EnsureLayout(dataDir); err != nil {
 		return nil, err
 	}
-	dbPath := filepath.Join(dataDir, "meta.db")
+	dbPath := CatalogPath(dataDir)
 
 	writerDSN := buildSQLiteDSN(dbPath, false)
 	writer, err := sql.Open("sqlite", writerDSN)

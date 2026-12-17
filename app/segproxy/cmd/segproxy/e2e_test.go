@@ -564,8 +564,12 @@ func TestE2EResticLifecycleAndRecovery(t *testing.T) {
 	dav.modTime["/meta/meta-000000000999.db.zst.enc"] = time.Now().UTC()
 	dav.mu.Unlock()
 
-	if err := exec.Command(binPath, "flush", "--admin-sock", procBoot.adminSock).Run(); err == nil {
+	flushOutput, err := exec.Command(binPath, "flush", "--admin-sock", procBoot.adminSock).CombinedOutput()
+	if err == nil {
 		t.Fatal("expected flush to fail when split-brain fence triggers")
+	}
+	if !strings.Contains(string(flushOutput), "\nhint: another writer has published to the catalog remote") {
+		t.Fatalf("expected the daemon's hint to reach the flush command, got:\n%s", flushOutput)
 	}
 	select {
 	case <-procBoot.done:
@@ -864,14 +868,14 @@ func TestE2EAllReposExportAndDeleteRepoLifecycle(t *testing.T) {
 		t.Fatalf("export --all-repos --resume failed: %v\n%s", err, outResume)
 	}
 	var resumeReport struct {
-		ObjectsExported int64 `json:"objects_exported"`
-		SkippedExisting int64 `json:"skipped_existing"`
+		ObjectsExported       int64 `json:"objects_exported"`
+		ObjectsAlreadyPresent int64 `json:"objects_already_present"`
 	}
 	if err := json.Unmarshal(outResume, &resumeReport); err != nil {
 		t.Fatalf("parse resume report: %v\n%s", err, outResume)
 	}
-	if resumeReport.ObjectsExported != 0 || resumeReport.SkippedExisting == 0 {
-		t.Fatalf("resume report = %+v, want ObjectsExported=0 SkippedExisting>0", resumeReport)
+	if resumeReport.ObjectsExported != 0 || resumeReport.ObjectsAlreadyPresent == 0 {
+		t.Fatalf("resume report = %+v, want ObjectsExported=0 ObjectsAlreadyPresent>0", resumeReport)
 	}
 
 	// Delete alice/laptop via admin socket: alice/laptop becomes unavailable while root remains intact.
