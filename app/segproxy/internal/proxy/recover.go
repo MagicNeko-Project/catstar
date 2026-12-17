@@ -18,7 +18,7 @@ import (
 	"github.com/MagicNeko-Project/segproxy/internal/store"
 )
 
-var errRemoteRead = errors.New("remote data read failed")
+var errRemoteRead = errors.New("read from data remote")
 
 // StartupRecover cleans transient scratch files, rolls FLUSHING rows back to STAGED,
 // enforces the single-writer fence against /meta/, reconciles staging/cache, and heals missing meta/ files.
@@ -39,10 +39,10 @@ func StartupRecover(
 	}
 	_, remErr, err := HydrateMissingPinnedMetaBestEffort(ctx, st, dataRemote, logger)
 	if err != nil {
-		return fmt.Errorf("hydrate pinned metadata: %w", err)
+		return err
 	}
 	if remErr != nil {
-		return fmt.Errorf("hydrate pinned metadata: %w", remErr)
+		return fmt.Errorf("fetch pinned objects: %w", remErr)
 	}
 	return nil
 }
@@ -69,19 +69,19 @@ func StartupRecoverLocalAndFence(
 
 	reverted, err := st.RevertAllFlushing(ctx)
 	if err != nil {
-		return fmt.Errorf("revert flushing objects: %w", err)
+		return fmt.Errorf("return an interrupted flush to staging: %w", err)
 	}
 	if reverted > 0 {
 		logger.Info("reverted interrupted FLUSHING objects to STAGED", "count", reverted)
 	}
 
 	if err := reconcileOrphanStagingFiles(ctx, st, cacheMgr, logger); err != nil {
-		return fmt.Errorf("reconcile staging files: %w", err)
+		return fmt.Errorf("reconcile staging with the catalog: %w", err)
 	}
 
 	stagedBytes, err := st.StagedAndFlushingDataBytes(ctx)
 	if err != nil {
-		return fmt.Errorf("compute staged data bytes: %w", err)
+		return fmt.Errorf("measure staged data: %w", err)
 	}
 	staging.SetUsed(stagedBytes)
 
@@ -159,7 +159,7 @@ func reconcileOrphanStagingFiles(ctx context.Context, st *store.Store, cacheMgr 
 		if parsed {
 			rec, found, lerr := st.LookupObjectAnyState(ctx, repo, objType, objName)
 			if lerr != nil {
-				return fmt.Errorf("lookup unreferenced staging file %s: %w", name, lerr)
+				return fmt.Errorf("look up staging file %s: %w", name, lerr)
 			}
 			if found && rec.SyncState == "REMOTE" {
 				if objType == format.TypeData && rec.LiveState == "ACTIVE" {
@@ -252,7 +252,7 @@ func readRemoteMetaHeader(ctx context.Context, metaRemote remote.RemoteStore, e 
 		if errors.Is(err, remote.ErrRangeUnsatisfiable) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 			return format.RMETHeader{}, metaHeaderPartial, nil
 		}
-		return format.RMETHeader{}, 0, fmt.Errorf("read remote snapshot %s: %w", e.Name, err)
+		return format.RMETHeader{}, 0, fmt.Errorf("read catalog backup %s: %w", e.Name, err)
 	}
 	var raw [format.RMETHeaderSize]byte
 	_, rerr := io.ReadFull(rc, raw[:])
@@ -264,7 +264,7 @@ func readRemoteMetaHeader(ctx context.Context, metaRemote remote.RemoteStore, e 
 		if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
 			return format.RMETHeader{}, metaHeaderPartial, nil
 		}
-		return format.RMETHeader{}, 0, fmt.Errorf("read snapshot header %s: %w", e.Name, rerr)
+		return format.RMETHeader{}, 0, fmt.Errorf("read catalog backup header %s: %w", e.Name, rerr)
 	}
 	hdr, herr := format.DecodeRMETHeader(raw[:])
 	if herr != nil {
@@ -298,7 +298,7 @@ func checkRemoteMetaFenceWithOpts(ctx context.Context, st *store.Store, metaRemo
 		return fenceCheckResult{localSeq: localSeq, writerID: writerID, metaDirMissing: true}, nil
 	}
 	if err != nil {
-		return fenceCheckResult{}, fmt.Errorf("fence check list /meta/: %w", err)
+		return fenceCheckResult{}, fmt.Errorf("list catalog backups: %w", err)
 	}
 	parsed := ParseMetaEntries(entries)
 	if len(parsed) == 0 {
@@ -327,12 +327,12 @@ func checkRemoteMetaFenceWithOpts(ctx context.Context, st *store.Store, metaRemo
 				}
 				switch state {
 				case metaHeaderPartial:
-					return fenceCheckResult{}, fmt.Errorf("%w: remote=%d corrupt or truncated header on %s (verify single-writer isolation, then run 'segproxy bootstrap' to recover)", ErrSplitBrainFence, remoteMaxSeq, e.Name)
+					return fenceCheckResult{}, fmt.Errorf("%w: catalog remote is at sequence %d and its catalog backup %s has a corrupt or truncated header", ErrSplitBrainFence, remoteMaxSeq, e.Name)
 				case metaHeaderUnsupported:
-					return fenceCheckResult{}, fmt.Errorf("%w: remote=%d unsupported header on %s", ErrSplitBrainFence, remoteMaxSeq, e.Name)
+					return fenceCheckResult{}, fmt.Errorf("%w: catalog remote is at sequence %d and its catalog backup %s has an unsupported format", ErrSplitBrainFence, remoteMaxSeq, e.Name)
 				case metaHeaderValid:
 					if hdr.WriterID != writerID || hdr.MetaSeq != remoteMaxSeq {
-						return fenceCheckResult{}, fmt.Errorf("%w: remote=%d writer mismatch on %s", ErrSplitBrainFence, remoteMaxSeq, e.Name)
+						return fenceCheckResult{}, fmt.Errorf("%w: the catalog backup at sequence %d (%s) does not carry this writer's ID and sequence", ErrSplitBrainFence, remoteMaxSeq, e.Name)
 					}
 				}
 			}
@@ -346,7 +346,7 @@ func checkRemoteMetaFenceWithOpts(ctx context.Context, st *store.Store, metaRemo
 	}
 
 	if inflightSeq != remoteMaxSeq {
-		return fenceCheckResult{}, fmt.Errorf("%w: remote=%d > local=%d", ErrSplitBrainFence, remoteMaxSeq, localSeq)
+		return fenceCheckResult{}, fmt.Errorf("%w: catalog remote is at sequence %d, this catalog is at %d", ErrSplitBrainFence, remoteMaxSeq, localSeq)
 	}
 
 	matched := 0
@@ -363,23 +363,23 @@ func checkRemoteMetaFenceWithOpts(ctx context.Context, st *store.Store, metaRemo
 		case metaHeaderPartial:
 			brokenNames = append(brokenNames, e.Name)
 		case metaHeaderUnsupported:
-			return fenceCheckResult{}, fmt.Errorf("%w: remote=%d > local=%d", ErrSplitBrainFence, remoteMaxSeq, localSeq)
+			return fenceCheckResult{}, fmt.Errorf("%w: catalog remote is at sequence %d, this catalog is at %d", ErrSplitBrainFence, remoteMaxSeq, localSeq)
 		case metaHeaderValid:
 			if hdr.WriterID != writerID || hdr.MetaSeq != remoteMaxSeq {
-				return fenceCheckResult{}, fmt.Errorf("%w: remote=%d > local=%d", ErrSplitBrainFence, remoteMaxSeq, localSeq)
+				return fenceCheckResult{}, fmt.Errorf("%w: catalog remote is at sequence %d, this catalog is at %d", ErrSplitBrainFence, remoteMaxSeq, localSeq)
 			}
 			matched++
 		}
 	}
 	if matched == 0 && len(brokenNames) == 0 {
-		return fenceCheckResult{}, fmt.Errorf("%w: remote=%d > local=%d", ErrSplitBrainFence, remoteMaxSeq, localSeq)
+		return fenceCheckResult{}, fmt.Errorf("%w: catalog remote is at sequence %d, this catalog is at %d", ErrSplitBrainFence, remoteMaxSeq, localSeq)
 	}
 
 	if len(brokenNames) > 0 {
 		brokenSet := make(map[string]struct{}, len(brokenNames))
 		for _, name := range brokenNames {
 			if delErr := metaRemote.Delete(ctx, "/meta/"+name); delErr != nil {
-				return fenceCheckResult{}, fmt.Errorf("delete partial inflight snapshot %s: %w", name, delErr)
+				return fenceCheckResult{}, fmt.Errorf("remove partly uploaded catalog backup %s: %w", name, delErr)
 			}
 			brokenSet[name] = struct{}{}
 		}
@@ -412,6 +412,9 @@ type restoredMetaSnapshot struct {
 	BadNames   []string
 }
 
+// ErrNoCatalogBackup indicates the catalog remote holds no catalog backup to restore from.
+var ErrNoCatalogBackup = errors.New("no catalog backup found on the catalog remote")
+
 func restoreLatestMetaSnapshot(
 	ctx context.Context,
 	metaRemote remote.RemoteStore,
@@ -421,12 +424,15 @@ func restoreLatestMetaSnapshot(
 	logger *slog.Logger,
 ) (restoredMetaSnapshot, error) {
 	entries, err := metaRemote.List(ctx, "/meta")
+	if errors.Is(err, remote.ErrNotFound) {
+		return restoredMetaSnapshot{}, ErrNoCatalogBackup
+	}
 	if err != nil {
-		return restoredMetaSnapshot{}, fmt.Errorf("list remote /meta/: %w", err)
+		return restoredMetaSnapshot{}, fmt.Errorf("list catalog backups: %w", err)
 	}
 	parsed := ParseMetaEntries(entries)
 	if len(parsed) == 0 {
-		return restoredMetaSnapshot{}, errors.New("no remote meta snapshots found")
+		return restoredMetaSnapshot{}, ErrNoCatalogBackup
 	}
 
 	res := restoredMetaSnapshot{
@@ -453,7 +459,7 @@ func restoreLatestMetaSnapshot(
 				return restoredMetaSnapshot{}, ctx.Err()
 			}
 			if errors.Is(err, store.ErrKeyRequired) || errors.Is(err, store.ErrUnencryptedSnapshot) {
-				return restoredMetaSnapshot{}, fmt.Errorf("snapshot %s: %w", cand.Name, err)
+				return restoredMetaSnapshot{}, fmt.Errorf("%s: %w", cand.Name, err)
 			}
 			logger.Warn("corrupt or unreadable meta snapshot; falling back", "file", cand.Name, "err", err)
 			res.BadNames = append(res.BadNames, cand.Name)
@@ -465,7 +471,7 @@ func restoreLatestMetaSnapshot(
 		}
 		return res, nil
 	}
-	return restoredMetaSnapshot{}, errors.New("no valid meta snapshot could be restored")
+	return restoredMetaSnapshot{}, errors.New("no catalog backup on the catalog remote could be restored")
 }
 
 func stagingDigestMatches(filePath string, expected [32]byte) bool {
@@ -503,7 +509,7 @@ func HydrateMissingPinnedMetaBestEffort(
 	// still run even if a preceding data-remote probe already timed out.
 	pinned, err := st.ActivePinnedObjects(context.WithoutCancel(ctx))
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, fmt.Errorf("list pinned objects: %w", err)
 	}
 	var missingRemote []store.ObjectRecord
 	for _, rec := range pinned {
@@ -568,7 +574,7 @@ func HydrateMissingPinnedMetaBestEffort(
 					"remaining", remaining, "err", ferr)
 				return remaining, firstRemoteErr, nil
 			}
-			return unhydrated, firstRemoteErr, fmt.Errorf("hydrate pinned metadata from %s: %w", segID, ferr)
+			return unhydrated, firstRemoteErr, fmt.Errorf("fetch pinned objects from segment %s: %w", segID, ferr)
 		}
 	}
 	return 0, nil, nil
@@ -630,10 +636,10 @@ type BootstrapConfig struct {
 // Local meta/ files hydrate lazily on serve startup, in the background, or on read.
 func Bootstrap(ctx context.Context, cfg BootstrapConfig) (BootstrapReport, error) {
 	if cfg.DataDir == "" || cfg.DataRemote == nil {
-		return BootstrapReport{}, errors.New("BootstrapConfig missing DataDir or DataRemote")
+		return BootstrapReport{}, errors.New("bootstrap needs a data directory and a data remote")
 	}
 	if len(cfg.MetaKey) != 0 && len(cfg.MetaKey) != store.MetaKeySize {
-		return BootstrapReport{}, fmt.Errorf("meta key must be %d bytes, got %d", store.MetaKeySize, len(cfg.MetaKey))
+		return BootstrapReport{}, fmt.Errorf("catalog backup key must be %d bytes, got %d", store.MetaKeySize, len(cfg.MetaKey))
 	}
 	metaRemote := cfg.MetaRemote
 	if metaRemote == nil {
@@ -664,10 +670,10 @@ func Bootstrap(ctx context.Context, cfg BootstrapConfig) (BootstrapReport, error
 		return BootstrapReport{}, err
 	}
 	if _, err := cfg.DataRemote.List(ctx, "/segments"); err != nil && !errors.Is(err, remote.ErrNotFound) {
-		return BootstrapReport{}, fmt.Errorf("list remote /segments/: %w", err)
+		return BootstrapReport{}, fmt.Errorf("list segments on the data remote: %w", err)
 	}
 	if err := metaRemote.EnsureDirs(ctx, "meta"); err != nil {
-		return BootstrapReport{}, fmt.Errorf("ensure remote /meta/: %w", err)
+		return BootstrapReport{}, fmt.Errorf("prepare catalog remote: %w", err)
 	}
 
 	clearDirFiles(filepath.Join(cfg.DataDir, "meta"))
@@ -678,7 +684,7 @@ func Bootstrap(ctx context.Context, cfg BootstrapConfig) (BootstrapReport, error
 	_ = os.Remove(dbPath + "-wal")
 	_ = os.Remove(dbPath + "-shm")
 	if err := os.Rename(stagedDB, dbPath); err != nil {
-		return BootstrapReport{}, fmt.Errorf("install restored meta.db: %w", err)
+		return BootstrapReport{}, fmt.Errorf("install restored catalog: %w", err)
 	}
 	purgeTempFiles(tmpDir, false)
 	maxSeenSeq := restoredMeta.MaxSeenSeq
@@ -691,14 +697,14 @@ func Bootstrap(ctx context.Context, cfg BootstrapConfig) (BootstrapReport, error
 	defer func() { _ = st.Close() }()
 
 	if purged, err := st.PurgeUnuploadedOnBootstrap(ctx); err != nil {
-		return BootstrapReport{}, fmt.Errorf("purge unuploaded staged rows: %w", err)
+		return BootstrapReport{}, fmt.Errorf("drop staged objects that were never flushed: %w", err)
 	} else if purged > 0 {
 		logger.Info("purged un-uploaded staged rows from restored snapshot", "count", purged)
 	}
 
 	// Replay any tail .seg files not yet indexed in the restored snapshot.
 	if err := replayTailSegments(ctx, st, cfg.DataRemote, logger); err != nil {
-		return BootstrapReport{}, fmt.Errorf("replay tail segments: %w", err)
+		return BootstrapReport{}, fmt.Errorf("add segments newer than the catalog backup: %w", err)
 	}
 
 	// Rotate writer_id and publish meta-(maxSeenSeq+1) to fence any stale zombie writer.
@@ -728,7 +734,7 @@ func Bootstrap(ctx context.Context, cfg BootstrapConfig) (BootstrapReport, error
 	}
 	fl.MarkMetaDirty()
 	if err := fl.PublishMetaTakeover(ctx); err != nil {
-		return BootstrapReport{}, fmt.Errorf("publish post-bootstrap snapshot: %w", err)
+		return BootstrapReport{}, fmt.Errorf("publish catalog backup: %w", err)
 	}
 
 	// Clean up any corrupt trailing snapshots identified during fallback.
@@ -787,7 +793,7 @@ func replayTailSegments(ctx context.Context, st *store.Store, dataRemote remote.
 		return nil
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("list segments on the data remote: %w", err)
 	}
 	known, err := st.KnownSegmentIDs(ctx)
 	if err != nil {
@@ -821,7 +827,7 @@ func replayTailSegments(ctx context.Context, st *store.Store, dataRemote remote.
 	for _, segID := range tailSegs {
 		warn, err := scanAndApplySegment(ctx, st, dataRemote, segID, false, logger)
 		if err != nil {
-			return fmt.Errorf("replay tail segment %s: %w", segID, err)
+			return err
 		}
 		if warn != nil {
 			logger.Warn("tail segment scan ended with warning", "seg_id", segID, "err", warn)
@@ -835,10 +841,10 @@ func replayTailSegments(ctx context.Context, st *store.Store, dataRemote remote.
 // RebuildFromSegments performs catastrophic recovery by scanning raw 48-byte RSEG headers across all remote .seg files.
 func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) (BootstrapReport, error) {
 	if cfg.DataDir == "" || cfg.DataRemote == nil {
-		return BootstrapReport{}, errors.New("RebuildFromSegments missing DataDir or DataRemote")
+		return BootstrapReport{}, errors.New("bootstrap needs a data directory and a data remote")
 	}
 	if len(cfg.MetaKey) != 0 && len(cfg.MetaKey) != store.MetaKeySize {
-		return BootstrapReport{}, fmt.Errorf("meta key must be %d bytes, got %d", store.MetaKeySize, len(cfg.MetaKey))
+		return BootstrapReport{}, fmt.Errorf("catalog backup key must be %d bytes, got %d", store.MetaKeySize, len(cfg.MetaKey))
 	}
 	metaRemote := cfg.MetaRemote
 	if metaRemote == nil {
@@ -859,14 +865,14 @@ func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) (BootstrapRep
 	// Pre-flight remote endpoints before wiping any existing local state.
 	entries, err := cfg.DataRemote.List(ctx, "/segments")
 	if err != nil && !errors.Is(err, remote.ErrNotFound) {
-		return BootstrapReport{}, fmt.Errorf("list remote /segments/: %w", err)
+		return BootstrapReport{}, fmt.Errorf("list segments on the data remote: %w", err)
 	}
 	if err := metaRemote.EnsureDirs(ctx, "meta"); err != nil {
-		return BootstrapReport{}, fmt.Errorf("ensure remote /meta/: %w", err)
+		return BootstrapReport{}, fmt.Errorf("prepare catalog remote: %w", err)
 	}
 	metaEntries, err := metaRemote.List(ctx, "/meta")
 	if err != nil && !errors.Is(err, remote.ErrNotFound) {
-		return BootstrapReport{}, fmt.Errorf("list remote /meta/: %w", err)
+		return BootstrapReport{}, fmt.Errorf("list catalog backups: %w", err)
 	}
 
 	if err := store.EnsureLayout(cfg.DataDir); err != nil {
@@ -892,7 +898,7 @@ func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) (BootstrapRep
 	for _, segID := range segIDs {
 		warn, err := scanAndApplySegment(ctx, st, cfg.DataRemote, segID, true, logger)
 		if err != nil {
-			return BootstrapReport{}, fmt.Errorf("scan segment %s: %w", segID, err)
+			return BootstrapReport{}, err
 		}
 		if warn != nil {
 			logger.Warn("segment scan ended with warning", "seg_id", segID, "err", warn)
@@ -938,7 +944,7 @@ func RebuildFromSegments(ctx context.Context, cfg BootstrapConfig) (BootstrapRep
 func scanAndApplySegment(ctx context.Context, st *store.Store, dataRemote remote.RemoteStore, segID string, writePinnedMeta bool, logger *slog.Logger) (warn error, err error) {
 	ts, err := format.ParseULIDTime(segID)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("segment %s: %w", segID, err)
 	}
 
 	var items []store.RecoveredSegmentObject
@@ -969,7 +975,7 @@ func scanAndApplySegment(ctx context.Context, st *store.Store, dataRemote remote
 
 	if len(items) > 0 {
 		if err := st.ApplyRecoveredSegment(ctx, segID, scanStats.ValidBytes, ts.Unix(), items); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("record segment %s in the catalog: %w", segID, err)
 		}
 		logger.Info("recovered segment records", "seg_id", segID, "objects", len(items), "bytes", scanStats.ValidBytes)
 	}

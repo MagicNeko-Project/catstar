@@ -1679,11 +1679,11 @@ func TestStartupFenceReportsCorruptLatestMetaActionably(t *testing.T) {
 	if !errors.Is(err, ErrSplitBrainFence) {
 		t.Fatalf("StartupRecoverLocalAndFence err = %v, want ErrSplitBrainFence", err)
 	}
-	if !strings.Contains(err.Error(), "corrupt or truncated header") || !strings.Contains(err.Error(), "segproxy bootstrap") {
-		t.Fatalf("StartupRecoverLocalAndFence err = %q, want corrupt/truncated header diagnostic naming segproxy bootstrap", err.Error())
+	if !strings.Contains(err.Error(), "corrupt or truncated header") || !strings.Contains(err.Error(), latest) {
+		t.Fatalf("StartupRecoverLocalAndFence err = %q, want a corrupt or truncated header diagnostic naming %s", err.Error(), latest)
 	}
-	if strings.Contains(err.Error(), "writer mismatch") {
-		t.Fatalf("StartupRecoverLocalAndFence err = %q, must not misreport as writer mismatch", err.Error())
+	if strings.Contains(err.Error(), "another writer") {
+		t.Fatalf("StartupRecoverLocalAndFence err = %q, must not misreport as written by another writer", err.Error())
 	}
 }
 
@@ -1739,7 +1739,7 @@ func TestPublishMetaReadBackDetectsWriterMismatchAndTruncation(t *testing.T) {
 
 		stageTestObject(t, st, sb, format.TypeConfig, []byte(`{"id":"v1"}`))
 		err = fl.FlushAndPublish(ctx)
-		if !errors.Is(err, ErrSplitBrainFence) || !strings.Contains(err.Error(), "read-back mismatch") {
+		if !errors.Is(err, ErrSplitBrainFence) || !strings.Contains(err.Error(), "read back as writer") {
 			t.Fatalf("FlushAndPublish err = %v, want ErrSplitBrainFence read-back mismatch", err)
 		}
 		if !errors.Is(fencedErr, ErrSplitBrainFence) {
@@ -1767,7 +1767,7 @@ func TestPublishMetaReadBackDetectsWriterMismatchAndTruncation(t *testing.T) {
 
 		stageTestObject(t, st, sb, format.TypeConfig, []byte(`{"id":"v1"}`))
 		err = fl.FlushAndPublish(ctx)
-		if err == nil || !strings.Contains(err.Error(), "truncated or corrupt") {
+		if err == nil || !strings.Contains(err.Error(), "corrupt or truncated") {
 			t.Fatalf("FlushAndPublish err = %v, want truncated or corrupt read-back error", err)
 		}
 		if seq, _ := st.MetaSeq(ctx); seq != 0 {

@@ -15,7 +15,7 @@ import (
 )
 
 // ErrInvalidRMETMagic indicates a metadata snapshot header does not begin with RMETMagic.
-var ErrInvalidRMETMagic = errors.New("invalid RMET magic")
+var ErrInvalidRMETMagic = errors.New("not a catalog backup (unrecognized file signature)")
 
 const (
 	// RSEGHeaderSize is the fixed 48-byte big-endian record header prefix in .seg files.
@@ -70,19 +70,19 @@ func ValidateRepoName(repo string) error {
 		return nil
 	}
 	if len(repo) > maxRepoNameLen {
-		return fmt.Errorf("repo name %q exceeds %d bytes", repo, maxRepoNameLen)
+		return fmt.Errorf("repository name is longer than %d bytes", maxRepoNameLen)
 	}
 	parts := strings.Split(repo, "/")
 	if len(parts) > 2 {
-		return fmt.Errorf("repo name %q exceeds 2 path segments", repo)
+		return errors.New("repository name has more than 2 path components")
 	}
 	for _, seg := range parts {
 		if !repoSegmentRegexp.MatchString(seg) {
-			return fmt.Errorf("invalid repo segment %q in %q", seg, repo)
+			return fmt.Errorf("repository name has an invalid path component %q", seg)
 		}
 		switch ObjectType(seg) {
 		case TypeConfig, TypeKeys, TypeSnapshots, TypeIndex, TypeData, TypeLocks:
-			return fmt.Errorf("reserved repo segment %q in %q", seg, repo)
+			return fmt.Errorf("repository name uses the reserved path component %q", seg)
 		}
 	}
 	return nil
@@ -102,7 +102,7 @@ func ParseObjectType(raw string) (ObjectType, error) {
 	case TypeConfig, TypeKeys, TypeSnapshots, TypeIndex, TypeData:
 		return ObjectType(raw), nil
 	default:
-		return "", fmt.Errorf("invalid object type %q", raw)
+		return "", fmt.Errorf("unknown object type %q", raw)
 	}
 }
 
@@ -120,7 +120,7 @@ func TypeToCode(t ObjectType) (SegmentObjectCode, error) {
 	case TypeData:
 		return CodeData, nil
 	default:
-		return 0, fmt.Errorf("unsupported segment object type %q", t)
+		return 0, fmt.Errorf("object type %q cannot be stored in a segment", t)
 	}
 }
 
@@ -138,7 +138,7 @@ func CodeToType(code SegmentObjectCode) (ObjectType, error) {
 	case CodeData:
 		return TypeData, nil
 	default:
-		return "", fmt.Errorf("unknown segment object code %d", code)
+		return "", fmt.Errorf("segment record has unknown object type code %d", code)
 	}
 }
 
@@ -182,10 +182,10 @@ func (h RSEGHeader) HeaderSize() int {
 // EncodeBytes serializes h into a 48-byte big-endian header plus optional [uint16 len][repo] suffix.
 func (h RSEGHeader) EncodeBytes() ([]byte, error) {
 	if h.Flags&^RSEGFlagHasRepo != 0 {
-		return nil, fmt.Errorf("unsupported RSEG flags 0x%04x", h.Flags)
+		return nil, fmt.Errorf("segment record has unsupported flags 0x%04x", h.Flags)
 	}
 	if h.Repo == "" && h.Flags&RSEGFlagHasRepo != 0 {
-		return nil, errors.New("RSEGFlagHasRepo requires non-empty repo")
+		return nil, errors.New("segment record flags name a repository but none was given")
 	}
 	if err := ValidateRepoName(h.Repo); err != nil {
 		return nil, err
@@ -214,17 +214,17 @@ func (h RSEGHeader) EncodeBytes() ([]byte, error) {
 
 func decodeRSEGFixedHeader(raw []byte) (RSEGHeader, error) {
 	if len(raw) != RSEGHeaderSize {
-		return RSEGHeader{}, fmt.Errorf("invalid RSEG header length %d", len(raw))
+		return RSEGHeader{}, fmt.Errorf("segment record header has an invalid length %d", len(raw))
 	}
 	if string(raw[0:4]) != rsegMagic {
-		return RSEGHeader{}, fmt.Errorf("invalid RSEG magic %q", raw[0:4])
+		return RSEGHeader{}, fmt.Errorf("not a segment record (signature %q)", raw[0:4])
 	}
 	if raw[4] != rsegVersion {
-		return RSEGHeader{}, fmt.Errorf("unsupported RSEG version %d", raw[4])
+		return RSEGHeader{}, fmt.Errorf("segment record version %d is not supported", raw[4])
 	}
 	flags := binary.BigEndian.Uint16(raw[6:8])
 	if flags&^RSEGFlagHasRepo != 0 {
-		return RSEGHeader{}, fmt.Errorf("unsupported RSEG flags 0x%04x", flags)
+		return RSEGHeader{}, fmt.Errorf("segment record has unsupported flags 0x%04x", flags)
 	}
 	objType, err := CodeToType(SegmentObjectCode(raw[5]))
 	if err != nil {
@@ -264,7 +264,7 @@ func ReadRSEGHeader(r io.Reader) (RSEGHeader, error) {
 	}
 	repoLen := int(binary.BigEndian.Uint16(lenBuf[:]))
 	if repoLen == 0 || repoLen > maxRepoNameLen {
-		return RSEGHeader{}, fmt.Errorf("invalid RSEG repo length %d", repoLen)
+		return RSEGHeader{}, fmt.Errorf("segment record has an invalid repository name length %d", repoLen)
 	}
 	repoBytes := make([]byte, repoLen)
 	if _, err := io.ReadFull(r, repoBytes); err != nil {
@@ -275,7 +275,7 @@ func ReadRSEGHeader(r io.Reader) (RSEGHeader, error) {
 	}
 	repo := string(repoBytes)
 	if err := ValidateRepoName(repo); err != nil {
-		return RSEGHeader{}, fmt.Errorf("invalid RSEG repo: %w", err)
+		return RSEGHeader{}, fmt.Errorf("segment record: %w", err)
 	}
 	hdr.Repo = repo
 	return hdr, nil
@@ -298,7 +298,7 @@ type RMETHeader struct {
 func (h RMETHeader) Encode() ([RMETHeaderSize]byte, error) {
 	var buf [RMETHeaderSize]byte
 	if h.Version != 0 && h.Version != rmetVersion {
-		return buf, fmt.Errorf("unsupported RMET version %d", h.Version)
+		return buf, fmt.Errorf("catalog backup version %d is not supported", h.Version)
 	}
 	if len(h.WriterID) > 26 {
 		return buf, fmt.Errorf("writer ID %q exceeds 26 bytes", h.WriterID)
@@ -308,7 +308,7 @@ func (h RMETHeader) Encode() ([RMETHeaderSize]byte, error) {
 		chunkSize = RMETChunkSize
 	}
 	if chunkSize > 16*1024*1024 {
-		return buf, fmt.Errorf("RMET chunk size %d exceeds 16 MiB", chunkSize)
+		return buf, fmt.Errorf("catalog backup chunk size %d exceeds 16 MiB", chunkSize)
 	}
 	copy(buf[0:8], RMETMagic)
 	binary.BigEndian.PutUint16(buf[8:10], rmetVersion)
@@ -324,21 +324,21 @@ func (h RMETHeader) Encode() ([RMETHeaderSize]byte, error) {
 // DecodeRMETHeader parses a 64-byte RMET header.
 func DecodeRMETHeader(raw []byte) (RMETHeader, error) {
 	if len(raw) != RMETHeaderSize {
-		return RMETHeader{}, fmt.Errorf("invalid RMET header length %d", len(raw))
+		return RMETHeader{}, fmt.Errorf("catalog backup header has an invalid length %d", len(raw))
 	}
 	if string(raw[0:8]) != RMETMagic {
 		return RMETHeader{}, ErrInvalidRMETMagic
 	}
 	ver := binary.BigEndian.Uint16(raw[8:10])
 	if ver != rmetVersion {
-		return RMETHeader{}, fmt.Errorf("unsupported RMET version %d", ver)
+		return RMETHeader{}, fmt.Errorf("catalog backup version %d is not supported", ver)
 	}
 	if raw[10] > 1 || raw[11] != 0 {
-		return RMETHeader{}, errors.New("invalid RMET flags")
+		return RMETHeader{}, errors.New("catalog backup has invalid flags")
 	}
 	chunkSize := binary.BigEndian.Uint32(raw[12:16])
 	if chunkSize == 0 || chunkSize > 16*1024*1024 {
-		return RMETHeader{}, fmt.Errorf("invalid RMET chunk size %d", chunkSize)
+		return RMETHeader{}, fmt.Errorf("catalog backup has an invalid chunk size %d", chunkSize)
 	}
 	writerID := strings.TrimRight(string(raw[24:50]), "\x00")
 	return RMETHeader{

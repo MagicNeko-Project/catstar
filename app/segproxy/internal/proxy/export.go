@@ -19,7 +19,7 @@ import (
 	"github.com/MagicNeko-Project/segproxy/internal/store"
 )
 
-var errExportDestIO = errors.New("export destination I/O")
+var errExportDestIO = errors.New("export destination")
 
 type destErrorWriter struct {
 	w io.Writer
@@ -72,19 +72,19 @@ type ExportReport struct {
 //     chronologically, writing all SHA-256 verified records into DestDir.
 func Export(ctx context.Context, cfg ExportConfig) (ExportReport, error) {
 	if cfg.DestDir == "" {
-		return ExportReport{}, errors.New("ExportConfig missing DestDir")
+		return ExportReport{}, errors.New("export needs a destination directory")
 	}
 	if cfg.FromSegments && cfg.DataDir != "" {
-		return ExportReport{}, errors.New("FromSegments cannot be combined with DataDir")
+		return ExportReport{}, errors.New("export from segments cannot use a data directory")
 	}
 	if cfg.FromSegments && cfg.Resume {
-		return ExportReport{}, errors.New("Resume cannot be combined with FromSegments")
+		return ExportReport{}, errors.New("export from segments cannot resume")
 	}
 	if cfg.DataRemote == nil && cfg.DataDir == "" {
-		return ExportReport{}, errors.New("ExportConfig requires DataRemote")
+		return ExportReport{}, errors.New("export needs a data remote or a data directory")
 	}
 	if len(cfg.MetaKey) != 0 && len(cfg.MetaKey) != store.MetaKeySize {
-		return ExportReport{}, fmt.Errorf("meta key must be %d bytes, got %d", store.MetaKeySize, len(cfg.MetaKey))
+		return ExportReport{}, fmt.Errorf("catalog backup key must be %d bytes, got %d", store.MetaKeySize, len(cfg.MetaKey))
 	}
 	metaRemote := cfg.MetaRemote
 	if metaRemote == nil {
@@ -97,10 +97,10 @@ func Export(ctx context.Context, cfg ExportConfig) (ExportReport, error) {
 
 	repoSpecified := cfg.RepoSpecified || cfg.Repo != ""
 	if cfg.AllRepos && repoSpecified {
-		return ExportReport{}, errors.New("AllRepos cannot be combined with Repo")
+		return ExportReport{}, errors.New("export of all repositories cannot name one repository")
 	}
 	if err := format.ValidateRepoName(cfg.Repo); err != nil {
-		return ExportReport{}, fmt.Errorf("invalid repo %q: %w", cfg.Repo, err)
+		return ExportReport{}, fmt.Errorf("repository %q: %w", cfg.Repo, err)
 	}
 	if err := validateDestDir(cfg.DestDir, cfg.Resume, cfg.AllRepos); err != nil {
 		return ExportReport{}, err
@@ -115,6 +115,9 @@ func Export(ctx context.Context, cfg ExportConfig) (ExportReport, error) {
 	return exportFromRemoteMeta(ctx, cfg.DestDir, cfg.Repo, repoSpecified, cfg.AllRepos, cfg.DataRemote, metaRemote, cfg.MetaKey, cfg.Resume, logger)
 }
 
+// ErrExportRepoAmbiguous indicates an export that named no repository although several exist.
+var ErrExportRepoAmbiguous = errors.New("more than one repository could be exported")
+
 func formatAmbiguousRepoError(repos []string) error {
 	formatted := make([]string, len(repos))
 	for i, r := range repos {
@@ -124,7 +127,7 @@ func formatAmbiguousRepoError(repos []string) error {
 			formatted[i] = r
 		}
 	}
-	return fmt.Errorf("multiple or named repositories exist; specify --repo or --all-repos (available: %s)", strings.Join(formatted, ", "))
+	return fmt.Errorf("%w: %s", ErrExportRepoAmbiguous, strings.Join(formatted, ", "))
 }
 
 func resolveExportRepo(ctx context.Context, st *store.Store, requested string, specified bool) (string, error) {
@@ -164,7 +167,7 @@ func validateDestDir(destDir string, resume, allRepos bool) error {
 		return validateResumeDir(destDir, 0, maxRepoDepth)
 	}
 	if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("stat destination directory %s: %w", destDir, err)
+		return fmt.Errorf("inspect destination directory %s: %w", destDir, err)
 	}
 	return nil
 }
@@ -221,7 +224,7 @@ func verifyResumeConfigMatch(destDir string, objs []store.ObjectRecord) error {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("%w: stat %s: %w", errExportDestIO, cfgPath, err)
+		return fmt.Errorf("%w: inspect %s: %w", errExportDestIO, cfgPath, err)
 	}
 	if info.IsDir() {
 		return fmt.Errorf("%w: %s is a directory", errExportDestIO, cfgPath)
@@ -255,7 +258,7 @@ func verifyExistingExportFile(dstPath string, expectedSize int64, expectedSHA [3
 
 	info, err := f.Stat()
 	if err != nil {
-		return false, true, fmt.Errorf("%w: stat %s: %w", errExportDestIO, dstPath, err)
+		return false, true, fmt.Errorf("%w: inspect %s: %w", errExportDestIO, dstPath, err)
 	}
 	if info.IsDir() {
 		return false, true, fmt.Errorf("%w: %s is a directory", errExportDestIO, dstPath)
@@ -328,7 +331,7 @@ func initExportLayouts(destDir string, allRepos bool, repos []string) error {
 	}
 	if len(repos) == 0 {
 		if err := os.MkdirAll(destDir, 0o750); err != nil {
-			return fmt.Errorf("%w: create export destination %s: %w", errExportDestIO, destDir, err)
+			return fmt.Errorf("%w: create %s: %w", errExportDestIO, destDir, err)
 		}
 		return nil
 	}
@@ -354,7 +357,7 @@ func exportFromRemoteMeta(
 ) (ExportReport, error) {
 	workDir, err := os.MkdirTemp("", "segproxy-export-*")
 	if err != nil {
-		return ExportReport{}, fmt.Errorf("create export temp dir: %w", err)
+		return ExportReport{}, fmt.Errorf("create temporary export directory: %w", err)
 	}
 	defer func() { _ = os.RemoveAll(workDir) }()
 
@@ -375,10 +378,10 @@ func exportFromRemoteMeta(
 	defer func() { _ = st.Close() }()
 
 	if _, err := st.PurgeUnuploadedOnBootstrap(ctx); err != nil {
-		return ExportReport{}, fmt.Errorf("purge unuploaded staged rows: %w", err)
+		return ExportReport{}, fmt.Errorf("drop staged objects that were never flushed: %w", err)
 	}
 	if err := replayTailSegments(ctx, st, dataRemote, logger); err != nil {
-		return ExportReport{}, fmt.Errorf("replay tail segments: %w", err)
+		return ExportReport{}, fmt.Errorf("add segments newer than the catalog backup: %w", err)
 	}
 
 	var (
@@ -469,7 +472,7 @@ func exportFromLocalDataDir(
 	dbPath := store.CatalogPath(dataDir)
 	info, err := os.Stat(dbPath)
 	if err != nil || info.IsDir() {
-		return ExportReport{}, fmt.Errorf("local metadata database not found at %s", dbPath)
+		return ExportReport{}, fmt.Errorf("%w in %s", store.ErrNoCatalog, dataDir)
 	}
 
 	lock, err := store.AcquireLock(dataDir)
@@ -559,14 +562,14 @@ func exportFromLocalDataDir(
 			continue
 		}
 		if rec.SyncState != "REMOTE" || rec.SegID == "" {
-			return report, fmt.Errorf("local-only object %s/%s missing or corrupt in %s", rec.Type, rec.Name, dataDir)
+			return report, fmt.Errorf("object %s/%s exists only in %s and is missing or corrupt there", rec.Type, rec.Name, dataDir)
 		}
 		remoteNeeded = append(remoteNeeded, rec)
 	}
 
 	if len(remoteNeeded) > 0 {
 		if dataRemote == nil {
-			return report, fmt.Errorf("--data-remote is required to export %d non-local object(s)", len(remoteNeeded))
+			return report, fmt.Errorf("--data-remote is required: the data directory lacks %d of the objects to export", len(remoteNeeded))
 		}
 		if err := exportObjectsFromSegments(ctx, destDir, allRepos, dataRemote, remoteNeeded, &report, logger); err != nil {
 			return report, err
@@ -622,7 +625,7 @@ func exportObjectsFromSegments(
 	bySeg := make(map[string][]store.ObjectRecord)
 	for _, rec := range objs {
 		if rec.SegID == "" {
-			return fmt.Errorf("active object %s/%s has no backing segment", rec.Type, rec.Name)
+			return fmt.Errorf("object %s/%s is not in any segment", rec.Type, rec.Name)
 		}
 		bySeg[rec.SegID] = append(bySeg[rec.SegID], rec)
 	}
@@ -637,7 +640,7 @@ func exportObjectsFromSegments(
 				return perr
 			}
 			if werr := writeExportFile(dstPath, payload); werr != nil {
-				return fmt.Errorf("export %s from %s: %w", store.ObjectKey(rec.Repo, rec.Type, rec.Name), segID, werr)
+				return fmt.Errorf("export %s from segment %s: %w", store.ObjectKey(rec.Repo, rec.Type, rec.Name), segID, werr)
 			}
 			report.ObjectsExported++
 			report.BytesExported += rec.Size
@@ -734,7 +737,7 @@ func exportFromRawSegments(
 		report.Repos = slices.Sorted(maps.Keys(seenRepos))
 		if len(seenRepos) == 0 {
 			if err := os.MkdirAll(destDir, 0o750); err != nil {
-				return ExportReport{}, fmt.Errorf("%w: create export destination %s: %w", errExportDestIO, destDir, err)
+				return ExportReport{}, fmt.Errorf("%w: create %s: %w", errExportDestIO, destDir, err)
 			}
 		}
 		return report, nil

@@ -28,13 +28,19 @@ const (
 )
 
 // ErrKeyRequired indicates an encrypted snapshot cannot be decoded without a 32-byte key.
-var ErrKeyRequired = errors.New("meta key file required to decrypt encrypted snapshot")
+var ErrKeyRequired = errors.New("catalog backup is encrypted and no key was given")
 
 // ErrUnencryptedSnapshot indicates a plaintext snapshot was encountered while a meta key is configured.
-var ErrUnencryptedSnapshot = errors.New("refusing unencrypted snapshot when meta key is configured")
+var ErrUnencryptedSnapshot = errors.New("catalog backup is not encrypted although a key was given")
 
 // ErrRepoNotFound indicates the target repository does not exist in active state.
 var ErrRepoNotFound = errors.New("repository not found")
+
+// ErrNoCatalog indicates a directory that holds no catalog and so is not a data directory.
+var ErrNoCatalog = errors.New("no catalog found")
+
+// ErrDataDirLocked indicates another process holds the data directory lock.
+var ErrDataDirLocked = errors.New("data directory is in use")
 
 // FileLock holds an exclusive advisory flock(2) on <data-dir>/proxy.lock.
 type FileLock struct {
@@ -63,16 +69,19 @@ func flockFile(f *os.File, how int) error {
 // AcquireLock opens and takes a non-blocking exclusive flock on <dataDir>/proxy.lock.
 func AcquireLock(dataDir string) (*FileLock, error) {
 	if err := os.MkdirAll(dataDir, 0o750); err != nil {
-		return nil, fmt.Errorf("create data dir: %w", err)
+		return nil, fmt.Errorf("create data directory: %w", err)
 	}
 	lockPath := filepath.Join(dataDir, "proxy.lock")
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return nil, fmt.Errorf("open lock file: %w", err)
+		return nil, fmt.Errorf("open data directory lock: %w", err)
 	}
 	if err := flockFile(f, unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		_ = f.Close()
-		return nil, fmt.Errorf("acquire exclusive lock %s (is another segproxy running?): %w", lockPath, err)
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return nil, fmt.Errorf("%w: %s", ErrDataDirLocked, dataDir)
+		}
+		return nil, fmt.Errorf("lock data directory %s: %w", dataDir, err)
 	}
 	return &FileLock{file: f}, nil
 }
@@ -111,16 +120,16 @@ func EnsureLayout(dataDir string) error {
 
 	var baseStat unix.Stat_t
 	if err := unix.Stat(dataDir, &baseStat); err != nil {
-		return fmt.Errorf("stat data dir %s: %w", dataDir, err)
+		return fmt.Errorf("inspect data directory %s: %w", dataDir, err)
 	}
 	for _, rel := range relDirs[1:] {
 		p := filepath.Join(dataDir, rel)
 		var st unix.Stat_t
 		if err := unix.Stat(p, &st); err != nil {
-			return fmt.Errorf("stat %s: %w", p, err)
+			return fmt.Errorf("inspect %s: %w", p, err)
 		}
 		if st.Dev != baseStat.Dev {
-			return fmt.Errorf("directory %s resides on a different filesystem from %s (atomic rename requires single filesystem)", p, dataDir)
+			return fmt.Errorf("directory %s is on a different filesystem than %s; the whole data directory must be on one filesystem", p, dataDir)
 		}
 	}
 	return nil
@@ -154,7 +163,7 @@ func Open(dataDir string) (*Store, error) {
 	writerDSN := buildSQLiteDSN(dbPath, false)
 	writer, err := sql.Open("sqlite", writerDSN)
 	if err != nil {
-		return nil, fmt.Errorf("open writer sqlite: %w", err)
+		return nil, fmt.Errorf("open catalog for writing: %w", err)
 	}
 	writer.SetMaxOpenConns(1)
 	writer.SetMaxIdleConns(1)
@@ -168,7 +177,7 @@ func Open(dataDir string) (*Store, error) {
 	reader, err := sql.Open("sqlite", readerDSN)
 	if err != nil {
 		_ = writer.Close()
-		return nil, fmt.Errorf("open reader sqlite: %w", err)
+		return nil, fmt.Errorf("open catalog for reading: %w", err)
 	}
 	reader.SetMaxOpenConns(4)
 	reader.SetMaxIdleConns(4)
@@ -182,12 +191,12 @@ func Open(dataDir string) (*Store, error) {
 	var maxSegID string
 	if err := reader.QueryRow(`SELECT COALESCE(MAX(seg_id), '') FROM segments`).Scan(&maxSegID); err != nil {
 		_ = st.Close()
-		return nil, fmt.Errorf("read max segment id: %w", err)
+		return nil, fmt.Errorf("read newest segment ID: %w", err)
 	}
 	if maxSegID != "" {
 		if err := st.segIDGen.Seed(maxSegID); err != nil {
 			_ = st.Close()
-			return nil, fmt.Errorf("seed segment ULID from %q: %w", maxSegID, err)
+			return nil, fmt.Errorf("continue segment IDs after %q: %w", maxSegID, err)
 		}
 	}
 	return st, nil
@@ -261,7 +270,7 @@ func initSchema(db *sql.DB) error {
 	}
 	for _, stmt := range stmts {
 		if _, err := db.Exec(stmt); err != nil {
-			return fmt.Errorf("init schema: %w", err)
+			return fmt.Errorf("create catalog schema: %w", err)
 		}
 	}
 
@@ -276,16 +285,16 @@ func initSchema(db *sql.DB) error {
 	}
 	for k, v := range defaults {
 		if _, err := db.Exec(`INSERT OR IGNORE INTO kv (key, value) VALUES (?, ?)`, k, v); err != nil {
-			return fmt.Errorf("seed kv %s: %w", k, err)
+			return fmt.Errorf("initialize catalog setting %s: %w", k, err)
 		}
 	}
 
 	var ver string
 	if err := db.QueryRow(`SELECT value FROM kv WHERE key = 'schema_version'`).Scan(&ver); err != nil {
-		return fmt.Errorf("check schema_version: %w", err)
+		return fmt.Errorf("read catalog schema version: %w", err)
 	}
 	if ver != schemaVersionValue {
-		return fmt.Errorf("unsupported schema_version %q, want %q", ver, schemaVersionValue)
+		return fmt.Errorf("catalog schema version %q is not supported (this build uses %q)", ver, schemaVersionValue)
 	}
 	return nil
 }
@@ -341,7 +350,7 @@ func (s *Store) getKVUint64(ctx context.Context, key string) (uint64, error) {
 	}
 	out, err := strconv.ParseUint(raw, 10, 64)
 	if err != nil {
-		return 0, fmt.Errorf("parse kv %s=%q: %w", key, raw, err)
+		return 0, fmt.Errorf("catalog setting %s has an unreadable value %q: %w", key, raw, err)
 	}
 	return out, nil
 }
@@ -369,7 +378,7 @@ func (s *Store) MetaDirtyGen(ctx context.Context) (uint64, error) {
 	}
 	gen, err := strconv.ParseUint(v, 10, 64)
 	if err != nil {
-		return 0, fmt.Errorf("parse kv meta_dirty=%q: %w", v, err)
+		return 0, fmt.Errorf("catalog setting meta_dirty has an unreadable value %q: %w", v, err)
 	}
 	return gen, nil
 }

@@ -95,21 +95,21 @@ type Compactor struct {
 // NewCompactor constructs a Compactor.
 func NewCompactor(cfg CompactorConfig) (*Compactor, error) {
 	if cfg.Store == nil || cfg.DataRemote == nil || cfg.Flusher == nil || cfg.Pins == nil || cfg.Staging == nil {
-		return nil, errors.New("CompactorConfig missing required dependencies")
+		return nil, errors.New("compactor is missing a required component")
 	}
 	segMax := cfg.SegmentMaxSize
 	if segMax <= 0 {
 		segMax = defaultSegmentMaxSize
 	}
 	if cfg.TombstoneGrace < 0 {
-		return nil, fmt.Errorf("TombstoneGrace must be non-negative, got %v", cfg.TombstoneGrace)
+		return nil, fmt.Errorf("tombstone grace must not be negative, got %v", cfg.TombstoneGrace)
 	}
 	grace := cfg.TombstoneGrace
 	if grace == 0 {
 		grace = defaultTombstoneGrace
 	}
 	if math.IsNaN(cfg.CompactThreshold) || math.IsInf(cfg.CompactThreshold, 0) || cfg.CompactThreshold < 0 || cfg.CompactThreshold >= 1 {
-		return nil, fmt.Errorf("CompactThreshold must be in [0, 1), got %v", cfg.CompactThreshold)
+		return nil, fmt.Errorf("compact threshold must be at least 0 and less than 1, got %v", cfg.CompactThreshold)
 	}
 	thresh := cfg.CompactThreshold
 	if thresh == 0 {
@@ -132,7 +132,7 @@ func NewCompactor(cfg CompactorConfig) (*Compactor, error) {
 		orphanAge = defaultOrphanMinAge
 	}
 	if cfg.MinFreeDisk < 0 {
-		return nil, fmt.Errorf("MinFreeDisk must be non-negative, got %d", cfg.MinFreeDisk)
+		return nil, fmt.Errorf("minimum free disk space must not be negative, got %d", cfg.MinFreeDisk)
 	}
 	minFree := cfg.MinFreeDisk
 	if minFree == 0 {
@@ -143,7 +143,7 @@ func NewCompactor(cfg CompactorConfig) (*Compactor, error) {
 		return nil, err
 	}
 	if cfg.RangeMaxGap < 0 {
-		return nil, fmt.Errorf("RangeMaxGap must be non-negative, got %d", cfg.RangeMaxGap)
+		return nil, fmt.Errorf("range read gap must not be negative, got %d", cfg.RangeMaxGap)
 	}
 	rangeMaxGap := cfg.RangeMaxGap
 	if rangeMaxGap == 0 {
@@ -224,7 +224,7 @@ func (c *Compactor) CompactOnceReport(ctx context.Context) (CompactReport, error
 
 	// Enforce single-writer fence before repacking or uploading any new segments.
 	if err := c.flusher.CheckFence(ctx); err != nil {
-		return report, fmt.Errorf("fence check before compaction: %w", err)
+		return report, fmt.Errorf("before compaction: %w", err)
 	}
 
 	now := time.Now()
@@ -233,7 +233,7 @@ func (c *Compactor) CompactOnceReport(ctx context.Context) (CompactReport, error
 
 	candidates, err := c.store.CompactCandidates(ctx, minSegCreatedAt, graceCutoff, c.compactThreshold)
 	if err != nil {
-		return report, fmt.Errorf("query compact candidates: %w", err)
+		return report, fmt.Errorf("find segments to compact: %w", err)
 	}
 	report.CandidatesFound = len(candidates)
 
@@ -278,7 +278,7 @@ func (c *Compactor) CompactOnceReport(ctx context.Context) (CompactReport, error
 	}
 	// Always flush any pending persisted/in-memory meta snapshot BEFORE deleting DRAINING remote segments.
 	if err := c.flusher.PublishMetaIfDirty(ctx); err != nil {
-		return report, fmt.Errorf("publish meta before drain delete: %w", err)
+		return report, fmt.Errorf("publish catalog backup before removing draining segments: %w", err)
 	}
 
 	drainNow := time.Now().Unix()
@@ -404,7 +404,7 @@ func (c *Compactor) repackCandidates(ctx context.Context, candidates []store.Com
 			requiredFree = math.MaxInt64
 		}
 		if err := CheckFreeDisk(c.store.DataDir(), requiredFree); err != nil {
-			return fmt.Errorf("compaction scratch headroom check: %w", err)
+			return fmt.Errorf("check free space for compaction: %w", err)
 		}
 		return nil
 	}
@@ -429,7 +429,7 @@ func (c *Compactor) repackCandidates(ctx context.Context, candidates []store.Com
 			return err
 		}
 		if hdr.PayloadLen > math.MaxInt64-uint64(len(hdrBytes)) {
-			return fmt.Errorf("retained record %s/%s in %s exceeds int64 length", hdr.Type, name, oldSegID)
+			return fmt.Errorf("object %s/%s in segment %s is too large", hdr.Type, name, oldSegID)
 		}
 		recTotal := int64(len(hdrBytes)) + int64(hdr.PayloadLen)
 		if currOut != nil && currOut.size > 0 && currOut.size+recTotal > c.segmentMaxSize {
@@ -451,10 +451,10 @@ func (c *Compactor) repackCandidates(ctx context.Context, candidates []store.Com
 		copied, copyErr := io.CopyBuffer(currOut.file, payload, *bufPtr)
 		putIOBuf(bufPtr)
 		if copyErr != nil {
-			return fmt.Errorf("copy/verify retained payload %s in %s: %w", store.ObjectKey(hdr.Repo, hdr.Type, name), oldSegID, copyErr)
+			return fmt.Errorf("copy object %s from segment %s: %w", store.ObjectKey(hdr.Repo, hdr.Type, name), oldSegID, copyErr)
 		}
 		if uint64(copied) != hdr.PayloadLen {
-			return fmt.Errorf("short retained payload %s in %s: got %d bytes, want %d", store.ObjectKey(hdr.Repo, hdr.Type, name), oldSegID, copied, hdr.PayloadLen)
+			return fmt.Errorf("object %s in segment %s is short: got %d bytes, want %d", store.ObjectKey(hdr.Repo, hdr.Type, name), oldSegID, copied, hdr.PayloadLen)
 		}
 		currOut.size += recTotal
 
@@ -527,7 +527,7 @@ func (c *Compactor) repackCandidateRange(
 	stats.rangeRequests += fetchStats.RangeRequests
 	stats.bytesDownloaded += fetchStats.BytesRequested
 	if err != nil {
-		return fmt.Errorf("range-fetch candidate segment %s: %w", cand.SegID, err)
+		return fmt.Errorf("compact segment %s: %w", cand.SegID, err)
 	}
 	return nil
 }
@@ -543,7 +543,7 @@ func (c *Compactor) repackCandidateFullStream(
 		key := store.ObjectKey(rec.Repo, rec.Type, rec.Name)
 		if _, keep := retained[key]; !keep {
 			if derr := drainPayload(payload); derr != nil {
-				return fmt.Errorf("verify skipped payload %s in %s: %w", key, cand.SegID, derr)
+				return fmt.Errorf("check object %s in segment %s: %w", key, cand.SegID, derr)
 			}
 			return nil
 		}
@@ -615,7 +615,7 @@ func (c *Compactor) sweepOrphanSegments(ctx context.Context, now time.Time) (del
 		return 0, 0, nil
 	}
 	if err != nil {
-		return 0, 0, fmt.Errorf("list remote segments for orphan sweep: %w", err)
+		return 0, 0, fmt.Errorf("list segments on the data remote: %w", err)
 	}
 	known, err := c.store.KnownSegmentIDs(ctx)
 	if err != nil {

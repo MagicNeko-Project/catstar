@@ -48,7 +48,7 @@ func (r VerifyReport) HasProblems() bool {
 // Verify performs read-only remote inventory verification and optional SHA-256 range sampling.
 func Verify(ctx context.Context, cfg VerifyConfig) (VerifyReport, error) {
 	if cfg.Store == nil || cfg.DataRemote == nil {
-		return VerifyReport{}, errors.New("VerifyConfig missing Store or DataRemote")
+		return VerifyReport{}, errors.New("verify needs a catalog and a data remote")
 	}
 	metaRemote := cfg.MetaRemote
 	if metaRemote == nil {
@@ -70,7 +70,7 @@ func Verify(ctx context.Context, cfg VerifyConfig) (VerifyReport, error) {
 
 	remoteSegEntries, err := cfg.DataRemote.List(ctx, "/segments")
 	if err != nil && !errors.Is(err, remote.ErrNotFound) {
-		return report, fmt.Errorf("list remote /segments/: %w", err)
+		return report, fmt.Errorf("list segments on the data remote: %w", err)
 	}
 	remoteByID := make(map[string]remote.RemoteEntry, len(remoteSegEntries))
 	for _, e := range remoteSegEntries {
@@ -184,7 +184,7 @@ func Verify(ctx context.Context, cfg VerifyConfig) (VerifyReport, error) {
 func verifyRemoteObjectRange(ctx context.Context, dataRemote remote.RemoteStore, obj store.ObjectRecord) error {
 	if obj.Size == 0 {
 		if sha256.Sum256(nil) != obj.SHA256 {
-			return errors.New("zero-byte sha256 mismatch")
+			return errors.New("SHA-256 mismatch for an empty object")
 		}
 		return nil
 	}

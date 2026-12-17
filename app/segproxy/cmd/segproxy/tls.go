@@ -59,11 +59,11 @@ func newReloadingCert(certPath, keyPath string, logger *slog.Logger) (*reloading
 func (rc *reloadingCert) loadInitial() error {
 	cs, err := statFileStamp(rc.certPath)
 	if err != nil {
-		return fmt.Errorf("stat TLS cert %s: %w", rc.certPath, err)
+		return fmt.Errorf("inspect TLS certificate %s: %w", rc.certPath, err)
 	}
 	ks, err := statFileStamp(rc.keyPath)
 	if err != nil {
-		return fmt.Errorf("stat TLS key %s: %w", rc.keyPath, err)
+		return fmt.Errorf("inspect TLS key %s: %w", rc.keyPath, err)
 	}
 	pair, err := tls.LoadX509KeyPair(rc.certPath, rc.keyPath)
 	if err != nil {

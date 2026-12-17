@@ -73,7 +73,7 @@ type Handler struct {
 // NewHandler constructs a restic REST HTTP handler.
 func NewHandler(cfg HandlerConfig) (*Handler, error) {
 	if cfg.Store == nil || cfg.DataRemote == nil || cfg.Cache == nil || cfg.Staging == nil || cfg.Pins == nil {
-		return nil, errors.New("HandlerConfig missing required dependencies")
+		return nil, errors.New("REST handler is missing a required component")
 	}
 	var auth *htpasswdValidator
 	if cfg.HtpasswdPath != "" {
@@ -84,17 +84,17 @@ func NewHandler(cfg HandlerConfig) (*Handler, error) {
 		}
 	}
 	if cfg.PrivateRepos && auth == nil {
-		return nil, errors.New("PrivateRepos requires HtpasswdPath")
+		return nil, errors.New("private repositories need an htpasswd file")
 	}
 	if cfg.MinFreeDisk < 0 {
-		return nil, fmt.Errorf("MinFreeDisk must be non-negative, got %d", cfg.MinFreeDisk)
+		return nil, fmt.Errorf("minimum free disk space must not be negative, got %d", cfg.MinFreeDisk)
 	}
 	minFree := cfg.MinFreeDisk
 	if minFree == 0 {
 		minFree = minFreeDiskBytes
 	}
 	if cfg.CacheMaxPackSize < 0 {
-		return nil, fmt.Errorf("CacheMaxPackSize must be non-negative, got %d", cfg.CacheMaxPackSize)
+		return nil, fmt.Errorf("cache maximum pack size must not be negative, got %d", cfg.CacheMaxPackSize)
 	}
 	cacheMaxPack := cfg.CacheMaxPackSize
 	if cacheMaxPack == 0 {
@@ -720,7 +720,7 @@ func (h *Handler) fetchRemoteToFile(rec store.ObjectRecord, destPath string, add
 			emptySum := sha256.Sum256(nil)
 			if emptySum != rec.SHA256 {
 				_ = f.Close()
-				return nil, errors.New("zero-byte digest mismatch")
+				return nil, errors.New("SHA-256 mismatch for an empty object")
 			}
 			if err := f.Sync(); err != nil {
 				_ = f.Close()
@@ -752,11 +752,11 @@ func (h *Handler) fetchRemoteToFile(rec store.ObjectRecord, destPath string, add
 			}
 			if n != rec.Size {
 				_ = f.Close()
-				return nil, fmt.Errorf("%w: short remote read: got %d bytes, want %d", errRemoteRead, n, rec.Size)
+				return nil, fmt.Errorf("%w: got %d bytes, want %d", errRemoteRead, n, rec.Size)
 			}
 			if !subtleEqualHash(hasher.Sum(nil), rec.SHA256[:]) {
 				_ = f.Close()
-				return nil, fmt.Errorf("remote SHA-256 verification failed for %s/%s", rec.Type, rec.Name)
+				return nil, fmt.Errorf("SHA-256 mismatch for %s/%s read from the data remote", rec.Type, rec.Name)
 			}
 			if err := f.Sync(); err != nil {
 				_ = f.Close()
@@ -887,7 +887,7 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request, repo stri
 	w.WriteHeader(http.StatusOK)
 }
 
-var errHashMismatch = errors.New("uploaded payload sha256 mismatch")
+var errHashMismatch = errors.New("SHA-256 mismatch in uploaded object")
 
 func writeVerifiedTempFile(tmpPath string, body io.Reader, expectedName string, verifyHash bool) ([32]byte, int64, error) {
 	var zero [32]byte

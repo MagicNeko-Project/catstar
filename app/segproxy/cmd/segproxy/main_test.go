@@ -216,6 +216,16 @@ func TestUsageMistakesExitTwoWithOneErrorLineAndAHint(t *testing.T) {
 			"error: --data-dir must not be empty\nhint: run 'segproxy delete-repo --help' for usage\n",
 		},
 		{
+			"repository name with too many path components",
+			[]string{"export", "--dest", "/nonexistent/export", "--data-remote", dataRemoteURL, "--repo", "a/b/c"},
+			"error: invalid argument \"a/b/c\" for \"--repo\" flag: repository name has more than 2 path components\nhint: run 'segproxy export --help' for usage\n",
+		},
+		{
+			"unknown object type",
+			[]string{"undelete", "--type", "data,blobs"},
+			"error: invalid argument \"data,blobs\" for \"--type\" flag: unknown object type \"blobs\"\nhint: run 'segproxy undelete --help' for usage\n",
+		},
+		{
 			"export without any source",
 			[]string{"export", "--dest", "/nonexistent/export"},
 			"error: --data-remote or --data-dir is required\nhint: run 'segproxy export --help' for usage\n",
@@ -720,8 +730,36 @@ func TestDaemonFailureAndItsHintReachTheCommand(t *testing.T) {
 
 	exitCode, stdout, stderr := runCLI("flush", "--admin-sock", socketPath)
 	wantStderr := "error: " + daemonFailure.Error() + "\nhint: " + hintFor(daemonFailure) + "\n"
-	if exitCode != 1 || stdout != "" || stderr != wantStderr || hintFor(daemonFailure) == "" {
-		t.Fatalf("flush against a failing daemon = exit %d, stdout %q, stderr %q; want exit 1 and %q", exitCode, stdout, stderr, wantStderr)
+	if exitCode != 1 || stdout != "" || stderr != wantStderr || !strings.Contains(hintFor(daemonFailure), "'segproxy bootstrap'") {
+		t.Fatalf("flush against a failing daemon = exit %d, stdout %q, stderr %q; want exit 1 and %q with a hint naming bootstrap", exitCode, stdout, stderr, wantStderr)
+	}
+}
+
+func TestDirectModeOnALockedDataDirectoryPointsToTheRunningDaemon(t *testing.T) {
+	dataDir := t.TempDir()
+	st, err := store.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+	lock, err := store.AcquireLock(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Release() }()
+
+	exitCode, stdout, stderr := runCLI("undelete", "--data-dir", dataDir)
+	wantStderr := "error: data directory is in use: " + dataDir + "\nhint: " + hintFor(store.ErrDataDirLocked) + "\n"
+	if exitCode != 1 || stdout != "" || stderr != wantStderr || !strings.Contains(stderr, "drop --data-dir") {
+		t.Fatalf("undelete on a locked data directory = exit %d, stdout %q, stderr %q; want exit 1 and %q", exitCode, stdout, stderr, wantStderr)
+	}
+}
+
+func TestBootstrapFromARemoteWithoutCatalogBackupsSuggestsWhatToCheck(t *testing.T) {
+	exitCode, stdout, stderr := runCLI("bootstrap", "--data-dir", filepath.Join(t.TempDir(), "rebuilt"), "--data-remote", t.TempDir())
+	wantStderr := "error: no catalog backup found on the catalog remote\nhint: " + hintFor(proxy.ErrNoCatalogBackup) + "\n"
+	if exitCode != 1 || stdout != "" || stderr != wantStderr || !strings.Contains(stderr, "--from-segments") {
+		t.Fatalf("bootstrap from an empty remote = exit %d, stdout %q, stderr %q; want exit 1 and %q", exitCode, stdout, stderr, wantStderr)
 	}
 }
 

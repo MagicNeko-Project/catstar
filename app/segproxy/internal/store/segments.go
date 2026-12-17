@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/MagicNeko-Project/segproxy/internal/format"
 )
@@ -630,7 +631,7 @@ func (s *Store) ApplyRecoveredSegment(ctx context.Context, segID string, totalBy
 	err = tx.QueryRowContext(ctx, `SELECT state FROM segments WHERE seg_id = ?`, segID).Scan(&existingState)
 	if err == nil {
 		if existingState != "ACTIVE" {
-			return fmt.Errorf("cannot recover into segment %s with state %s", segID, existingState)
+			return fmt.Errorf("segment %s is already in the catalog as %s and cannot be rebuilt from its file", segID, strings.ToLower(existingState))
 		}
 	} else if errors.Is(err, sql.ErrNoRows) {
 		if _, err := tx.ExecContext(ctx, `

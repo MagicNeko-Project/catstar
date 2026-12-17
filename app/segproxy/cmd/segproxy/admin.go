@@ -350,8 +350,16 @@ func hintFor(err error) string {
 		return "check that the daemon is running and that --admin-sock is its admin socket; undelete, delete-repo and verify can also work on a stopped daemon with --data-dir"
 	case errors.Is(err, errAdminSocketDenied):
 		return "the admin socket is open only to the user the daemon runs as"
-	case errors.Is(err, errNoCatalog):
+	case errors.Is(err, store.ErrNoCatalog):
 		return "--data-dir must be the data directory of a stopped daemon; 'segproxy bootstrap' rebuilds one from the remotes"
+	case errors.Is(err, store.ErrDataDirLocked):
+		return "another segproxy process holds this data directory; stop it first, or for undelete, delete-repo and verify drop --data-dir and the remote flags to go through the running daemon"
+	case errors.Is(err, proxy.ErrNoCatalogBackup):
+		return "check --data-remote and --catalog-remote; if every catalog backup is lost, --from-segments works from the segments alone, and deleted objects reappear"
+	case errors.Is(err, store.ErrKeyRequired):
+		return "give the key with --catalog-backup-key-file"
+	case errors.Is(err, proxy.ErrExportRepoAmbiguous):
+		return "pass --repo with one of these names, or --all-repos"
 	case errors.Is(err, proxy.ErrSplitBrainFence):
 		return "another writer has published to the catalog remote, or its newest catalog backup is unreadable; make sure only one daemon uses these remotes. 'segproxy bootstrap' rebuilds this data directory from the remotes and discards objects staged here that were never flushed"
 	case errors.Is(err, errChangeNotPublished):

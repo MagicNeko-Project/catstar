@@ -19,10 +19,10 @@ import (
 )
 
 // ErrNotFound indicates a missing remote path (HTTP 404).
-var ErrNotFound = errors.New("remote resource not found")
+var ErrNotFound = errors.New("not found on the remote")
 
 // ErrRangeUnsatisfiable indicates a byte-range request exceeded or did not match the remote object size.
-var ErrRangeUnsatisfiable = errors.New("remote byte range unsatisfiable")
+var ErrRangeUnsatisfiable = errors.New("byte range not available on the remote")
 
 // RemoteEntry describes an object returned by a WebDAV directory listing.
 // Size is -1 when the server omits or fails to report getcontentlength.
@@ -59,7 +59,7 @@ type WebDAVClient struct {
 func NewWebDAVClient(rawURL string, httpClient *http.Client) (*WebDAVClient, error) {
 	trimmed := strings.TrimRight(strings.TrimSpace(rawURL), "/")
 	if trimmed == "" {
-		return nil, errors.New("remote WebDAV URL must not be empty")
+		return nil, errors.New("remote URL must not be empty")
 	}
 	parsed, err := url.Parse(trimmed)
 	if err != nil {
@@ -144,7 +144,7 @@ func buildWebDAVHTTPClient(httpClient *http.Client, unixSocketPath string) (*htt
 		clonedTransport.DialContext = unixDial
 		clonedClient.Transport = clonedTransport
 	default:
-		return nil, errors.New("unix remote URL requires nil httpClient or *http.Transport")
+		return nil, errors.New("a unix remote URL needs the standard HTTP transport")
 	}
 	return &clonedClient, nil
 }
@@ -244,7 +244,7 @@ func (c *WebDAVClient) Put(ctx context.Context, remotePath string, size int64, g
 		return fmt.Errorf("PUT %s: negative size %d", remotePath, size)
 	}
 	if size > 0 && getBody == nil {
-		return fmt.Errorf("PUT %s: nil getBody for size %d", remotePath, size)
+		return fmt.Errorf("PUT %s: no body given for %d bytes", remotePath, size)
 	}
 
 	target := c.targetURL(remotePath, false)

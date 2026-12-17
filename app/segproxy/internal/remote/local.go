@@ -125,7 +125,7 @@ func (s *LocalStore) Put(ctx context.Context, remotePath string, size int64, get
 		return fmt.Errorf("PUT %s: negative size %d", remotePath, size)
 	}
 	if size > 0 && getBody == nil {
-		return fmt.Errorf("PUT %s: nil getBody for size %d", remotePath, size)
+		return fmt.Errorf("PUT %s: no body given for %d bytes", remotePath, size)
 	}
 	destPath, err := s.resolvePath(remotePath, false)
 	if err != nil {

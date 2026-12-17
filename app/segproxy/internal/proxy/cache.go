@@ -28,7 +28,7 @@ const (
 
 var (
 	// ErrStagingFull indicates the staging byte cap could not be satisfied before wait timeout.
-	ErrStagingFull = errors.New("staging capacity reached")
+	ErrStagingFull = errors.New("staging is at its cap")
 	// ErrInsufficientDisk indicates host free filesystem space dropped below minimum headroom.
 	ErrInsufficientDisk = errors.New("insufficient free filesystem space")
 )
@@ -242,7 +242,7 @@ func NewCacheManager(st *store.Store, diskCapBytes int64, staging *StagingBudget
 func (m *CacheManager) RebuildFromDisk() error {
 	dirEntries, err := os.ReadDir(m.store.CacheDir())
 	if err != nil {
-		return fmt.Errorf("read cache dir: %w", err)
+		return fmt.Errorf("read cache directory: %w", err)
 	}
 
 	type diskItem struct {
@@ -490,7 +490,7 @@ func CheckFreeDisk(dataDir string, minFreeBytes int64) error {
 	}
 	var st unix.Statfs_t
 	if err := unix.Statfs(dataDir, &st); err != nil {
-		return fmt.Errorf("statfs %s: %w", dataDir, err)
+		return fmt.Errorf("measure free space on %s: %w", dataDir, err)
 	}
 	avail := uint64(st.Bavail) * uint64(st.Bsize)
 	if avail < uint64(minFreeBytes) {

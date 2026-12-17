@@ -23,11 +23,11 @@ import (
 // and optionally wraps with chunked XChaCha20-Poly1305 into destMetaPath.
 func (s *Store) ExportSnapshot(ctx context.Context, destMetaPath, remoteFilename string, seq uint64, key []byte) error {
 	if len(key) != 0 && len(key) != MetaKeySize {
-		return fmt.Errorf("invalid meta key length %d, want 0 or %d", len(key), MetaKeySize)
+		return fmt.Errorf("catalog backup key is %d bytes, want %d", len(key), MetaKeySize)
 	}
 	writerID, err := s.WriterID(ctx)
 	if err != nil {
-		return fmt.Errorf("read writer_id: %w", err)
+		return fmt.Errorf("read writer ID: %w", err)
 	}
 
 	uid := format.NewULID()
@@ -42,7 +42,7 @@ func (s *Store) ExportSnapshot(ctx context.Context, destMetaPath, remoteFilename
 
 	escaped := strings.ReplaceAll(tmpDBPath, "'", "''")
 	if _, err := s.writer.ExecContext(ctx, fmt.Sprintf(`VACUUM INTO '%s'`, escaped)); err != nil {
-		return fmt.Errorf("vacuum snapshot: %w", err)
+		return fmt.Errorf("copy catalog for backup: %w", err)
 	}
 
 	if err := compressFileZstd(tmpDBPath, tmpZstPath); err != nil {
@@ -200,7 +200,7 @@ func encryptSnapshotStream(dst io.Writer, src io.Reader, hdrBytes [format.RMETHe
 // ImportSnapshot decrypts (if encrypted), decompresses, and integrity-checks a snapshot file into destDBPath.
 func ImportSnapshot(ctx context.Context, srcMetaPath, remoteFilename, destDBPath string, key []byte) (format.RMETHeader, error) {
 	if len(key) != 0 && len(key) != MetaKeySize {
-		return format.RMETHeader{}, fmt.Errorf("invalid meta key length %d", len(key))
+		return format.RMETHeader{}, fmt.Errorf("catalog backup key is %d bytes, want %d", len(key), MetaKeySize)
 	}
 	src, err := os.Open(srcMetaPath)
 	if err != nil {
@@ -210,7 +210,7 @@ func ImportSnapshot(ctx context.Context, srcMetaPath, remoteFilename, destDBPath
 
 	var hdrBytes [format.RMETHeaderSize]byte
 	if _, err := io.ReadFull(src, hdrBytes[:]); err != nil {
-		return format.RMETHeader{}, fmt.Errorf("read RMET header: %w", err)
+		return format.RMETHeader{}, fmt.Errorf("read catalog backup header: %w", err)
 	}
 	hdr, err := format.DecodeRMETHeader(hdrBytes[:])
 	if err != nil {
@@ -241,7 +241,7 @@ func ImportSnapshot(ctx context.Context, srcMetaPath, remoteFilename, destDBPath
 		var copied int64
 		copied, err = io.Copy(zstOut, io.LimitReader(src, maxSnapshotBytes+1))
 		if err == nil && copied > maxSnapshotBytes {
-			err = errors.New("unencrypted snapshot exceeds maximum size limit")
+			err = errors.New("catalog backup exceeds the maximum size")
 		}
 	}
 	closeErr := zstOut.Close()
@@ -291,16 +291,16 @@ func decryptSnapshotStream(dst io.Writer, src io.Reader, hdrBytes [format.RMETHe
 		_, err := io.ReadFull(src, lenPrefix[:])
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				return errors.New("truncated encrypted snapshot: missing final chunk")
+				return errors.New("catalog backup is truncated: its final chunk is missing")
 			}
 			return fmt.Errorf("read chunk length: %w", err)
 		}
 		cipherLen := int(binary.BigEndian.Uint32(lenPrefix[:]))
 		if cipherLen < aead.Overhead() || cipherLen > maxCipherChunk {
-			return fmt.Errorf("invalid encrypted chunk length %d", cipherLen)
+			return fmt.Errorf("catalog backup has an invalid chunk length %d", cipherLen)
 		}
 		if _, err := io.ReadFull(src, cipherBuf[:cipherLen]); err != nil {
-			return fmt.Errorf("read chunk %d payload: %w", chunkIdx, err)
+			return fmt.Errorf("read chunk %d: %w", chunkIdx, err)
 		}
 
 		// Try isFinal=0 first; if authentication fails, try isFinal=1 (must be last chunk).
@@ -312,14 +312,14 @@ func decryptSnapshotStream(dst io.Writer, src io.Reader, hdrBytes [format.RMETHe
 			aadFinal := buildChunkAAD(remoteFilename, hdrBytes, chunkIdx, true)
 			plain, err = aead.Open(nil, nonce[:], cipherBuf[:cipherLen], aadFinal)
 			if err != nil {
-				return fmt.Errorf("decrypt chunk %d failed: %w", chunkIdx, err)
+				return fmt.Errorf("decrypt catalog backup chunk %d: %w", chunkIdx, err)
 			}
 			isFinal = true
 		}
 
 		totalWritten += int64(len(plain))
 		if totalWritten > maxSnapshotBytes {
-			return errors.New("encrypted snapshot exceeds maximum size limit")
+			return errors.New("catalog backup exceeds the maximum size")
 		}
 		if _, err := dst.Write(plain); err != nil {
 			return err
@@ -329,7 +329,7 @@ func decryptSnapshotStream(dst io.Writer, src io.Reader, hdrBytes [format.RMETHe
 			var extra [1]byte
 			n, err := src.Read(extra[:])
 			if n > 0 || (err != nil && !errors.Is(err, io.EOF)) {
-				return errors.New("unexpected trailing bytes after final encrypted chunk")
+				return errors.New("catalog backup has trailing bytes after its final chunk")
 			}
 			return nil
 		}
@@ -357,13 +357,13 @@ func decompressZstdBounded(srcZstPath, dstPath string) error {
 	n, err := io.Copy(dst, io.LimitReader(zr, maxSnapshotBytes+1))
 	cerr := dst.Close()
 	if err != nil {
-		return fmt.Errorf("decompress zstd snapshot: %w", err)
+		return fmt.Errorf("decompress catalog backup: %w", err)
 	}
 	if cerr != nil {
 		return cerr
 	}
 	if n > maxSnapshotBytes {
-		return errors.New("decompressed snapshot exceeds maximum size limit")
+		return errors.New("decompressed catalog backup exceeds the maximum size")
 	}
 	return nil
 }
@@ -371,16 +371,16 @@ func decompressZstdBounded(srcZstPath, dstPath string) error {
 func verifySQLiteIntegrity(ctx context.Context, dbPath string) error {
 	db, err := sql.Open("sqlite", buildSQLiteDSN(dbPath, true))
 	if err != nil {
-		return fmt.Errorf("open restored db: %w", err)
+		return fmt.Errorf("open restored catalog: %w", err)
 	}
 	defer func() { _ = db.Close() }()
 
 	var result string
 	if err := db.QueryRowContext(ctx, `PRAGMA integrity_check;`).Scan(&result); err != nil {
-		return fmt.Errorf("integrity_check: %w", err)
+		return fmt.Errorf("check restored catalog integrity: %w", err)
 	}
 	if result != "ok" {
-		return fmt.Errorf("sqlite integrity_check failed: %s", result)
+		return fmt.Errorf("restored catalog failed its integrity check: %s", result)
 	}
 	return nil
 }
@@ -415,10 +415,10 @@ func ReadMetaKeyFile(path string) ([]byte, error) {
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("read meta key file: %w", err)
+		return nil, err
 	}
 	if len(data) != MetaKeySize {
-		return nil, fmt.Errorf("meta key file %s must be exactly %d bytes (got %d)", path, MetaKeySize, len(data))
+		return nil, fmt.Errorf("key file holds %d bytes, want exactly %d", len(data), MetaKeySize)
 	}
 	return data, nil
 }

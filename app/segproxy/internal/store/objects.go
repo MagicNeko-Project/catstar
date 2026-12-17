@@ -226,7 +226,7 @@ func scanObjectRow(r rowScanner) (ObjectRecord, error) {
 		return ObjectRecord{}, err
 	}
 	if len(shaSlice) != 32 {
-		return ObjectRecord{}, fmt.Errorf("corrupt sha256 length %d for %s/%s/%s", len(shaSlice), rec.Repo, typeStr, rec.Name)
+		return ObjectRecord{}, fmt.Errorf("catalog holds a %d-byte SHA-256 for object %s/%s/%s", len(shaSlice), rec.Repo, typeStr, rec.Name)
 	}
 	rec.Type = format.ObjectType(typeStr)
 	copy(rec.SHA256[:], shaSlice)

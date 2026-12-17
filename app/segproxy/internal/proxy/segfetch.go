@@ -25,7 +25,7 @@ const DefaultSegmentRangeMaxGap int64 = 1 << 20 // 1 MiB
 
 var (
 	// ErrSegmentDeleting indicates a remote segment is marked for deletion and cannot be pinned.
-	ErrSegmentDeleting = errors.New("segment is being deleted")
+	ErrSegmentDeleting = errors.New("segment is being removed")
 	// ErrPayloadChecksumMismatch indicates a streamed object payload failed SHA-256 verification.
 	ErrPayloadChecksumMismatch = errors.New("SHA-256 mismatch")
 )
@@ -62,7 +62,7 @@ type SegmentFetchStats struct {
 // so callers can verify and deliver them without issuing remote GetRange calls.
 func PlanSegmentRanges(objects []store.ObjectRecord, maxGapBytes int64) (ranges []SegmentByteRange, zeroByte []store.ObjectRecord, err error) {
 	if maxGapBytes < 0 {
-		return nil, nil, fmt.Errorf("maxGapBytes must be non-negative, got %d", maxGapBytes)
+		return nil, nil, fmt.Errorf("range read gap must not be negative, got %d", maxGapBytes)
 	}
 	if len(objects) == 0 {
 		return nil, nil, nil
@@ -75,7 +75,7 @@ func PlanSegmentRanges(objects []store.ObjectRecord, maxGapBytes int64) (ranges 
 			return nil, nil, fmt.Errorf("object %s/%s has negative size %d", rec.Type, rec.Name, rec.Size)
 		}
 		if rec.PayloadOffset < 0 {
-			return nil, nil, fmt.Errorf("object %s/%s has negative payload offset %d", rec.Type, rec.Name, rec.PayloadOffset)
+			return nil, nil, fmt.Errorf("object %s/%s has a negative offset %d", rec.Type, rec.Name, rec.PayloadOffset)
 		}
 		if rec.PayloadOffset > math.MaxInt64-rec.Size {
 			return nil, nil, fmt.Errorf("object %s/%s byte range overflows int64", rec.Type, rec.Name)
@@ -152,13 +152,13 @@ func FetchSegmentObjects(
 		return stats, errors.New("segment ID must not be empty")
 	}
 	if dataRemote == nil {
-		return stats, errors.New("dataRemote must not be nil")
+		return stats, errors.New("no data remote given")
 	}
 	if consume == nil {
-		return stats, errors.New("consume callback must not be nil")
+		return stats, errors.New("no object handler given")
 	}
 	if opts.MaxGapBytes < 0 {
-		return stats, fmt.Errorf("MaxGapBytes must be non-negative, got %d", opts.MaxGapBytes)
+		return stats, fmt.Errorf("range read gap must not be negative, got %d", opts.MaxGapBytes)
 	}
 	maxGap := opts.MaxGapBytes
 	if maxGap == 0 {
@@ -188,7 +188,7 @@ func FetchSegmentObjects(
 			return stats, err
 		}
 		if rec.SHA256 != emptyPayloadSHA256 {
-			return stats, fmt.Errorf("zero-byte object %s/%s in %s: %w", rec.Type, rec.Name, segID, ErrPayloadChecksumMismatch)
+			return stats, fmt.Errorf("empty object %s/%s in segment %s: %w", rec.Type, rec.Name, segID, ErrPayloadChecksumMismatch)
 		}
 		if err := consume(rec, bytes.NewReader(nil)); err != nil {
 			return stats, err
@@ -238,7 +238,7 @@ func fetchSegmentSpan(
 		}
 		if gap := rec.PayloadOffset - cursor; gap > 0 {
 			if err := discardRemoteBytes(rc, gap); err != nil {
-				return fmt.Errorf("skip %d-byte gap before %s/%s in %s: %w", gap, rec.Type, rec.Name, segID, err)
+				return fmt.Errorf("skip %d bytes before object %s/%s in segment %s: %w", gap, rec.Type, rec.Name, segID, err)
 			}
 			cursor += gap
 		}
@@ -248,7 +248,7 @@ func fetchSegmentSpan(
 			return err
 		}
 		if err := vpr.DrainAndVerify(); err != nil {
-			return fmt.Errorf("verify payload %s/%s in %s: %w", rec.Type, rec.Name, segID, err)
+			return fmt.Errorf("check object %s/%s in segment %s: %w", rec.Type, rec.Name, segID, err)
 		}
 
 		cursor += rec.Size
@@ -305,14 +305,14 @@ type SegmentScanStats struct {
 // ListSegmentIDs lists remote /segments/ and returns valid ULID segment IDs sorted chronologically.
 func ListSegmentIDs(ctx context.Context, dataRemote remote.RemoteStore, logger *slog.Logger) ([]string, error) {
 	if dataRemote == nil {
-		return nil, errors.New("dataRemote must not be nil")
+		return nil, errors.New("no data remote given")
 	}
 	entries, err := dataRemote.List(ctx, "/segments")
 	if errors.Is(err, remote.ErrNotFound) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("list remote /segments/: %w", err)
+		return nil, fmt.Errorf("list segments on the data remote: %w", err)
 	}
 	return sortedRemoteSegmentIDs(entries, logger), nil
 }
@@ -336,15 +336,15 @@ func ScanSegment(
 		return stats, errors.New("segment ID must not be empty")
 	}
 	if dataRemote == nil {
-		return stats, errors.New("dataRemote must not be nil")
+		return stats, errors.New("no data remote given")
 	}
 	if visit == nil {
-		return stats, errors.New("visit callback must not be nil")
+		return stats, errors.New("no object handler given")
 	}
 
 	rc, contentLen, err := dataRemote.GetStream(ctx, "/segments/"+segID+".seg")
 	if err != nil {
-		return stats, fmt.Errorf("stream segment %s: %w", segID, err)
+		return stats, fmt.Errorf("read segment %s: %w", segID, err)
 	}
 	defer func() { _ = rc.Close() }()
 	stats.ContentLength = contentLen
@@ -370,11 +370,11 @@ func ScanSegment(
 			return stats, nil
 		}
 		if rerr != nil {
-			return handleWireErr(fmt.Errorf("truncated/corrupt RSEG header in %s at offset %d: %w", segID, offset, rerr))
+			return handleWireErr(fmt.Errorf("corrupt or truncated record header in segment %s at offset %d: %w", segID, offset, rerr))
 		}
 		hdrSize := int64(hdr.HeaderSize())
 		if hdr.PayloadLen > math.MaxInt64 || offset > math.MaxInt64-hdrSize || offset+hdrSize > math.MaxInt64-int64(hdr.PayloadLen) {
-			return handleWireErr(fmt.Errorf("invalid payload length %d in %s at offset %d", hdr.PayloadLen, segID, offset))
+			return handleWireErr(fmt.Errorf("invalid object length %d in segment %s at offset %d", hdr.PayloadLen, segID, offset))
 		}
 
 		payloadLen := int64(hdr.PayloadLen)
@@ -397,7 +397,7 @@ func ScanSegment(
 				return stats, ctx.Err()
 			}
 			if payloadErr := vpr.Err(); payloadErr != nil && errors.Is(visitErr, payloadErr) {
-				return handleWireErr(fmt.Errorf("corrupt/truncated payload %s/%s in %s at offset %d: %w", rec.Type, rec.Name, segID, payloadOffset, visitErr))
+				return handleWireErr(fmt.Errorf("corrupt or truncated object %s/%s in segment %s at offset %d: %w", rec.Type, rec.Name, segID, payloadOffset, visitErr))
 			}
 			return stats, visitErr
 		}
@@ -405,11 +405,11 @@ func ScanSegment(
 		if !vpr.Touched() {
 			if payloadLen > 0 {
 				if derr := discardRemoteBytes(rc, payloadLen); derr != nil {
-					return handleWireErr(fmt.Errorf("truncated skipped payload %s/%s in %s at offset %d: %w", rec.Type, rec.Name, segID, payloadOffset, derr))
+					return handleWireErr(fmt.Errorf("truncated object %s/%s in segment %s at offset %d: %w", rec.Type, rec.Name, segID, payloadOffset, derr))
 				}
 			}
 		} else if derr := vpr.DrainAndVerify(); derr != nil {
-			return handleWireErr(fmt.Errorf("corrupt/truncated payload %s/%s in %s at offset %d: %w", rec.Type, rec.Name, segID, payloadOffset, derr))
+			return handleWireErr(fmt.Errorf("corrupt or truncated object %s/%s in segment %s at offset %d: %w", rec.Type, rec.Name, segID, payloadOffset, derr))
 		}
 
 		offset = payloadOffset + payloadLen

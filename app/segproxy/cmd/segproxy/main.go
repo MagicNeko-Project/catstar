@@ -194,8 +194,8 @@ func commands() []command {
 		{
 			group:       "Other",
 			name:        "version",
-			summary:     "Print version and build metadata",
-			description: "Print version and build metadata.",
+			summary:     "Print version and build information",
+			description: "Print version and build information.",
 			run:         runVersion,
 		},
 	}
@@ -681,7 +681,7 @@ func serveUntilStopped(options serveOptions, logger *slog.Logger) error {
 
 	st, err := store.Open(options.dataDir)
 	if err != nil {
-		return fmt.Errorf("open data directory: %w", err)
+		return err
 	}
 	defer func() { _ = st.Close() }()
 
@@ -942,7 +942,7 @@ func initServeRemotes(
 
 	unhydrated, remErr, herr := proxy.HydrateMissingPinnedMetaBestEffort(dataCtx, st, dataRemote, logger)
 	if herr != nil {
-		return serveInitResult{}, fmt.Errorf("fetch pinned objects: %w", herr)
+		return serveInitResult{}, herr
 	}
 	res.unhydratedMeta = unhydrated
 	if res.initialDataErr == nil && remErr != nil {
@@ -1127,15 +1127,13 @@ func (t *catalogTarget) validate(flags *pflag.FlagSet) error {
 	return nil
 }
 
-var errNoCatalog = errors.New("no catalog found")
-
 // openStoppedDataDir locks and opens the data directory of a daemon that is
 // not running. It refuses a directory without a catalog, which opening would
 // otherwise create empty.
 func openStoppedDataDir(dataDir string) (st *store.Store, release func(), err error) {
 	if _, err := os.Stat(store.CatalogPath(dataDir)); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil, fmt.Errorf("%w in %s", errNoCatalog, dataDir)
+			return nil, nil, fmt.Errorf("%w in %s", store.ErrNoCatalog, dataDir)
 		}
 		return nil, nil, fmt.Errorf("inspect data directory: %w", err)
 	}
@@ -1146,7 +1144,7 @@ func openStoppedDataDir(dataDir string) (st *store.Store, release func(), err er
 	st, err = store.Open(dataDir)
 	if err != nil {
 		_ = lock.Release()
-		return nil, nil, fmt.Errorf("open data directory: %w", err)
+		return nil, nil, err
 	}
 	release = func() {
 		_ = st.Close()

@@ -36,7 +36,7 @@ const (
 )
 
 // ErrSplitBrainFence indicates remote metadata sequence exceeded local state from another writer.
-var ErrSplitBrainFence = errors.New("split-brain fence triggered: remote meta sequence exceeds local state")
+var ErrSplitBrainFence = errors.New("single-writer check failed")
 
 // FlusherConfig configures the streaming segment flusher and decoupled metadata publisher.
 type FlusherConfig struct {
@@ -178,7 +178,7 @@ type Flusher struct {
 // NewFlusher constructs a Flusher.
 func NewFlusher(cfg FlusherConfig) (*Flusher, error) {
 	if cfg.Store == nil || cfg.DataRemote == nil || cfg.Cache == nil || cfg.Staging == nil {
-		return nil, errors.New("FlusherConfig missing required dependencies")
+		return nil, errors.New("flusher is missing a required component")
 	}
 	metaRemote := cfg.MetaRemote
 	if metaRemote == nil {
@@ -200,7 +200,7 @@ func NewFlusher(cfg FlusherConfig) (*Flusher, error) {
 		maxAge = defaultFlushMaxAge
 	}
 	if cfg.FlushConcurrency < 0 {
-		return nil, fmt.Errorf("FlushConcurrency must be non-negative, got %d", cfg.FlushConcurrency)
+		return nil, fmt.Errorf("flush concurrency must not be negative, got %d", cfg.FlushConcurrency)
 	}
 	concurrency := cfg.FlushConcurrency
 	if concurrency == 0 {
@@ -251,7 +251,7 @@ func NewFlusher(cfg FlusherConfig) (*Flusher, error) {
 	}
 	dirty, err := cfg.Store.IsMetaDirty(context.Background())
 	if err != nil {
-		return nil, fmt.Errorf("read initial meta_dirty state: %w", err)
+		return nil, fmt.Errorf("read whether the catalog has unpublished changes: %w", err)
 	}
 	if dirty {
 		fl.metaDirtyGen = 1
@@ -277,7 +277,7 @@ func (f *Flusher) EnsureSegmentsDir(ctx context.Context) error {
 		return nil
 	}
 	if err := f.dataRemote.EnsureDirs(ctx, "segments"); err != nil {
-		return fmt.Errorf("ensure remote /segments/: %w", err)
+		return fmt.Errorf("prepare data remote: %w", err)
 	}
 	f.segmentsDirReady.Store(true)
 	_ = f.store.MarkDataRemoteVerified(ctx)
@@ -748,7 +748,7 @@ func (f *Flusher) uploadAndCommitBatchCore(ctx context.Context, batch []store.Ob
 	createdAt := segmentCreatedAtUnix(segID)
 	outcomes, err := f.store.CommitFlushedSegment(commitCtx, segID, totalBytes, createdAt, placements)
 	if err != nil {
-		return segID, false, fmt.Errorf("commit flushed segment %s: %w", segID, err)
+		return segID, false, fmt.Errorf("record flushed segment %s in the catalog: %w", segID, err)
 	}
 
 	// Post-commit local transitions: handle active, tombstoned, and superseded placements.
@@ -832,7 +832,7 @@ func (f *Flusher) publishMetaLocked(ctx context.Context, allowSameSeqOwnerMismat
 	}
 	if fc.metaDirMissing {
 		if err := f.metaRemote.EnsureDirs(ctx, "meta"); err != nil {
-			return fmt.Errorf("ensure remote /meta/: %w", err)
+			return fmt.Errorf("prepare catalog remote: %w", err)
 		}
 	}
 
@@ -869,7 +869,7 @@ func (f *Flusher) publishMetaLocked(ctx context.Context, allowSameSeqOwnerMismat
 		return os.Open(tmpSnapPath)
 	})
 	if err != nil {
-		return fmt.Errorf("upload %s: %w", remoteFilename, err)
+		return fmt.Errorf("upload catalog backup %s: %w", remoteFilename, err)
 	}
 
 	// Read back the 64-byte RMET header to verify writer ownership and non-truncated persistence before committing.
@@ -879,13 +879,13 @@ func (f *Flusher) publishMetaLocked(ctx context.Context, allowSameSeqOwnerMismat
 		Size: -1,
 	})
 	if err != nil {
-		return fmt.Errorf("verify uploaded %s: %w", remoteFilename, err)
+		return fmt.Errorf("verify upload: %w", err)
 	}
 	if state != metaHeaderValid {
-		return fmt.Errorf("verify uploaded %s: remote snapshot header truncated or corrupt", remoteFilename)
+		return fmt.Errorf("verify upload: catalog backup %s has a corrupt or truncated header", remoteFilename)
 	}
 	if hdr.WriterID != fc.writerID || hdr.MetaSeq != newSeq {
-		f.fenceErr = fmt.Errorf("%w: read-back mismatch on %s (got writer=%s seq=%d, want writer=%s seq=%d)", ErrSplitBrainFence, remoteFilename, hdr.WriterID, hdr.MetaSeq, fc.writerID, newSeq)
+		f.fenceErr = fmt.Errorf("%w: catalog backup %s read back as writer %s sequence %d, published as writer %s sequence %d", ErrSplitBrainFence, remoteFilename, hdr.WriterID, hdr.MetaSeq, fc.writerID, newSeq)
 		f.logger.Error("split-brain fence triggered on meta publish read-back", "err", f.fenceErr)
 		return f.fenceErr
 	}
