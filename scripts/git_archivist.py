@@ -11,6 +11,7 @@ and a retention policy engine modeled after restic forget.
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import re
 import shutil
@@ -29,6 +30,9 @@ MONTH_DIRECTORY_PATTERN = re.compile(r"^\d{6}$")
 INLINE_COMMENT_PATTERN = re.compile(r"\s+#.*$")
 TIMESTAMP_FORMAT = "%Y%m%d_%H%M%S"
 MONTH_FORMAT = "%Y%m"
+
+logger = logging.getLogger("git_archivist")
+
 
 PeriodKey = TypeVar("PeriodKey")
 
@@ -293,7 +297,6 @@ def update_or_write_repository_list_file(
     target_path: Path,
     candidate_sources: Sequence[str],
     dry_run: bool = False,
-    verbose: bool = False,
 ) -> int:
     """
     Writes or updates the repository list file with candidate sources.
@@ -323,13 +326,14 @@ def update_or_write_repository_list_file(
                 new_repositories_to_append.append(candidate)
 
         if not new_repositories_to_append:
-            if verbose:
-                print(f"Repository list file is already up to date: {target_path}")
+            logger.debug("Repository list file is already up to date: %s", target_path)
             return 0
 
         if dry_run:
-            print(
-                f"Would append {len(new_repositories_to_append)} repositories to {target_path}"
+            logger.info(
+                "Would append %d repositories to %s",
+                len(new_repositories_to_append),
+                target_path,
             )
             return len(new_repositories_to_append)
 
@@ -351,17 +355,18 @@ def update_or_write_repository_list_file(
                 f"Failed to update repository list file '{target_path}': {err}"
             ) from err
 
-        if verbose:
-            print(
-                f"Appended {len(new_repositories_to_append)} new repositories to {target_path}"
-            )
+        logger.info(
+            "Appended %d new repositories to %s",
+            len(new_repositories_to_append),
+            target_path,
+        )
         return len(new_repositories_to_append)
 
     # Target path does not exist: create fresh file
     deduplicated = deduplicate_repository_sources(candidate_sources)
 
     if dry_run:
-        print(f"Would write {len(deduplicated)} repositories to {target_path}")
+        logger.info("Would write %d repositories to %s", len(deduplicated), target_path)
         return len(deduplicated)
 
     try:
@@ -377,8 +382,7 @@ def update_or_write_repository_list_file(
             f"Failed to create repository list file '{target_path}': {err}"
         ) from err
 
-    if verbose:
-        print(f"Wrote {len(deduplicated)} repositories to {target_path}")
+    logger.info("Wrote %d repositories to %s", len(deduplicated), target_path)
     return len(deduplicated)
 
 
@@ -386,7 +390,7 @@ def inspect_local_repository_cleanliness(repository_path: Path) -> bool:
     """
     Verifies working tree cleanliness of a local repository.
 
-    Warns on stderr if uncommitted or untracked changes are detected.
+    Logs a warning if uncommitted or untracked changes are detected.
     """
     try:
         bare_check = run_git_command(
@@ -404,9 +408,10 @@ def inspect_local_repository_cleanliness(repository_path: Path) -> bool:
             working_directory=repository_path,
         )
         if status_output.stdout.strip():
-            sys.stderr.write(
-                f"Warning: Repository '{repository_path}' has uncommitted changes "
-                "or untracked files; archiving committed refs and stashes only.\n"
+            logger.warning(
+                "Repository '%s' has uncommitted changes or untracked files; "
+                "archiving committed refs and stashes only.",
+                repository_path,
             )
             return False
     except subprocess.CalledProcessError:
@@ -546,7 +551,9 @@ def update_latest_symlink(
     )
 
     if dry_run:
-        print(f"Would update symlink: {symlink_path.name} -> {relative_target}")
+        logger.info(
+            "Would update symlink: %s -> %s", symlink_path.name, relative_target
+        )
         return
 
     symlink_parent_directory.mkdir(parents=True, exist_ok=True)
@@ -685,7 +692,6 @@ def apply_retention_policy(
     leaf_name: str,
     policy: RetentionPolicy,
     dry_run: bool,
-    verbose: bool,
 ) -> int:
     """
     Executes retention evaluation, removing expired archives and cleaning empty directories.
@@ -701,8 +707,11 @@ def apply_retention_policy(
 
     kept_bundles, prune_candidates = evaluate_retention_candidates(all_bundles, policy)
     if not prune_candidates:
-        if verbose:
-            print(f"Retention policy: all {len(kept_bundles)} bundles retained.")
+        logger.debug(
+            "Retention policy: all %d bundles retained for '%s'.",
+            len(kept_bundles),
+            leaf_name,
+        )
         return 0
 
     # Sort prune candidates chronologically for readable logging
@@ -714,14 +723,17 @@ def apply_retention_policy(
         )
         formatted_size = format_file_size(bundle.size_in_bytes)
         if dry_run:
-            print(
-                f"Would prune: {relative_display_path} "
-                f"({formatted_size}, {bundle.timestamp.strftime('%Y-%m-%d %H:%M:%S')})"
+            logger.info(
+                "Would prune: %s (%s, %s)",
+                relative_display_path,
+                formatted_size,
+                bundle.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
             )
         else:
             bundle.file_path.unlink()
-            if verbose:
-                print(f"Pruned archive: {relative_display_path}")
+            logger.info(
+                "Pruned archive: %s (%s)", relative_display_path, formatted_size
+            )
 
             # Prune parent monthly directory if now empty
             monthly_parent_directory = bundle.file_path.parent
@@ -778,8 +790,7 @@ def synchronize_remote_mirror(
             is_bare = False
 
         if is_bare:
-            if verbose:
-                print(f"Updating existing bare mirror: {mirror_directory}")
+            logger.debug("Updating existing bare mirror: %s", mirror_directory)
             run_git_command(
                 ["remote", "update", "--prune"],
                 working_directory=mirror_directory,
@@ -790,8 +801,7 @@ def synchronize_remote_mirror(
         # Existing directory is not a valid bare repo; recreate
         shutil.rmtree(mirror_directory)
 
-    if verbose:
-        print(f"Cloning bare mirror from {remote_url} to {mirror_directory}...")
+    logger.debug("Cloning bare mirror from %s to %s...", remote_url, mirror_directory)
     mirror_directory.parent.mkdir(parents=True, exist_ok=True)
     clone_arguments = ["clone", "--mirror", "--bare"]
     if verbose:
@@ -843,7 +853,9 @@ def archive_single_repository(
     repository_archive_directory = destination_root / relative_repo_path
     canonical_symlink_path = repository_archive_directory.parent / f"{leaf_name}.bundle"
 
-    print(f"Processing repository: {source_identifier} -> {relative_repo_path}")
+    logger.info(
+        "Processing repository: %s -> %s", source_identifier, relative_repo_path
+    )
 
     # 2. Prepare working Git directory (local directly, or mirror clone for remote)
     temp_mirror_directory: Path | None = None
@@ -875,8 +887,9 @@ def archive_single_repository(
         if not force and is_repository_unchanged(
             working_git_path, canonical_symlink_path
         ):
-            print(
-                f"  Repository '{relative_repo_path}' is unchanged; skipping bundle creation."
+            logger.info(
+                "Repository '%s' is unchanged; skipping bundle creation.",
+                relative_repo_path,
             )
             skipped_unchanged = True
         else:
@@ -901,8 +914,9 @@ def archive_single_repository(
                 collision_counter += 1
 
             if dry_run:
-                print(
-                    f"  Would create bundle: {target_bundle_path.relative_to(destination_root)}"
+                logger.info(
+                    "Would create bundle: %s",
+                    target_bundle_path.relative_to(destination_root),
                 )
                 update_latest_symlink(
                     repository_archive_directory,
@@ -913,10 +927,10 @@ def archive_single_repository(
                 bundle_created = True
             else:
                 target_bundle_path.parent.mkdir(parents=True, exist_ok=True)
-                if verbose:
-                    print(
-                        f"  Creating bundle: {target_bundle_path.relative_to(destination_root)}..."
-                    )
+                logger.debug(
+                    "Creating bundle: %s...",
+                    target_bundle_path.relative_to(destination_root),
+                )
 
                 bundle_arguments = ["bundle", "create"]
                 if verbose:
@@ -928,8 +942,10 @@ def archive_single_repository(
                     capture_output=not verbose,
                 )
 
-                if verbose:
-                    print("  Verifying bundle integrity...")
+                logger.debug(
+                    "Verifying bundle integrity for '%s'...",
+                    target_bundle_path.name,
+                )
                 verify_bundle_integrity(
                     target_bundle_path, working_directory=working_git_path
                 )
@@ -941,9 +957,10 @@ def archive_single_repository(
                     dry_run=False,
                 )
                 bundle_size = target_bundle_path.stat().st_size
-                print(
-                    f"  Archived successfully: {target_bundle_path.name} "
-                    f"({format_file_size(bundle_size)})"
+                logger.info(
+                    "Archived successfully: %s (%s)",
+                    target_bundle_path.name,
+                    format_file_size(bundle_size),
                 )
                 bundle_created = True
 
@@ -953,11 +970,15 @@ def archive_single_repository(
             leaf_name=leaf_name,
             policy=retention_policy,
             dry_run=dry_run,
-            verbose=verbose,
         )
         if pruned_count > 0:
             action_text = "Would prune" if dry_run else "Pruned"
-            print(f"  Retention: {action_text} {pruned_count} historical bundles.")
+            logger.info(
+                "Retention: %s %d historical bundles for '%s'.",
+                action_text,
+                pruned_count,
+                relative_repo_path,
+            )
 
     finally:
         # 6. Clean up temporary mirror if requested
@@ -967,8 +988,7 @@ def archive_single_repository(
             and not keep_temp_repo
             and temp_mirror_directory.exists()
         ):
-            if verbose:
-                print(f"  Removing temporary mirror: {temp_mirror_directory}")
+            logger.debug("Removing temporary mirror: %s", temp_mirror_directory)
             shutil.rmtree(temp_mirror_directory)
 
     return RepositoryExecutionSummary(
@@ -983,7 +1003,7 @@ def archive_single_repository(
 def list_archived_repositories(destination_root: Path) -> None:
     """Lists all archived repositories and their snapshot bundles in destination."""
     if not destination_root.is_dir():
-        print(f"Destination directory does not exist: {destination_root}")
+        logger.error("Destination directory does not exist: %s", destination_root)
         return
 
     # Find all directories that contain monthly archive folders
@@ -1001,7 +1021,7 @@ def list_archived_repositories(destination_root: Path) -> None:
             discovered_repos.append(candidate_dir)
 
     if not discovered_repos:
-        print(f"No git archives found in: {destination_root}")
+        logger.info("No git archives found in: %s", destination_root)
         return
 
     # Sort repositories alphabetically by relative path
@@ -1206,12 +1226,20 @@ def main(arguments: Sequence[str] | None = None) -> int:
     parser = build_argument_parser()
     parsed_args = parser.parse_args(arguments)
 
+    log_level = logging.DEBUG if parsed_args.verbose else logging.INFO
+    logging.basicConfig(
+        level=log_level,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+    logger.setLevel(log_level)
+
     destination_root = parsed_args.destination.resolve()
 
     try:
         ensure_destination_available(destination_root, dry_run=parsed_args.dry_run)
     except (NotADirectoryError, PermissionError, OSError) as error:
-        sys.stderr.write(f"Error: {error}\n")
+        logger.error("Destination error: %s", error)
         return 1
 
     # Handle list action
@@ -1228,7 +1256,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 is_stdin=(parsed_args.input_file == "-"),
             )
         except (FileNotFoundError, OSError, PermissionError) as error:
-            sys.stderr.write(f"Error: {error}\n")
+            logger.error(
+                "Failed to read input file '%s': %s", parsed_args.input_file, error
+            )
             return 1
 
     raw_repositories = list(parsed_args.repositories) + file_repositories
@@ -1244,13 +1274,13 @@ def main(arguments: Sequence[str] | None = None) -> int:
         target_write_string = parsed_args.write_input_file
         if target_write_string == "":
             if parsed_args.input_file is None:
-                sys.stderr.write(
-                    "Error: --write-input-file requires an explicit PATH when -i/--input-file is omitted.\n"
+                logger.error(
+                    "--write-input-file requires an explicit PATH when -i/--input-file is omitted."
                 )
                 return 1
             if parsed_args.input_file == "-":
-                sys.stderr.write(
-                    "Error: Cannot write to standard input; specify an explicit PATH for --write-input-file.\n"
+                logger.error(
+                    "Cannot write to standard input; specify an explicit PATH for --write-input-file."
                 )
                 return 1
             target_write_path = Path(parsed_args.input_file).resolve()
@@ -1262,11 +1292,10 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 target_path=target_write_path,
                 candidate_sources=combined_repositories,
                 dry_run=parsed_args.dry_run,
-                verbose=parsed_args.verbose,
             )
         except (OSError, PermissionError) as error:
-            sys.stderr.write(
-                f"Error writing repository list file '{target_write_path}': {error}\n"
+            logger.error(
+                "Error writing repository list file '%s': %s", target_write_path, error
             )
             return 1
 
@@ -1299,7 +1328,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             ValueError,
             FileNotFoundError,
         ) as error:
-            sys.stderr.write(f"Error processing '{repository_source}': {error}\n")
+            logger.error("Error processing '%s': %s", repository_source, error)
             summaries.append(
                 RepositoryExecutionSummary(
                     repository_identifier=repository_source,
@@ -1311,18 +1340,18 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 )
             )
 
-    # Print batch summary
+    # Log batch summary
     created_count = sum(1 for s in summaries if s.bundle_created)
     skipped_count = sum(1 for s in summaries if s.skipped_unchanged)
     failed_count = sum(1 for s in summaries if s.error_message is not None)
 
-    print("\n" + "=" * 80)
-    print("Archival Batch Summary:")
-    print(f"  Total repositories: {len(summaries)}")
-    print(f"  Bundles created:    {created_count}")
-    print(f"  Skipped unchanged:  {skipped_count}")
-    print(f"  Failed:             {failed_count}")
-    print("=" * 80)
+    logger.info(
+        "Archival batch summary: %d total, %d created, %d skipped unchanged, %d failed",
+        len(summaries),
+        created_count,
+        skipped_count,
+        failed_count,
+    )
 
     return 1 if failed_count > 0 else 0
 

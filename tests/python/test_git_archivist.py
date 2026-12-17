@@ -216,7 +216,6 @@ class TestGitArchivist(unittest.TestCase):
             leaf_name="dummy",
             policy=policy,
             dry_run=False,
-            verbose=False,
         )
 
         self.assertEqual(pruned_count, 1)
@@ -689,6 +688,38 @@ class TestGitArchivist(unittest.TestCase):
         symlink_path = self.destination_directory / "test_repo.bundle"
         self.assertTrue(symlink_path.is_symlink())
         self.assertTrue(symlink_path.resolve().exists())
+
+    def test_logging_configuration_and_emission(self) -> None:
+        """Tests that logging emits INFO records by default and DEBUG records with -v."""
+        with self.assertLogs("git_archivist", level="DEBUG") as info_logs:
+            exit_code = main(
+                [
+                    "-d",
+                    str(self.destination_directory),
+                    str(self.repo_directory),
+                ]
+            )
+            self.assertEqual(exit_code, 0)
+            self.assertTrue(
+                any("Processing repository:" in msg for msg in info_logs.output)
+            )
+            self.assertTrue(
+                any("Archival batch summary:" in msg for msg in info_logs.output)
+            )
+            self.assertFalse(any("Creating bundle:" in msg for msg in info_logs.output))
+
+        with self.assertLogs("git_archivist", level="DEBUG") as debug_logs:
+            exit_code = main(
+                [
+                    "-v",
+                    "--force",
+                    "-d",
+                    str(self.destination_directory),
+                    str(self.repo_directory),
+                ]
+            )
+            self.assertEqual(exit_code, 0)
+            self.assertTrue(any("Creating bundle:" in msg for msg in debug_logs.output))
 
 
 if __name__ == "__main__":
