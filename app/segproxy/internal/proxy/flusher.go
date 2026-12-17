@@ -360,16 +360,12 @@ func (f *Flusher) Run(ctx context.Context) {
 }
 
 // logFlushFailure reports a failed pass of the flusher. Cancellation is
-// shutdown, and a single-writer failure is logged where it is detected. A
-// failure the flusher is already retrying with backoff is a warning; anything
-// else is not known to heal on its own.
+// shutdown, and a single-writer failure is logged where it is detected. Every
+// other failure is an error even while a remote is known to be failing: the
+// same record covers local causes that do not heal on their own, and staged
+// objects stay off the remote until a pass succeeds.
 func (f *Flusher) logFlushFailure(err error) {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrSplitBrainFence) {
-		return
-	}
-	status := f.StatusSnapshot()
-	if status.DataRemote.Failing || status.MetaRemote.Failing {
-		f.logger.Warn("flush failed", "error", err)
 		return
 	}
 	f.logger.Error("flush failed", "error", err)
