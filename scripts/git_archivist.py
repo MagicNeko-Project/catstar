@@ -927,28 +927,50 @@ def archive_single_repository(
                 bundle_created = True
             else:
                 target_bundle_path.parent.mkdir(parents=True, exist_ok=True)
-                logger.debug(
-                    "Creating bundle: %s...",
-                    target_bundle_path.relative_to(destination_root),
-                )
+                staged_bundle_path: Path | None = None
+                published = False
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        dir=target_bundle_path.parent,
+                        prefix=f".{target_bundle_path.name}.",
+                        suffix=".tmp",
+                        delete=False,
+                    ) as handle:
+                        staged_bundle_path = Path(handle.name)
 
-                bundle_arguments = ["bundle", "create"]
-                if verbose:
-                    bundle_arguments.append("--progress")
-                bundle_arguments.extend([str(target_bundle_path), "--all"])
-                run_git_command(
-                    bundle_arguments,
-                    working_directory=working_git_path,
-                    capture_output=not verbose,
-                )
+                    logger.debug(
+                        "Creating bundle: %s...",
+                        target_bundle_path.relative_to(destination_root),
+                    )
 
-                logger.debug(
-                    "Verifying bundle integrity for '%s'...",
-                    target_bundle_path.name,
-                )
-                verify_bundle_integrity(
-                    target_bundle_path, working_directory=working_git_path
-                )
+                    bundle_arguments = ["bundle", "create"]
+                    if verbose:
+                        bundle_arguments.append("--progress")
+                    bundle_arguments.extend([str(staged_bundle_path), "--all"])
+                    run_git_command(
+                        bundle_arguments,
+                        working_directory=working_git_path,
+                        capture_output=not verbose,
+                    )
+
+                    logger.debug(
+                        "Verifying bundle integrity for '%s'...",
+                        target_bundle_path.name,
+                    )
+                    verify_bundle_integrity(
+                        staged_bundle_path, working_directory=working_git_path
+                    )
+
+                    staged_bundle_path.replace(target_bundle_path)
+                    published = True
+                finally:
+                    if not published:
+                        if staged_bundle_path is not None:
+                            staged_bundle_path.unlink(missing_ok=True)
+                        if target_bundle_path.parent.is_dir() and not any(
+                            target_bundle_path.parent.iterdir()
+                        ):
+                            target_bundle_path.parent.rmdir()
 
                 update_latest_symlink(
                     repository_archive_directory,
@@ -1000,11 +1022,14 @@ def archive_single_repository(
     )
 
 
-def list_archived_repositories(destination_root: Path) -> None:
+def list_archived_repositories(destination_root: Path) -> bool:
     """Lists all archived repositories and their snapshot bundles in destination."""
-    if not destination_root.is_dir():
+    if not destination_root.exists():
         logger.error("Destination directory does not exist: %s", destination_root)
-        return
+        return False
+    if not destination_root.is_dir():
+        logger.error("Destination is not a directory: %s", destination_root)
+        return False
 
     # Find all directories that contain monthly archive folders
     discovered_repos: list[Path] = []
@@ -1022,7 +1047,7 @@ def list_archived_repositories(destination_root: Path) -> None:
 
     if not discovered_repos:
         logger.info("No git archives found in: %s", destination_root)
-        return
+        return True
 
     # Sort repositories alphabetically by relative path
     discovered_repos.sort(key=lambda p: str(p.relative_to(destination_root)))
@@ -1067,6 +1092,7 @@ def list_archived_repositories(destination_root: Path) -> None:
             )
 
     print("\n" + "=" * 80)
+    return True
 
 
 def ensure_destination_available(destination: Path, dry_run: bool = False) -> None:
@@ -1236,16 +1262,14 @@ def main(arguments: Sequence[str] | None = None) -> int:
 
     destination_root = parsed_args.destination.resolve()
 
+    if parsed_args.list:
+        return 0 if list_archived_repositories(destination_root) else 1
+
     try:
         ensure_destination_available(destination_root, dry_run=parsed_args.dry_run)
     except (NotADirectoryError, PermissionError, OSError) as error:
         logger.error("Destination error: %s", error)
         return 1
-
-    # Handle list action
-    if parsed_args.list:
-        list_archived_repositories(destination_root)
-        return 0
 
     # Ingest repositories from -i / --input-file if specified
     file_repositories: list[str] = []
@@ -1328,7 +1352,12 @@ def main(arguments: Sequence[str] | None = None) -> int:
             ValueError,
             FileNotFoundError,
         ) as error:
-            logger.error("Error processing '%s': %s", repository_source, error)
+            error_detail = str(error)
+            if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+                stderr_text = error.stderr.strip()
+                if stderr_text:
+                    error_detail = f"{error_detail}\n{stderr_text}"
+            logger.error("Error processing '%s': %s", repository_source, error_detail)
             summaries.append(
                 RepositoryExecutionSummary(
                     repository_identifier=repository_source,
@@ -1336,7 +1365,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
                     bundle_created=False,
                     skipped_unchanged=False,
                     bundles_pruned_count=0,
-                    error_message=str(error),
+                    error_message=error_detail,
                 )
             )
 

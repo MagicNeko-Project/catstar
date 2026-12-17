@@ -389,8 +389,15 @@ class TestGitArchivist(unittest.TestCase):
             cwd=empty_repo,
         )
 
-        exit_code = main(["-d", str(self.destination_directory), str(empty_repo)])
+        with self.assertLogs("git_archivist", level="ERROR") as error_logs:
+            exit_code = main(["-d", str(self.destination_directory), str(empty_repo)])
         self.assertEqual(exit_code, 1)
+        self.assertTrue(
+            any("Refusing to create empty bundle" in msg for msg in error_logs.output)
+        )
+        empty_archive_dir = self.destination_directory / "my-org" / "empty-repo"
+        if empty_archive_dir.exists():
+            self.assertEqual(list(empty_archive_dir.rglob("*")), [])
 
     def test_partial_batch_failures(self) -> None:
         """Tests that batch execution continues when one repository fails."""
@@ -720,6 +727,100 @@ class TestGitArchivist(unittest.TestCase):
             )
             self.assertEqual(exit_code, 0)
             self.assertTrue(any("Creating bundle:" in msg for msg in debug_logs.output))
+
+    def test_failed_verification_does_not_publish_or_displace_valid_bundle(
+        self,
+    ) -> None:
+        """Tests failed verification leaves no bundle or temp file and preserves last good."""
+        self.assertEqual(
+            main(["-d", str(self.destination_directory), str(self.repo_directory)]), 0
+        )
+        symlink = self.destination_directory / "test_repo.bundle"
+        self.assertTrue(symlink.is_symlink())
+        initial_bundle = symlink.resolve()
+        current_umask = os.umask(0o022)
+        os.umask(current_umask)
+        self.assertEqual(initial_bundle.stat().st_mode & 0o777, 0o666 & ~current_umask)
+        month_dir = initial_bundle.parent
+
+        verify_error = subprocess.CalledProcessError(
+            1, ["git", "bundle", "verify"], stderr="error: corrupt staged bundle\n"
+        )
+        with (
+            patch(
+                "scripts.git_archivist.verify_bundle_integrity",
+                side_effect=verify_error,
+            ),
+            self.assertLogs("git_archivist", level="ERROR") as error_logs,
+        ):
+            failed_code = main(
+                [
+                    "-v",
+                    "--force",
+                    "--keep-last",
+                    "1",
+                    "-d",
+                    str(self.destination_directory),
+                    str(self.repo_directory),
+                ]
+            )
+        self.assertEqual(failed_code, 1)
+        self.assertTrue(
+            any("corrupt staged bundle" in msg for msg in error_logs.output)
+        )
+        self.assertEqual(list(month_dir.iterdir()), [initial_bundle])
+        self.assertEqual(symlink.resolve(), initial_bundle)
+
+        # Subsequent unchanged run must keep initial_bundle instead of pruning it.
+        self.assertEqual(
+            main(
+                [
+                    "--keep-last",
+                    "1",
+                    "-d",
+                    str(self.destination_directory),
+                    str(self.repo_directory),
+                ]
+            ),
+            0,
+        )
+        self.assertTrue(initial_bundle.is_file())
+        self.assertEqual(symlink.resolve(), initial_bundle)
+
+    def test_verbose_bundle_failure_handles_uncaptured_stderr(self) -> None:
+        """Tests verbose failures with stderr=None exit cleanly with status 1."""
+        empty_repo = self.root_path / "empty_verbose"
+        empty_repo.mkdir()
+        self._run_git(["init", str(empty_repo)])
+        with self.assertLogs("git_archivist", level="ERROR"):
+            exit_code = main(
+                ["-v", "-d", str(self.destination_directory), str(empty_repo)]
+            )
+        self.assertEqual(exit_code, 1)
+
+    def test_list_mode_destination_validation(self) -> None:
+        """Tests --list is read-only, fails on missing/non-dir, and reads read-only dirs."""
+        missing_child = self.root_path / "missing_archives"
+        for extra in ([], ["--dry-run"]):
+            with self.assertLogs("git_archivist", level="ERROR"):
+                code = main(["-d", str(missing_child), "--list", *extra])
+            self.assertEqual(code, 1)
+            self.assertFalse(missing_child.exists())
+
+        regular_file = self.root_path / "not_a_dir.txt"
+        regular_file.write_text("file")
+        with self.assertLogs("git_archivist", level="ERROR") as file_logs:
+            self.assertEqual(main(["-d", str(regular_file), "--list"]), 1)
+        self.assertTrue(any("not a directory" in msg for msg in file_logs.output))
+
+        readonly_dest = self.root_path / "readonly_list_dest"
+        readonly_dest.mkdir()
+        readonly_dest.chmod(0o555)
+        try:
+            with self.assertLogs("git_archivist", level="INFO"):
+                self.assertEqual(main(["-d", str(readonly_dest), "--list"]), 0)
+        finally:
+            readonly_dest.chmod(0o755)
 
 
 if __name__ == "__main__":
