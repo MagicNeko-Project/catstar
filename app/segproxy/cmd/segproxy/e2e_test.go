@@ -252,7 +252,7 @@ func startSegproxy(t *testing.T, binPath, dataDir, dataRemote, keyFile string, e
 		"--data-remote", dataRemote,
 	}
 	if keyFile != "" {
-		args = append(args, "--meta-key-file", keyFile)
+		args = append(args, "--catalog-backup-key-file", keyFile)
 	}
 	args = append(args, extraArgs...)
 
@@ -525,7 +525,7 @@ func TestE2EResticLifecycleAndRecovery(t *testing.T) {
 
 	// Scenario 3: Cold bootstrap rebuild from wiped data-dir.
 	bootDir := filepath.Join(t.TempDir(), "boot-data")
-	if out, err := exec.Command(binPath, "bootstrap", "--data-dir", bootDir, "--data-remote", dav.URL(), "--meta-key-file", keyFile).CombinedOutput(); err != nil {
+	if out, err := exec.Command(binPath, "bootstrap", "--data-dir", bootDir, "--data-remote", dav.URL(), "--catalog-backup-key-file", keyFile).CombinedOutput(); err != nil {
 		t.Fatalf("bootstrap failed: %v\n%s", err, out)
 	}
 	procBoot := startSegproxy(t, binPath, bootDir, dav.URL(), keyFile)
@@ -565,7 +565,7 @@ func TestE2EResticLifecycleAndRecovery(t *testing.T) {
 		t.Fatal("expected fenced segproxy to exit non-zero")
 	}
 
-	// Scenario 5: Catastrophic rebuild-from-segments with all remote meta/* deleted.
+	// Scenario 5: Catastrophic bootstrap --from-segments with all remote meta/* deleted.
 	dav.mu.Lock()
 	for k := range dav.files {
 		if strings.HasPrefix(k, "/meta/") {
@@ -575,8 +575,8 @@ func TestE2EResticLifecycleAndRecovery(t *testing.T) {
 	dav.mu.Unlock()
 
 	rebuildDir := filepath.Join(t.TempDir(), "rebuild-data")
-	if out, err := exec.Command(binPath, "rebuild-from-segments", "--data-dir", rebuildDir, "--data-remote", dav.URL(), "--meta-key-file", keyFile).CombinedOutput(); err != nil {
-		t.Fatalf("rebuild-from-segments failed: %v\n%s", err, out)
+	if out, err := exec.Command(binPath, "bootstrap", "--from-segments", "--data-dir", rebuildDir, "--data-remote", dav.URL(), "--catalog-backup-key-file", keyFile).CombinedOutput(); err != nil {
+		t.Fatalf("bootstrap --from-segments failed: %v\n%s", err, out)
 	}
 	procReb := startSegproxy(t, binPath, rebuildDir, dav.URL(), keyFile)
 	rebRepo := "rest:http://" + procReb.listen + "/"

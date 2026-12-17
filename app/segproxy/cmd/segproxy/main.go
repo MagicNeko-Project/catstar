@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -23,10 +22,28 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/spf13/pflag"
+
 	"github.com/MagicNeko-Project/segproxy/internal/format"
 	"github.com/MagicNeko-Project/segproxy/internal/proxy"
 	"github.com/MagicNeko-Project/segproxy/internal/remote"
 	"github.com/MagicNeko-Project/segproxy/internal/store"
+)
+
+const programName = "segproxy"
+
+const (
+	exitOK      = 0
+	exitFailure = 1
+	exitUsage   = 2
+)
+
+const (
+	defaultDataDir        = "/var/lib/segproxy"
+	defaultAdminSock      = "/run/segproxy/admin.sock"
+	defaultDiskCap        = "13.5GiB"
+	defaultStagingCap     = "3.5GiB"
+	defaultTombstoneGrace = 336 * time.Hour
 )
 
 var (
@@ -62,313 +79,625 @@ func init() {
 }
 
 func main() {
-	os.Exit(run(os.Args[1:]))
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-func run(args []string) int {
+// command describes one subcommand; the same entry drives dispatch, the
+// command list and the header of the command's own help.
+type command struct {
+	group   string
+	name    string
+	summary string
+	// arguments is what follows the command name in its usage line.
+	arguments   string
+	description string
+	run         func(c *cli, args []string) int
+}
+
+func commands() []command {
+	return []command{
+		{
+			group:   "Daemon",
+			name:    "serve",
+			summary: "Run the daemon",
+			description: "Run the daemon: the restic REST server, the flusher that packs staged objects\n" +
+				"into segments, and the compactor.",
+			run: runServe,
+		},
+		{
+			group:   "Maintenance",
+			name:    "flush",
+			summary: "Flush every staged object and publish a catalog backup now",
+			description: "Ask the running daemon to flush every staged object to the data remote and\n" +
+				"publish a catalog backup.",
+			run: runFlush,
+		},
+		{
+			group:   "Maintenance",
+			name:    "compact",
+			summary: "Run compaction now",
+			description: "Ask the running daemon to run one compaction: compact sparse segments, purge\n" +
+				"objects whose tombstone grace has expired, and remove the draining and orphan\n" +
+				"segments that are due.",
+			run: runCompact,
+		},
+		{
+			group:   "Maintenance",
+			name:    "verify",
+			summary: "Check the remotes against the catalog",
+			description: "Check that every segment in the catalog exists on the data remote with the\n" +
+				"expected size and that the latest catalog backup can be read. With --sample,\n" +
+				"also read flushed objects back and compare their SHA-256.",
+			run: runVerify,
+		},
+		{
+			group:   "Deletion",
+			name:    "delete-repo",
+			summary: "Delete one repository",
+			description: "Tombstone every object of one repository and remove its restic locks. The\n" +
+				"objects can be undeleted until the tombstone grace expires.",
+			run: runDeleteRepo,
+		},
+		{
+			group:   "Deletion",
+			name:    "undelete",
+			summary: "Undelete tombstoned objects",
+			description: "Undelete objects that were tombstoned after --since and whose tombstone grace\n" +
+				"has not expired.",
+			run: runUndelete,
+		},
+		{
+			group:   "Recovery",
+			name:    "bootstrap",
+			summary: "Rebuild a data directory from the remotes",
+			description: "Rebuild a data directory from the remotes: restore the catalog from the latest\n" +
+				"readable catalog backup, then add the segments flushed after it.",
+			run: runBootstrap,
+		},
+		{
+			group:       "Recovery",
+			name:        "export",
+			summary:     "Write repositories out as plain restic repositories",
+			description: "Write one repository, or all of them, as plain restic repositories under --dest.",
+			run:         runExport,
+		},
+		{
+			group:       "Other",
+			name:        "help",
+			summary:     "Show help for a command",
+			arguments:   "[command]",
+			description: "Show the command list, or the help of the command named after 'help'.",
+			run:         runHelp,
+		},
+		{
+			group:       "Other",
+			name:        "version",
+			summary:     "Print version and build metadata",
+			description: "Print version and build metadata.",
+			run:         runVersion,
+		},
+	}
+}
+
+func findCommand(name string) (command, bool) {
+	for _, candidate := range commands() {
+		if candidate.name == name {
+			return candidate, true
+		}
+	}
+	return command{}, false
+}
+
+// cli carries the output streams and the active command of one invocation.
+// Results go to stdout; errors and hints go to stderr.
+type cli struct {
+	stdout  io.Writer
+	stderr  io.Writer
+	command command
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	c := &cli{stdout: stdout, stderr: stderr}
 	if len(args) == 0 {
-		printUsage()
-		return 2
+		c.printCommandList(stderr)
+		return exitUsage
 	}
-	switch args[0] {
-	case "version", "--version", "-version":
-		fmt.Printf("%s %s (commit: %s, built: %s)\n", filepath.Base(os.Args[0]), version, gitCommit, buildDate)
-		return 0
-	case "-h", "--help", "help":
-		printUsage()
-		return 0
-	case "serve":
-		return runServe(args[1:])
-	case "bootstrap":
-		return runBootstrap(args[1:], false)
-	case "rebuild-from-segments":
-		return runBootstrap(args[1:], true)
-	case "export":
-		return runExport(args[1:])
-	case "undelete":
-		return runUndelete(args[1:])
-	case "delete-repo":
-		return runDeleteRepo(args[1:])
-	case "verify":
-		return runVerify(args[1:])
-	case "flush":
-		return runAdminTrigger(args[1:], "/flush")
-	case "compact":
-		return runAdminTrigger(args[1:], "/compact")
-	default:
-		fmt.Fprintf(os.Stderr, "unknown subcommand %q\n", args[0])
-		printUsage()
-		return 2
+	name := args[0]
+	switch name {
+	case "-h", "--help":
+		name = "help"
+	case "--version":
+		name = "version"
+	}
+	selected, found := findCommand(name)
+	if !found {
+		return c.fail(usageErrorf("unknown command %q", name))
+	}
+	c.command = selected
+	return selected.run(c, args[1:])
+}
+
+func (c *cli) printCommandList(w io.Writer) {
+	fmt.Fprintf(w, "Usage: %s <command> [flags]\n", programName)
+	previousGroup := ""
+	for _, listed := range commands() {
+		if listed.group != previousGroup {
+			fmt.Fprintf(w, "\n%s:\n", listed.group)
+			previousGroup = listed.group
+		}
+		fmt.Fprintf(w, "  %-13s %s\n", listed.name, listed.summary)
+	}
+	fmt.Fprintf(w, "\nRun '%s <command> --help' for the flags of a command.\n", programName)
+}
+
+func runHelp(c *cli, args []string) int {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		if _, err := c.parseFlags(nil, args); err != nil {
+			return c.fail(err)
+		}
+		c.printCommandList(c.stdout)
+		return exitOK
+	}
+	topic, found := findCommand(args[0])
+	if !found {
+		c.command = command{}
+		return c.fail(usageErrorf("unknown command %q", args[0]))
+	}
+	c.command = topic
+	return topic.run(c, []string{"--help"})
+}
+
+func runVersion(c *cli, args []string) int {
+	if _, err := c.parseFlags(nil, args); err != nil {
+		return c.fail(err)
+	}
+	fmt.Fprintf(c.stdout, "%s %s (commit: %s, built: %s)\n", programName, version, gitCommit, buildDate)
+	return exitOK
+}
+
+// usageError marks a mistake in how the command line was written, as opposed
+// to an operation that was attempted and failed.
+type usageError struct {
+	message string
+}
+
+func (e *usageError) Error() string { return e.message }
+
+func usageErrorf(messageFormat string, args ...any) error {
+	return &usageError{message: fmt.Sprintf(messageFormat, args...)}
+}
+
+// invalidFlagValue reports a rejected flag value in the shape pflag itself
+// uses for values it cannot parse, so every bad value reads the same.
+func invalidFlagValue(flags *pflag.FlagSet, name string, reason string) error {
+	return usageErrorf("invalid argument %q for %q flag: %s", flags.Lookup(name).Value.String(), "--"+name, reason)
+}
+
+// fail is the only place that prints a command-line error. It returns the
+// process exit code for err.
+func (c *cli) fail(err error) int {
+	if errors.Is(err, pflag.ErrHelp) {
+		// parseFlags has already printed the requested help.
+		return exitOK
+	}
+	fmt.Fprintf(c.stderr, "error: %v\n", err)
+	if _, isUsage := errors.AsType[*usageError](err); isUsage {
+		fmt.Fprintf(c.stderr, "hint: run '%s' for usage\n", c.helpInvocation())
+		return exitUsage
+	}
+	return exitFailure
+}
+
+func (c *cli) helpInvocation() string {
+	if c.command.name == "" {
+		return programName + " help"
+	}
+	return programName + " " + c.command.name + " --help"
+}
+
+// flagGroup is a titled set of flags; help prints each group under its title.
+type flagGroup struct {
+	title string
+	flags *pflag.FlagSet
+}
+
+func newFlagGroup(title string) flagGroup {
+	flags := pflag.NewFlagSet(title, pflag.ContinueOnError)
+	flags.SortFlags = false
+	return flagGroup{title: title, flags: flags}
+}
+
+// parseFlags parses args against all groups. It returns pflag.ErrHelp after
+// printing the active command's help when --help was given.
+func (c *cli) parseFlags(groups []flagGroup, args []string) (*pflag.FlagSet, error) {
+	flags := pflag.NewFlagSet(c.command.name, pflag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	flags.Usage = func() {}
+	for _, group := range groups {
+		flags.AddFlagSet(group.flags)
+	}
+	err := flags.Parse(args)
+	if errors.Is(err, pflag.ErrHelp) {
+		c.printCommandHelp(groups)
+		return nil, err
+	}
+	if err != nil {
+		return nil, &usageError{message: err.Error()}
+	}
+	if flags.NArg() > 0 {
+		return nil, usageErrorf("unexpected argument %q", flags.Arg(0))
+	}
+	return flags, nil
+}
+
+// helpTextWidth is the column at which flag descriptions wrap in help output.
+const helpTextWidth = 100
+
+func (c *cli) printCommandHelp(groups []flagGroup) {
+	arguments := c.command.arguments
+	if arguments == "" {
+		arguments = "[flags]"
+	}
+	fmt.Fprintf(c.stdout, "Usage: %s %s %s\n\n%s\n", programName, c.command.name, arguments, c.command.description)
+	for _, group := range groups {
+		fmt.Fprintf(c.stdout, "\n%s:\n%s", group.title, group.flags.FlagUsagesWrapped(helpTextWidth))
 	}
 }
 
-func printUsage() {
-	fmt.Fprintln(os.Stderr, `Usage: segproxy <subcommand> [flags]
-
-Subcommands:
-  serve                   Run restic REST proxy and background workers
-  bootstrap               Rebuild local data-dir from latest remote meta-{seq}
-  rebuild-from-segments   Catastrophic rebuild by scanning raw 48-byte .seg headers
-  export                  Export repository into a standard local restic directory
-  undelete                Revive tombstoned objects within tombstone_grace
-  delete-repo             Tombstone a repository and clean up its local locks
-  verify                  Verify remote segment inventory and optional SHA-256 sampling
-  flush                   Trigger immediate flush and meta-{seq} publish
-  compact                 Trigger immediate compaction and orphan GC cycle
-  version                 Print version information`)
+func (c *cli) printJSON(result any) {
+	encoded, _ := json.MarshalIndent(result, "", "  ")
+	fmt.Fprintln(c.stdout, string(encoded))
 }
 
-type commonConfig struct {
-	dataDir              string
-	adminSock            string
+// byteSize is a flag value such as "256MiB". It keeps the spelling it was
+// given so help and error text show what the operator would type.
+type byteSize struct {
+	text  string
+	bytes int64
+}
+
+func mustParseByteSize(text string) byteSize {
+	var size byteSize
+	if err := size.Set(text); err != nil {
+		panic(fmt.Sprintf("invalid built-in size %q: %v", text, err))
+	}
+	return size
+}
+
+func (b *byteSize) Set(raw string) error {
+	parsed, err := parseByteSize(raw)
+	if err != nil {
+		return err
+	}
+	*b = byteSize{text: strings.TrimSpace(raw), bytes: parsed}
+	return nil
+}
+
+func (b *byteSize) String() string { return b.text }
+func (b *byteSize) Type() string   { return "size" }
+
+var errInvalidByteSize = errors.New("expected a positive size such as 512MiB or 1.5GiB")
+
+func parseByteSize(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	suffixes := []struct {
+		suffix string
+		mult   float64
+	}{
+		{"GiB", 1024 * 1024 * 1024},
+		{"MiB", 1024 * 1024},
+		{"KiB", 1024},
+		{"GB", 1000 * 1000 * 1000},
+		{"MB", 1000 * 1000},
+		{"KB", 1000},
+		{"G", 1024 * 1024 * 1024},
+		{"M", 1024 * 1024},
+		{"K", 1024},
+		{"B", 1},
+	}
+	for _, entry := range suffixes {
+		if len(s) > len(entry.suffix) && strings.EqualFold(s[len(s)-len(entry.suffix):], entry.suffix) {
+			numPart := strings.TrimSpace(s[:len(s)-len(entry.suffix)])
+			val, err := strconv.ParseFloat(numPart, 64)
+			if err != nil || math.IsNaN(val) {
+				return 0, errInvalidByteSize
+			}
+			scaled := val * entry.mult
+			if scaled < 1 || scaled >= math.MaxInt64 {
+				return 0, errInvalidByteSize
+			}
+			return int64(scaled), nil
+		}
+	}
+	val, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || val <= 0 {
+		return 0, errInvalidByteSize
+	}
+	return val, nil
+}
+
+// positiveDuration is a duration flag value that rejects zero and negative durations.
+type positiveDuration time.Duration
+
+func (d *positiveDuration) Set(raw string) error {
+	parsed, err := time.ParseDuration(strings.TrimSpace(raw))
+	if err != nil {
+		return errors.New("expected a duration such as 90m or 24h")
+	}
+	if parsed <= 0 {
+		return errors.New("must be positive")
+	}
+	*d = positiveDuration(parsed)
+	return nil
+}
+
+func (d *positiveDuration) String() string { return compactDuration(time.Duration(*d)) }
+func (d *positiveDuration) Type() string   { return "duration" }
+
+// compactDuration renders 24h0m0s as 24h and 1h30m0s as 1h30m.
+func compactDuration(d time.Duration) string {
+	text := d.String()
+	if strings.HasSuffix(text, "m0s") {
+		text = strings.TrimSuffix(text, "0s")
+	}
+	if strings.HasSuffix(text, "h0m") {
+		text = strings.TrimSuffix(text, "0m")
+	}
+	return text
+}
+
+// compactReadModeValue is the --compact-read-mode flag value.
+type compactReadModeValue proxy.CompactReadMode
+
+func (m *compactReadModeValue) Set(raw string) error {
+	parsed, err := proxy.ParseCompactReadMode(raw)
+	if err != nil {
+		return fmt.Errorf("expected %s or %s", proxy.CompactReadRange, proxy.CompactReadFullStream)
+	}
+	*m = compactReadModeValue(parsed)
+	return nil
+}
+
+func (m *compactReadModeValue) String() string { return string(*m) }
+func (m *compactReadModeValue) Type() string   { return "mode" }
+
+// remoteFlags are the flags that locate the remotes and unlock catalog backups.
+type remoteFlags struct {
 	dataRemoteURL        string
-	metaRemoteURL        string
-	metaKeyFile          string
-	segmentSize          string
-	segmentMaxSize       string
-	flushMaxAge          time.Duration
-	flushConcurrency     int
-	flushOnSnapshot      bool
-	diskCap              string
-	stagingCap           string
-	cacheMaxPackSize     string
-	tombstoneGrace       time.Duration
+	catalogRemoteURL     string
+	catalogBackupKeyFile string
+}
+
+func (r *remoteFlags) register(flags *pflag.FlagSet) {
+	flags.StringVar(&r.dataRemoteURL, "data-remote", "", "Remote `url` that stores segments: a WebDAV endpoint (http://, https://, unix:///path/to.sock) or a local directory (file:///abs/path, /abs/path)")
+	flags.StringVar(&r.catalogRemoteURL, "catalog-remote", "", "Separate `url` for catalog backups, in the same forms as --data-remote (default: the data remote)")
+	flags.StringVar(&r.catalogBackupKeyFile, "catalog-backup-key-file", "", "Key `file` (32 bytes) that encrypts catalog backups (default: catalog backups are not encrypted)")
+}
+
+func (r *remoteFlags) readCatalogBackupKey() ([]byte, error) {
+	key, err := store.ReadMetaKeyFile(r.catalogBackupKeyFile)
+	if err != nil {
+		return nil, fmt.Errorf("invalid argument %q for %q flag: %w", r.catalogBackupKeyFile, "--catalog-backup-key-file", err)
+	}
+	return key, nil
+}
+
+func (r *remoteFlags) open() (dataRemote, catalogRemote remote.RemoteStore, err error) {
+	dataRemote, err = remote.Open(r.dataRemoteURL)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid argument %q for %q flag: %w", r.dataRemoteURL, "--data-remote", err)
+	}
+	if r.catalogRemoteURL == "" || r.catalogRemoteURL == r.dataRemoteURL {
+		return dataRemote, dataRemote, nil
+	}
+	catalogRemote, err = remote.Open(r.catalogRemoteURL)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid argument %q for %q flag: %w", r.catalogRemoteURL, "--catalog-remote", err)
+	}
+	return dataRemote, catalogRemote, nil
+}
+
+const (
+	dataDirUsage         = "Local `dir` holding the catalog, staging, cache and restic locks"
+	daemonAdminSockUsage = "Admin socket `path` of the running daemon"
+	diskCapUsage         = "Disk budget for the data directory; cached data packs are evicted to stay within it"
+	stagingCapUsage      = "Staged data above which uploads are refused until a flush frees space"
+)
+
+type serveOptions struct {
+	dataDir          string
+	remotes          remoteFlags
+	diskCap          byteSize
+	stagingCap       byteSize
+	cacheMaxPackSize byteSize
+
+	listenAddr   string
+	tlsCertPath  string
+	tlsKeyPath   string
+	htpasswdPath string
+	privateRepos bool
+
+	segmentSize      byteSize
+	segmentMaxSize   byteSize
+	flushMaxAge      positiveDuration
+	flushConcurrency int
+	flushOnSnapshot  bool
+
+	tombstoneGrace       positiveDuration
 	compactThreshold     float64
-	compactInterval      time.Duration
-	compactMinSegmentAge time.Duration
-	compactDrainDelay    time.Duration
-	compactReadMode      string
-	listenAddr           string
-	tlsCertPath          string
-	tlsKeyPath           string
-	htpasswdPath         string
-	privateRepos         bool
+	compactInterval      positiveDuration
+	compactMinSegmentAge positiveDuration
+	compactDrainDelay    positiveDuration
+	compactReadMode      compactReadModeValue
+
+	adminSock string
 }
 
-func defaultCommonConfig() commonConfig {
-	return commonConfig{
+func defaultServeOptions() serveOptions {
+	return serveOptions{
+		dataDir:              defaultDataDir,
+		diskCap:              mustParseByteSize(defaultDiskCap),
+		stagingCap:           mustParseByteSize(defaultStagingCap),
+		cacheMaxPackSize:     mustParseByteSize("32MiB"),
 		listenAddr:           "127.0.0.1:8000",
-		adminSock:            "/run/segproxy/admin.sock",
-		dataDir:              "/var/lib/segproxy",
-		segmentSize:          "256MiB",
-		segmentMaxSize:       "512MiB",
-		flushMaxAge:          2 * time.Hour,
+		segmentSize:          mustParseByteSize("256MiB"),
+		segmentMaxSize:       mustParseByteSize("512MiB"),
+		flushMaxAge:          positiveDuration(2 * time.Hour),
 		flushConcurrency:     2,
-		diskCap:              "13.5GiB",
-		stagingCap:           "3.5GiB",
-		cacheMaxPackSize:     "32MiB",
-		tombstoneGrace:       336 * time.Hour,
+		tombstoneGrace:       positiveDuration(defaultTombstoneGrace),
 		compactThreshold:     0.35,
-		compactInterval:      24 * time.Hour,
-		compactMinSegmentAge: 24 * time.Hour,
-		compactDrainDelay:    1 * time.Hour,
-		compactReadMode:      string(proxy.CompactReadRange),
+		compactInterval:      positiveDuration(24 * time.Hour),
+		compactMinSegmentAge: positiveDuration(24 * time.Hour),
+		compactDrainDelay:    positiveDuration(1 * time.Hour),
+		compactReadMode:      compactReadModeValue(proxy.CompactReadRange),
+		adminSock:            defaultAdminSock,
 	}
 }
 
-func registerRemoteFlags(fs *flag.FlagSet, c *commonConfig) {
-	fs.StringVar(&c.dataDir, "data-dir", c.dataDir, "Local state directory")
-	fs.StringVar(&c.adminSock, "admin-sock", c.adminSock, "Unix socket path for control commands")
-	fs.StringVar(&c.dataRemoteURL, "data-remote", c.dataRemoteURL, "Remote store for .seg files (http://, https://, unix:///path/to.sock, file:///abs/path, or /abs/path)")
-	fs.StringVar(&c.metaRemoteURL, "meta-remote", c.metaRemoteURL, "Optional remote store for meta-{seq} snapshots (http://, https://, unix:///path/to.sock, file:///abs/path, or /abs/path)")
-	fs.StringVar(&c.metaKeyFile, "meta-key-file", c.metaKeyFile, "Path to 32-byte key file for XChaCha20-Poly1305 snapshots")
-	fs.StringVar(&c.diskCap, "disk-cap", c.diskCap, "Maximum total local disk budget")
-	fs.StringVar(&c.stagingCap, "staging-cap", c.stagingCap, "Maximum staged data bytes before backpressure")
+func (o *serveOptions) flagGroups() []flagGroup {
+	storage := newFlagGroup("Storage")
+	storage.flags.StringVar(&o.dataDir, "data-dir", o.dataDir, dataDirUsage)
+	o.remotes.register(storage.flags)
+	storage.flags.Var(&o.diskCap, "disk-cap", diskCapUsage)
+	storage.flags.Var(&o.stagingCap, "staging-cap", stagingCapUsage)
+	storage.flags.Var(&o.cacheMaxPackSize, "cache-max-pack-size", "Largest data pack that is cached whole on first read")
+
+	server := newFlagGroup("REST server")
+	server.flags.StringVar(&o.listenAddr, "listen", o.listenAddr, "Listen `address` of the restic REST server")
+	server.flags.StringVar(&o.tlsCertPath, "tls-cert", o.tlsCertPath, "PEM certificate `file` that enables HTTPS on --listen; reloaded when it changes")
+	server.flags.StringVar(&o.tlsKeyPath, "tls-key", o.tlsKeyPath, "PEM private key `file` for --tls-cert")
+	server.flags.StringVar(&o.htpasswdPath, "htpasswd", o.htpasswdPath, "htpasswd `file` that enables Basic Auth")
+	server.flags.BoolVar(&o.privateRepos, "private-repos", o.privateRepos, "Restrict each user to the repositories /<user> and /<user>/*; requires --htpasswd")
+
+	flush := newFlagGroup("Flush")
+	flush.flags.Var(&o.segmentSize, "segment-size", "Staged data that triggers a flush")
+	flush.flags.Var(&o.segmentMaxSize, "segment-max-size", "Largest segment that a flush or a compaction writes; a single larger object gets a segment of its own")
+	flush.flags.Var(&o.flushMaxAge, "flush-max-age", "Longest a staged object waits before it is flushed regardless of --segment-size")
+	flush.flags.IntVar(&o.flushConcurrency, "flush-concurrency", o.flushConcurrency, "Number of segments uploaded in parallel")
+	flush.flags.BoolVar(&o.flushOnSnapshot, "flush-on-snapshot", o.flushOnSnapshot, "Try to flush and publish a catalog backup before acknowledging each uploaded restic snapshot; the snapshot is acknowledged even if that fails")
+
+	compaction := newFlagGroup("Deletion and compaction")
+	compaction.flags.Var(&o.tombstoneGrace, "tombstone-grace", "How long a deleted object stays tombstoned, and can be undeleted, before compaction purges it")
+	compaction.flags.Float64Var(&o.compactThreshold, "compact-threshold", o.compactThreshold, "Compact a segment once less than this `fraction` of its bytes is still needed")
+	compaction.flags.Var(&o.compactInterval, "compact-interval", "Time between compaction runs")
+	compaction.flags.Var(&o.compactMinSegmentAge, "compact-min-segment-age", "Age a segment must reach before compaction considers it")
+	compaction.flags.Var(&o.compactDrainDelay, "compact-drain-delay", "How long a compacted segment stays on the data remote, as draining, before it is removed")
+	compaction.flags.Var(&o.compactReadMode, "compact-read-mode", "How compaction reads the still-needed objects of a sparse segment: range or stream")
+
+	administration := newFlagGroup("Administration")
+	administration.flags.StringVar(&o.adminSock, "admin-sock", o.adminSock, "Admin socket `path`; empty disables the admin API")
+
+	return []flagGroup{storage, server, flush, compaction, administration}
 }
 
-func runServe(args []string) int {
-	cfg := defaultCommonConfig()
-	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	registerRemoteFlags(fs, &cfg)
-	fs.StringVar(&cfg.listenAddr, "listen", cfg.listenAddr, "Restic REST API listen address")
-	fs.StringVar(&cfg.segmentSize, "segment-size", cfg.segmentSize, "Minimum segment size to trigger auto-flush")
-	fs.StringVar(&cfg.segmentMaxSize, "segment-max-size", cfg.segmentMaxSize, "Maximum bytes per uploaded segment")
-	fs.StringVar(&cfg.cacheMaxPackSize, "cache-max-pack-size", cfg.cacheMaxPackSize, "Maximum data pack size eligible for whole-pack cache coalescing")
-	fs.DurationVar(&cfg.flushMaxAge, "flush-max-age", cfg.flushMaxAge, "Maximum age of staged object before flush")
-	fs.IntVar(&cfg.flushConcurrency, "flush-concurrency", cfg.flushConcurrency, "Maximum concurrent remote segment uploads")
-	fs.BoolVar(&cfg.flushOnSnapshot, "flush-on-snapshot", cfg.flushOnSnapshot, "Flush and publish synchronously on snapshot upload")
-	fs.DurationVar(&cfg.tombstoneGrace, "tombstone-grace", cfg.tombstoneGrace, "Grace window after DELETE before compaction reclaims bytes")
-	fs.Float64Var(&cfg.compactThreshold, "compact-threshold", cfg.compactThreshold, "Compact ACTIVE segments below retained ratio")
-	fs.DurationVar(&cfg.compactInterval, "compact-interval", cfg.compactInterval, "Interval between compaction sweeps")
-	fs.DurationVar(&cfg.compactMinSegmentAge, "compact-min-segment-age", cfg.compactMinSegmentAge, "Minimum age of an ACTIVE segment before compaction considers repacking it")
-	fs.DurationVar(&cfg.compactDrainDelay, "compact-drain-delay", cfg.compactDrainDelay, "Delay after repacking before deleting DRAINING source segments remotely")
-	fs.StringVar(&cfg.compactReadMode, "compact-read-mode", cfg.compactReadMode, "How compaction reads retained objects from sparse segments (range or stream)")
-	fs.StringVar(&cfg.htpasswdPath, "htpasswd", cfg.htpasswdPath, "Optional htpasswd file for Basic Auth")
-	fs.BoolVar(&cfg.privateRepos, "private-repos", cfg.privateRepos, "Restrict each authenticated user to /<user> and /<user>/* repos (requires --htpasswd)")
-	fs.StringVar(&cfg.tlsCertPath, "tls-cert", cfg.tlsCertPath, "Optional PEM certificate file to enable HTTPS on --listen (auto-reloads on change)")
-	fs.StringVar(&cfg.tlsKeyPath, "tls-key", cfg.tlsKeyPath, "Optional PEM private key file to enable HTTPS on --listen (requires --tls-cert)")
-	if err := fs.Parse(args); err != nil {
-		return 2
+func (o *serveOptions) validate(flags *pflag.FlagSet) error {
+	if o.remotes.dataRemoteURL == "" {
+		return usageErrorf("--data-remote is required")
 	}
-	if cfg.dataRemoteURL == "" {
-		fmt.Fprintln(os.Stderr, "--data-remote is required")
-		return 2
+	if o.segmentMaxSize.bytes < o.segmentSize.bytes {
+		return usageErrorf("--segment-max-size (%s) must be at least --segment-size (%s)", o.segmentMaxSize.String(), o.segmentSize.String())
+	}
+	if o.flushConcurrency <= 0 {
+		return invalidFlagValue(flags, "flush-concurrency", "must be positive")
+	}
+	if math.IsNaN(o.compactThreshold) || o.compactThreshold <= 0 || o.compactThreshold >= 1 {
+		return invalidFlagValue(flags, "compact-threshold", "must be greater than 0 and less than 1")
+	}
+	if o.privateRepos && o.htpasswdPath == "" {
+		return usageErrorf("--private-repos requires --htpasswd")
+	}
+	if (o.tlsCertPath == "") != (o.tlsKeyPath == "") {
+		return usageErrorf("--tls-cert and --tls-key must be given together")
+	}
+	return nil
+}
+
+func runServe(c *cli, args []string) int {
+	options := defaultServeOptions()
+	flags, err := c.parseFlags(options.flagGroups(), args)
+	if err != nil {
+		return c.fail(err)
+	}
+	if err := options.validate(flags); err != nil {
+		return c.fail(err)
 	}
 
-	segSize, err := parseByteSize(cfg.segmentSize)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "invalid --segment-size: %v\n", err)
-		return 2
+	// From here on the process is a daemon: its one fatal error is a log
+	// record like everything else it reports, not a command-line error.
+	logger := slog.New(slog.NewTextHandler(c.stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	if err := serveUntilStopped(options, logger); err != nil {
+		logger.Error("daemon stopped", "error", err)
+		return exitFailure
 	}
-	if segSize <= 0 {
-		fmt.Fprintln(os.Stderr, "invalid --segment-size: must be positive")
-		return 2
-	}
-	segMaxSize, err := parseByteSize(cfg.segmentMaxSize)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "invalid --segment-max-size: %v\n", err)
-		return 2
-	}
-	if segMaxSize <= 0 {
-		fmt.Fprintln(os.Stderr, "invalid --segment-max-size: must be positive")
-		return 2
-	}
-	if segMaxSize < segSize {
-		fmt.Fprintf(os.Stderr, "invalid --segment-max-size: must be >= --segment-size\n")
-		return 2
-	}
-	diskCap, err := parseByteSize(cfg.diskCap)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "invalid --disk-cap: %v\n", err)
-		return 2
-	}
-	if diskCap <= 0 {
-		fmt.Fprintln(os.Stderr, "invalid --disk-cap: must be positive")
-		return 2
-	}
-	stagingCap, err := parseByteSize(cfg.stagingCap)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "invalid --staging-cap: %v\n", err)
-		return 2
-	}
-	if stagingCap <= 0 {
-		fmt.Fprintln(os.Stderr, "invalid --staging-cap: must be positive")
-		return 2
-	}
-	cacheMaxPackSize, err := parseByteSize(cfg.cacheMaxPackSize)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "invalid --cache-max-pack-size: %v\n", err)
-		return 2
-	}
-	if cacheMaxPackSize <= 0 {
-		fmt.Fprintln(os.Stderr, "invalid --cache-max-pack-size: must be positive")
-		return 2
-	}
-	if cfg.flushMaxAge <= 0 {
-		fmt.Fprintln(os.Stderr, "invalid --flush-max-age: must be positive")
-		return 2
-	}
-	if cfg.flushConcurrency <= 0 {
-		fmt.Fprintln(os.Stderr, "invalid --flush-concurrency: must be positive")
-		return 2
-	}
-	if cfg.tombstoneGrace <= 0 {
-		fmt.Fprintln(os.Stderr, "invalid --tombstone-grace: must be positive")
-		return 2
-	}
-	if math.IsNaN(cfg.compactThreshold) || math.IsInf(cfg.compactThreshold, 0) || cfg.compactThreshold <= 0 || cfg.compactThreshold >= 1 {
-		fmt.Fprintf(os.Stderr, "invalid --compact-threshold: must be in (0, 1), got %v\n", cfg.compactThreshold)
-		return 2
-	}
-	if cfg.compactInterval <= 0 {
-		fmt.Fprintln(os.Stderr, "invalid --compact-interval: must be positive")
-		return 2
-	}
-	if cfg.compactMinSegmentAge <= 0 {
-		fmt.Fprintln(os.Stderr, "invalid --compact-min-segment-age: must be positive")
-		return 2
-	}
-	if cfg.compactDrainDelay <= 0 {
-		fmt.Fprintln(os.Stderr, "invalid --compact-drain-delay: must be positive")
-		return 2
-	}
-	compactReadMode, err := proxy.ParseCompactReadMode(cfg.compactReadMode)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "invalid --compact-read-mode: %v\n", err)
-		return 2
-	}
-	if cfg.privateRepos && cfg.htpasswdPath == "" {
-		fmt.Fprintln(os.Stderr, "--private-repos requires --htpasswd")
-		return 2
-	}
-	if (cfg.tlsCertPath == "") != (cfg.tlsKeyPath == "") {
-		fmt.Fprintln(os.Stderr, "--tls-cert and --tls-key must both be set")
-		return 2
-	}
-	metaKey, err := store.ReadMetaKeyFile(cfg.metaKeyFile)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-		return 1
-	}
+	return exitOK
+}
 
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+func serveUntilStopped(options serveOptions, logger *slog.Logger) error {
+	catalogBackupKey, err := options.remotes.readCatalogBackupKey()
+	if err != nil {
+		return err
+	}
 	notifier := newSDNotifierFromEnv()
 
-	lock, err := store.AcquireLock(cfg.dataDir)
+	lock, err := store.AcquireLock(options.dataDir)
 	if err != nil {
-		logger.Error("lock failed", "err", err)
-		return 1
+		return err
 	}
 	defer func() { _ = lock.Release() }()
 
-	st, err := store.Open(cfg.dataDir)
+	st, err := store.Open(options.dataDir)
 	if err != nil {
-		logger.Error("open store failed", "err", err)
-		return 1
+		return fmt.Errorf("open data directory: %w", err)
 	}
 	defer func() { _ = st.Close() }()
 
-	dataRemote, metaRemote, err := buildRemotes(cfg.dataRemoteURL, cfg.metaRemoteURL)
+	dataRemote, catalogRemote, err := options.remotes.open()
 	if err != nil {
-		logger.Error("init remote store failed", "err", err)
-		return 1
+		return err
 	}
 
 	runCtx, cancelRun := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancelRun()
 
-	stagingBudget := proxy.NewStagingBudget(stagingCap, 0)
-	cacheMgr, err := proxy.NewCacheManager(st, diskCap, stagingBudget)
+	stagingBudget := proxy.NewStagingBudget(options.stagingCap.bytes, 0)
+	cacheMgr, err := proxy.NewCacheManager(st, options.diskCap.bytes, stagingBudget)
 	if err != nil {
-		logger.Error("init cache manager failed", "err", err)
-		return 1
+		return fmt.Errorf("set up cache: %w", err)
 	}
 	pins := proxy.NewReaderPins()
 
-	initRes, err := initServeRemotes(runCtx, st, dataRemote, metaRemote, cacheMgr, stagingBudget, logger)
+	initRes, err := initServeRemotes(runCtx, st, dataRemote, catalogRemote, cacheMgr, stagingBudget, logger)
 	if err != nil {
-		logger.Error("startup initialization failed", "err", err)
-		return 1
+		return err
 	}
 
-	var fencedErr error
-	var fencedMu sync.Mutex
+	var singleWriterErr error
+	var singleWriterMu sync.Mutex
 
 	flusher, err := proxy.NewFlusher(proxy.FlusherConfig{
 		Store:                st,
 		DataRemote:           dataRemote,
-		MetaRemote:           metaRemote,
+		MetaRemote:           catalogRemote,
 		Cache:                cacheMgr,
 		Staging:              stagingBudget,
-		MetaKey:              metaKey,
-		SegmentSize:          segSize,
-		SegmentMaxSize:       segMaxSize,
-		FlushMaxAge:          cfg.flushMaxAge,
-		FlushConcurrency:     cfg.flushConcurrency,
+		MetaKey:              catalogBackupKey,
+		SegmentSize:          options.segmentSize.bytes,
+		SegmentMaxSize:       options.segmentMaxSize.bytes,
+		FlushMaxAge:          time.Duration(options.flushMaxAge),
+		FlushConcurrency:     options.flushConcurrency,
 		SegmentsDirReady:     initRes.segmentsDirReady,
 		InitialDataRemoteErr: initRes.initialDataErr,
 		UnhydratedMetaCount:  initRes.unhydratedMeta,
 		OnFatalFence: func(err error) {
-			fencedMu.Lock()
-			fencedErr = err
-			fencedMu.Unlock()
+			singleWriterMu.Lock()
+			singleWriterErr = err
+			singleWriterMu.Unlock()
 			cancelRun()
 		},
 		Logger: logger,
 	})
 	if err != nil {
-		logger.Error("init flusher failed", "err", err)
-		return 1
+		return fmt.Errorf("set up flusher: %w", err)
 	}
 
 	compactor, err := proxy.NewCompactor(proxy.CompactorConfig{
@@ -377,18 +706,17 @@ func runServe(args []string) int {
 		Flusher:          flusher,
 		Pins:             pins,
 		Staging:          stagingBudget,
-		SegmentMaxSize:   segMaxSize,
-		TombstoneGrace:   cfg.tombstoneGrace,
-		CompactThreshold: cfg.compactThreshold,
-		CompactInterval:  cfg.compactInterval,
-		MinSegmentAge:    cfg.compactMinSegmentAge,
-		DrainDelay:       cfg.compactDrainDelay,
-		ReadMode:         compactReadMode,
+		SegmentMaxSize:   options.segmentMaxSize.bytes,
+		TombstoneGrace:   time.Duration(options.tombstoneGrace),
+		CompactThreshold: options.compactThreshold,
+		CompactInterval:  time.Duration(options.compactInterval),
+		MinSegmentAge:    time.Duration(options.compactMinSegmentAge),
+		DrainDelay:       time.Duration(options.compactDrainDelay),
+		ReadMode:         proxy.CompactReadMode(options.compactReadMode),
 		Logger:           logger,
 	})
 	if err != nil {
-		logger.Error("init compactor failed", "err", err)
-		return 1
+		return fmt.Errorf("set up compactor: %w", err)
 	}
 
 	handler, err := proxy.NewHandler(proxy.HandlerConfig{
@@ -398,30 +726,27 @@ func runServe(args []string) int {
 		Staging:          stagingBudget,
 		Pins:             pins,
 		Flusher:          flusher,
-		FlushOnSnapshot:  cfg.flushOnSnapshot,
-		HtpasswdPath:     cfg.htpasswdPath,
-		PrivateRepos:     cfg.privateRepos,
-		CacheMaxPackSize: cacheMaxPackSize,
+		FlushOnSnapshot:  options.flushOnSnapshot,
+		HtpasswdPath:     options.htpasswdPath,
+		PrivateRepos:     options.privateRepos,
+		CacheMaxPackSize: options.cacheMaxPackSize.bytes,
 		Logger:           logger,
 	})
 	if err != nil {
-		logger.Error("init HTTP handler failed", "err", err)
-		return 1
+		return fmt.Errorf("set up REST server: %w", err)
 	}
 
 	var tlsCert *reloadingCert
-	if cfg.tlsCertPath != "" {
-		tlsCert, err = newReloadingCert(cfg.tlsCertPath, cfg.tlsKeyPath, logger)
+	if options.tlsCertPath != "" {
+		tlsCert, err = newReloadingCert(options.tlsCertPath, options.tlsKeyPath, logger)
 		if err != nil {
-			logger.Error("init TLS certificate failed", "err", err)
-			return 1
+			return err
 		}
 	}
 
-	httpLn, err := net.Listen("tcp", cfg.listenAddr)
+	httpLn, err := net.Listen("tcp", options.listenAddr)
 	if err != nil {
-		logger.Error("listen HTTP failed", "addr", cfg.listenAddr, "err", err)
-		return 1
+		return fmt.Errorf("listen on --listen: %w", err)
 	}
 	httpSrv := &http.Server{
 		Handler:           handler,
@@ -437,36 +762,33 @@ func runServe(args []string) int {
 
 	var adminSrv *http.Server
 	var adminLn net.Listener
-	if cfg.adminSock != "" {
-		if err := os.MkdirAll(filepath.Dir(cfg.adminSock), 0o750); err != nil {
-			logger.Error("create admin socket dir failed", "err", err)
-			return 1
+	if options.adminSock != "" {
+		if err := os.MkdirAll(filepath.Dir(options.adminSock), 0o750); err != nil {
+			return fmt.Errorf("create admin socket directory: %w", err)
 		}
-		_ = os.Remove(cfg.adminSock)
-		adminLn, err = net.Listen("unix", cfg.adminSock)
+		_ = os.Remove(options.adminSock)
+		adminLn, err = net.Listen("unix", options.adminSock)
 		if err != nil {
-			logger.Error("listen admin socket failed", "path", cfg.adminSock, "err", err)
-			return 1
+			return fmt.Errorf("listen on --admin-sock: %w", err)
 		}
-		if err := os.Chmod(cfg.adminSock, 0o600); err != nil {
+		if err := os.Chmod(options.adminSock, 0o600); err != nil {
 			_ = adminLn.Close()
-			_ = os.Remove(cfg.adminSock)
-			logger.Error("chmod admin socket failed", "path", cfg.adminSock, "err", err)
-			return 1
+			_ = os.Remove(options.adminSock)
+			return fmt.Errorf("restrict admin socket permissions: %w", err)
 		}
 		adminSrv = &http.Server{
-			Handler:           buildAdminMux(st, dataRemote, metaRemote, metaKey, cacheMgr, stagingBudget, pins, flusher, compactor),
+			Handler:           buildAdminMux(st, dataRemote, catalogRemote, catalogBackupKey, cacheMgr, stagingBudget, pins, flusher, compactor),
 			BaseContext:       func(net.Listener) context.Context { return runCtx },
 			ReadHeaderTimeout: 10 * time.Second,
 		}
-		defer func() { _ = os.Remove(cfg.adminSock) }()
+		defer func() { _ = os.Remove(options.adminSock) }()
 	}
 
 	var wg sync.WaitGroup
 	wg.Go(func() { flusher.Run(runCtx) })
 	wg.Go(func() { compactor.Run(runCtx) })
 
-	errCh := make(chan error, 2)
+	serverErrors := make(chan error, 2)
 	go func() {
 		var serveErr error
 		if httpSrv.TLSConfig != nil {
@@ -475,38 +797,36 @@ func runServe(args []string) int {
 			serveErr = httpSrv.Serve(httpLn)
 		}
 		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-			errCh <- fmt.Errorf("HTTP server: %w", serveErr)
+			serverErrors <- fmt.Errorf("REST server: %w", serveErr)
 		}
 	}()
 	if adminSrv != nil {
 		go func() {
 			if err := adminSrv.Serve(adminLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				errCh <- fmt.Errorf("admin server: %w", err)
+				serverErrors <- fmt.Errorf("admin API server: %w", err)
 			}
 		}()
 	}
 
-	logger.Info("segproxy serving", "listen", httpLn.Addr().String(), "tls", tlsCert != nil, "data_dir", cfg.dataDir)
+	logger.Info("daemon started", "listen", httpLn.Addr().String(), "tls", tlsCert != nil, "data_dir", options.dataDir)
 	notifiedReady := false
 	if runCtx.Err() == nil {
 		notifiedReady = true
 		if err := notifier.notify("READY=1"); err != nil {
-			logger.Warn("systemd notify failed", "state", "READY=1", "err", err)
+			logger.Warn("systemd notify failed", "state", "READY=1", "error", err)
 		}
 	}
 
-	var exitCode int
+	var serverErr error
 	select {
 	case <-runCtx.Done():
-	case srvErr := <-errCh:
-		logger.Error("server error", "err", srvErr)
-		exitCode = 1
+	case serverErr = <-serverErrors:
 		cancelRun()
 	}
 
 	if notifiedReady {
 		if err := notifier.notify("STOPPING=1"); err != nil {
-			logger.Warn("systemd notify failed", "state", "STOPPING=1", "err", err)
+			logger.Warn("systemd notify failed", "state", "STOPPING=1", "error", err)
 		}
 	}
 
@@ -519,15 +839,9 @@ func runServe(args []string) int {
 	_ = httpSrv.Shutdown(shutdownCtx)
 	wg.Wait()
 
-	fencedMu.Lock()
-	fErr := fencedErr
-	fencedMu.Unlock()
-	if fErr != nil {
-		logger.Error("exiting due to split-brain fence", "err", fErr)
-		return 1
-	}
-
-	return exitCode
+	singleWriterMu.Lock()
+	defer singleWriterMu.Unlock()
+	return errors.Join(singleWriterErr, serverErr)
 }
 
 func buildAdminMux(
@@ -558,14 +872,14 @@ func buildAdminMux(
 		writeJSON(w, report)
 	})
 	mux.HandleFunc("POST /undelete", func(w http.ResponseWriter, r *http.Request) {
-		sinceUnix, err := parseSinceParam(r.URL.Query().Get("since"))
+		sinceUnix, err := parseSince(r.URL.Query().Get("since"))
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			http.Error(w, "since: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		types, err := parseTypesParam(r.URL.Query().Get("type"))
+		types, err := parseObjectTypes(r.URL.Query().Get("type"))
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			http.Error(w, "type: "+err.Error(), http.StatusBadRequest)
 			return
 		}
 		var repoFilter *string
@@ -714,23 +1028,23 @@ func initServeRemotes(
 	defer metaCancel()
 
 	if err := metaRemote.EnsureDirs(metaCtx, "meta"); err != nil {
-		return serveInitResult{}, fmt.Errorf("ensure remote /meta: %w", err)
+		return serveInitResult{}, fmt.Errorf("prepare catalog remote: %w", err)
 	}
 	if err := proxy.StartupRecoverLocalAndFence(metaCtx, st, metaRemote, cacheMgr, stagingBudget, logger); err != nil {
-		return serveInitResult{}, fmt.Errorf("startup recovery and fence: %w", err)
+		return serveInitResult{}, fmt.Errorf("startup recovery: %w", err)
 	}
 
 	initialized, err := st.IsDataRemoteVerified(metaCtx)
 	if err != nil {
-		return serveInitResult{}, fmt.Errorf("check data-remote verification state: %w", err)
+		return serveInitResult{}, fmt.Errorf("read data remote state: %w", err)
 	}
 
 	if !initialized {
 		if err := dataRemote.EnsureDirs(metaCtx, "segments"); err != nil {
-			return serveInitResult{}, fmt.Errorf("ensure remote /segments on fresh deployment: %w", err)
+			return serveInitResult{}, fmt.Errorf("prepare data remote for first use: %w", err)
 		}
 		if err := st.MarkDataRemoteVerified(metaCtx); err != nil {
-			return serveInitResult{}, fmt.Errorf("record data-remote verified: %w", err)
+			return serveInitResult{}, fmt.Errorf("record data remote state: %w", err)
 		}
 		return serveInitResult{segmentsDirReady: true}, nil
 	}
@@ -743,7 +1057,7 @@ func initServeRemotes(
 		if errors.Is(parentCtx.Err(), context.Canceled) {
 			return serveInitResult{}, parentCtx.Err()
 		}
-		logger.Warn("starting in degraded mode: data-remote unreachable", "err", err)
+		logger.Warn("data remote failing", "error", err)
 		res.initialDataErr = err
 	} else {
 		res.segmentsDirReady = true
@@ -752,7 +1066,7 @@ func initServeRemotes(
 
 	unhydrated, remErr, herr := proxy.HydrateMissingPinnedMetaBestEffort(dataCtx, st, dataRemote, logger)
 	if herr != nil {
-		return serveInitResult{}, fmt.Errorf("hydrate pinned metadata: %w", herr)
+		return serveInitResult{}, fmt.Errorf("fetch pinned objects: %w", herr)
 	}
 	res.unhydratedMeta = unhydrated
 	if res.initialDataErr == nil && remErr != nil {
@@ -761,142 +1075,110 @@ func initServeRemotes(
 	return res, nil
 }
 
-func runBootstrap(args []string, rebuild bool) int {
-	cfg := defaultCommonConfig()
-	name := "bootstrap"
-	if rebuild {
-		name = "rebuild-from-segments"
+func runBootstrap(c *cli, args []string) int {
+	var (
+		dataDir      = defaultDataDir
+		remotes      remoteFlags
+		diskCap      = mustParseByteSize(defaultDiskCap)
+		stagingCap   = mustParseByteSize(defaultStagingCap)
+		fromSegments bool
+	)
+	group := newFlagGroup("Flags")
+	group.flags.StringVar(&dataDir, "data-dir", dataDir, "Local `dir` to rebuild as a data directory")
+	remotes.register(group.flags)
+	group.flags.BoolVar(&fromSegments, "from-segments", false, "Rebuild by scanning every segment instead of restoring a catalog backup; tombstones are lost, so deleted objects reappear")
+	group.flags.Var(&diskCap, "disk-cap", diskCapUsage)
+	group.flags.Var(&stagingCap, "staging-cap", stagingCapUsage)
+	if _, err := c.parseFlags([]flagGroup{group}, args); err != nil {
+		return c.fail(err)
 	}
-	fs := flag.NewFlagSet(name, flag.ContinueOnError)
-	registerRemoteFlags(fs, &cfg)
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if remotes.dataRemoteURL == "" {
+		return c.fail(usageErrorf("--data-remote is required"))
 	}
-	if cfg.dataRemoteURL == "" {
-		fmt.Fprintln(os.Stderr, "--data-remote is required")
-		return 2
-	}
-	diskCap, err := parseByteSize(cfg.diskCap)
+	catalogBackupKey, err := remotes.readCatalogBackupKey()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "invalid --disk-cap: %v\n", err)
-		return 2
+		return c.fail(err)
 	}
-	if diskCap <= 0 {
-		fmt.Fprintln(os.Stderr, "invalid --disk-cap: must be positive")
-		return 2
-	}
-	stagingCap, err := parseByteSize(cfg.stagingCap)
+	dataRemote, catalogRemote, err := remotes.open()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "invalid --staging-cap: %v\n", err)
-		return 2
-	}
-	if stagingCap <= 0 {
-		fmt.Fprintln(os.Stderr, "invalid --staging-cap: must be positive")
-		return 2
-	}
-	metaKey, err := store.ReadMetaKeyFile(cfg.metaKeyFile)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-		return 1
-	}
-	dataRemote, metaRemote, err := buildRemotes(cfg.dataRemoteURL, cfg.metaRemoteURL)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-		return 1
+		return c.fail(err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	bCfg := proxy.BootstrapConfig{
-		DataDir:    cfg.dataDir,
+	bootstrapConfig := proxy.BootstrapConfig{
+		DataDir:    dataDir,
 		DataRemote: dataRemote,
-		MetaRemote: metaRemote,
-		MetaKey:    metaKey,
-		DiskCap:    diskCap,
-		StagingCap: stagingCap,
-		Logger:     slog.New(slog.NewTextHandler(os.Stderr, nil)),
+		MetaRemote: catalogRemote,
+		MetaKey:    catalogBackupKey,
+		DiskCap:    diskCap.bytes,
+		StagingCap: stagingCap.bytes,
+		Logger:     slog.New(slog.NewTextHandler(c.stderr, nil)),
 	}
-	if rebuild {
-		err = proxy.RebuildFromSegments(ctx, bCfg)
+	if fromSegments {
+		err = proxy.RebuildFromSegments(ctx, bootstrapConfig)
 	} else {
-		err = proxy.Bootstrap(ctx, bCfg)
+		err = proxy.Bootstrap(ctx, bootstrapConfig)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s failed: %v\n", name, err)
-		return 1
+		return c.fail(err)
 	}
-	return 0
+	return exitOK
 }
 
-func runExport(args []string) int {
+func runExport(c *cli, args []string) int {
 	var (
-		destDir       string
-		repo          string
-		allRepos      bool
-		dataDir       string
-		dataRemoteURL string
-		metaRemoteURL string
-		metaKeyFile   string
-		fromSegments  bool
-		resume        bool
+		destDir      string
+		repo         string
+		allRepos     bool
+		dataDir      string
+		remotes      remoteFlags
+		fromSegments bool
+		resume       bool
 	)
-	fs := flag.NewFlagSet("export", flag.ContinueOnError)
-	fs.StringVar(&destDir, "dest", "", "Destination directory for the exported standard restic repository (must be empty unless --resume is set)")
-	fs.StringVar(&repo, "repo", "", "Repository subpath to export (empty string selects root repo when specified)")
-	fs.BoolVar(&allRepos, "all-repos", false, "Export all active repositories under --dest (root repo at --dest, named repos at --dest/<repo>)")
-	fs.StringVar(&dataRemoteURL, "data-remote", "", "Remote store for .seg files (http://, https://, unix:///path/to.sock, file:///abs/path, or /abs/path)")
-	fs.StringVar(&metaRemoteURL, "meta-remote", "", "Optional remote store for meta-{seq} snapshots (http://, https://, unix:///path/to.sock, file:///abs/path, or /abs/path)")
-	fs.StringVar(&metaKeyFile, "meta-key-file", "", "Path to 32-byte key file for XChaCha20-Poly1305 snapshots")
-	fs.StringVar(&dataDir, "data-dir", "", "Optional local segproxy state directory to accelerate export from meta/, staging/, and cache/")
-	fs.BoolVar(&fromSegments, "from-segments", false, "Ignore meta-{seq} snapshots and extract directly from all remote .seg files")
-	fs.BoolVar(&resume, "resume", false, "Resume or idempotently update an existing restic export directory, skipping SHA-256 verified files")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	group := newFlagGroup("Flags")
+	group.flags.StringVar(&destDir, "dest", "", "Destination `dir` for the exported restic repository; must be empty unless --resume is given")
+	group.flags.StringVar(&repo, "repo", "", "Repository `name` to export; pass --repo \"\" for the root repository")
+	group.flags.BoolVar(&allRepos, "all-repos", false, "Export every repository: the root repository at --dest, the others at --dest/<repo>")
+	remotes.register(group.flags)
+	group.flags.StringVar(&dataDir, "data-dir", "", "Local `dir` of a stopped daemon; objects it still holds are copied from it instead of the data remote")
+	group.flags.BoolVar(&fromSegments, "from-segments", false, "Export by scanning every segment instead of restoring a catalog backup; tombstones are lost, so deleted objects reappear")
+	group.flags.BoolVar(&resume, "resume", false, "Continue into an existing export, skipping files whose SHA-256 already matches")
+	flags, err := c.parseFlags([]flagGroup{group}, args)
+	if err != nil {
+		return c.fail(err)
 	}
-	repoSpecified := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "repo" {
-			repoSpecified = true
-		}
-	})
+	repoSpecified := flags.Changed("repo")
 	if allRepos && repoSpecified {
-		fmt.Fprintln(os.Stderr, "--all-repos cannot be combined with --repo")
-		return 2
+		return c.fail(usageErrorf("--all-repos cannot be combined with --repo"))
 	}
 	if err := format.ValidateRepoName(repo); err != nil {
-		fmt.Fprintf(os.Stderr, "invalid --repo: %v\n", err)
-		return 2
+		return c.fail(invalidFlagValue(flags, "repo", err.Error()))
 	}
 	if destDir == "" {
-		fmt.Fprintln(os.Stderr, "--dest is required")
-		return 2
+		return c.fail(usageErrorf("--dest is required"))
 	}
 	if fromSegments && dataDir != "" {
-		fmt.Fprintln(os.Stderr, "--from-segments cannot be combined with --data-dir")
-		return 2
+		return c.fail(usageErrorf("--from-segments cannot be combined with --data-dir"))
 	}
 	if fromSegments && resume {
-		fmt.Fprintln(os.Stderr, "--from-segments cannot be combined with --resume")
-		return 2
+		return c.fail(usageErrorf("--from-segments cannot be combined with --resume"))
 	}
-	if dataRemoteURL == "" && dataDir == "" {
-		fmt.Fprintln(os.Stderr, "--data-remote is required")
-		return 2
+	if remotes.dataRemoteURL == "" && dataDir == "" {
+		return c.fail(usageErrorf("--data-remote or --data-dir is required"))
 	}
 
-	metaKey, err := store.ReadMetaKeyFile(metaKeyFile)
+	catalogBackupKey, err := remotes.readCatalogBackupKey()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-		return 1
+		return c.fail(err)
 	}
 
-	var dataRemote, metaRemote remote.RemoteStore
-	if dataRemoteURL != "" {
-		dataRemote, metaRemote, err = buildRemotes(dataRemoteURL, metaRemoteURL)
+	var dataRemote, catalogRemote remote.RemoteStore
+	if remotes.dataRemoteURL != "" {
+		dataRemote, catalogRemote, err = remotes.open()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
-			return 1
+			return c.fail(err)
 		}
 	}
 
@@ -909,66 +1191,61 @@ func runExport(args []string) int {
 		RepoSpecified: repoSpecified,
 		AllRepos:      allRepos,
 		DataRemote:    dataRemote,
-		MetaRemote:    metaRemote,
-		MetaKey:       metaKey,
+		MetaRemote:    catalogRemote,
+		MetaKey:       catalogBackupKey,
 		DataDir:       dataDir,
 		FromSegments:  fromSegments,
 		Resume:        resume,
-		Logger:        slog.New(slog.NewTextHandler(os.Stderr, nil)),
+		Logger:        slog.New(slog.NewTextHandler(c.stderr, nil)),
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "export failed: %v\n", err)
-		return 1
+		return c.fail(err)
 	}
-	enc, _ := json.MarshalIndent(report, "", "  ")
-	fmt.Println(string(enc))
-	return 0
+	c.printJSON(report)
+	return exitOK
 }
 
-func runUndelete(args []string) int {
-	cfg := defaultCommonConfig()
-	sinceRaw := "336h"
-	typeRaw := ""
-	repoRaw := ""
-
-	fs := flag.NewFlagSet("undelete", flag.ContinueOnError)
-	registerRemoteFlags(fs, &cfg)
-	fs.StringVar(&sinceRaw, "since", sinceRaw, "Revive objects tombstoned since duration (e.g. 24h), RFC3339, or unix epoch")
-	fs.StringVar(&typeRaw, "type", typeRaw, "Optional comma-separated object types (snapshots,index,data,keys,config)")
-	fs.StringVar(&repoRaw, "repo", repoRaw, "Optional repository subpath filter (empty string selects root repo when specified)")
-	if err := fs.Parse(args); err != nil {
-		return 2
+func runUndelete(c *cli, args []string) int {
+	var (
+		adminSock = defaultAdminSock
+		dataDir   = defaultDataDir
+		remotes   remoteFlags
+		sinceRaw  = compactDuration(defaultTombstoneGrace)
+		typeRaw   string
+		repoRaw   string
+	)
+	group := newFlagGroup("Flags")
+	group.flags.StringVar(&sinceRaw, "since", sinceRaw, "Undelete objects tombstoned after this `time`: a duration ago such as 24h, an RFC 3339 time, or Unix seconds")
+	group.flags.StringVar(&typeRaw, "type", typeRaw, "Limit to these comma-separated object `types` (config, keys, snapshots, index, data)")
+	group.flags.StringVar(&repoRaw, "repo", repoRaw, "Limit to the repository `name`; pass --repo \"\" for the root repository")
+	group.flags.StringVar(&adminSock, "admin-sock", adminSock, daemonAdminSockUsage)
+	group.flags.StringVar(&dataDir, "data-dir", dataDir, dataDirUsage)
+	remotes.register(group.flags)
+	flags, err := c.parseFlags([]flagGroup{group}, args)
+	if err != nil {
+		return c.fail(err)
 	}
-	repoSpecified := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "repo" {
-			repoSpecified = true
-		}
-	})
+	repoSpecified := flags.Changed("repo")
 	if err := format.ValidateRepoName(repoRaw); err != nil {
-		fmt.Fprintf(os.Stderr, "invalid --repo: %v\n", err)
-		return 2
+		return c.fail(invalidFlagValue(flags, "repo", err.Error()))
 	}
 	var repoFilter *string
 	if repoSpecified {
 		repoFilter = &repoRaw
 	}
-
-	sinceUnix, err := parseSinceParam(sinceRaw)
+	sinceUnix, err := parseSince(sinceRaw)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "invalid --since: %v\n", err)
-		return 2
+		return c.fail(invalidFlagValue(flags, "since", err.Error()))
 	}
-	types, err := parseTypesParam(typeRaw)
+	types, err := parseObjectTypes(typeRaw)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "invalid --type: %v\n", err)
-		return 2
+		return c.fail(invalidFlagValue(flags, "type", err.Error()))
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if client, ok := tryAdminClient(cfg.adminSock); ok {
+	if client, ok := tryAdminClient(adminSock); ok {
 		q := url.Values{}
 		q.Set("since", strconv.FormatInt(sinceUnix, 10))
 		if typeRaw != "" {
@@ -977,88 +1254,82 @@ func runUndelete(args []string) int {
 		if repoSpecified {
 			q.Set("repo", repoRaw)
 		}
-		resp, err := postAdmin(ctx, client, "http://unix/undelete?"+q.Encode())
+		body, err := postAdmin(ctx, client, "/undelete?"+q.Encode())
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "admin undelete failed: %v\n", err)
-			return 1
-		}
-		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(resp.Body)
-			fmt.Fprintf(os.Stderr, "admin undelete HTTP %d: %s\n", resp.StatusCode, strings.TrimSpace(string(body)))
-			return 1
+			return c.fail(err)
 		}
 		var out struct {
 			Revived int64 `json:"revived"`
 		}
-		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-			fmt.Fprintf(os.Stderr, "decode admin undelete response: %v\n", err)
-			return 1
+		if err := json.Unmarshal(body, &out); err != nil {
+			return c.fail(fmt.Errorf("decode daemon response: %w", err))
 		}
-		fmt.Printf("revived %d object(s)\n", out.Revived)
-		if out.Revived > 0 {
-			fmt.Println("hint: if you pruned data/index packs, run 'restic repair index' to rebuild restic indexes")
-		}
-		return 0
+		c.printUndeleteResult(out.Revived)
+		return exitOK
 	}
 
-	lock, err := store.AcquireLock(cfg.dataDir)
+	lock, err := store.AcquireLock(dataDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-		return 1
+		return c.fail(err)
 	}
 	defer func() { _ = lock.Release() }()
 
-	st, err := store.Open(cfg.dataDir)
+	st, err := store.Open(dataDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-		return 1
+		return c.fail(fmt.Errorf("open data directory: %w", err))
 	}
 	defer func() { _ = st.Close() }()
 
 	revived, err := st.Undelete(ctx, repoFilter, sinceUnix, types)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "undelete failed: %v\n", err)
-		return 1
+		return c.fail(err)
 	}
-	if revived > 0 && cfg.dataRemoteURL != "" {
-		metaKey, err := store.ReadMetaKeyFile(cfg.metaKeyFile)
+	if revived > 0 && remotes.dataRemoteURL != "" {
+		catalogBackupKey, err := remotes.readCatalogBackupKey()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
-			return 1
+			return c.fail(err)
 		}
-		dataRemote, metaRemote, err := buildRemotes(cfg.dataRemoteURL, cfg.metaRemoteURL)
+		dataRemote, catalogRemote, err := remotes.open()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
-			return 1
+			return c.fail(err)
 		}
-		cm, err := proxy.NewCacheManager(st, 0, nil)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
-			return 1
-		}
-		fl, err := proxy.NewFlusher(proxy.FlusherConfig{
-			Store:      st,
-			DataRemote: dataRemote,
-			MetaRemote: metaRemote,
-			Cache:      cm,
-			Staging:    proxy.NewStagingBudget(0, 0),
-			MetaKey:    metaKey,
-		})
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
-			return 1
-		}
-		if err := fl.PublishMetaIfDirty(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "publish meta after undelete failed: %v\n", err)
-			return 1
+		if err := publishCatalogBackupOffline(ctx, st, dataRemote, catalogRemote, catalogBackupKey); err != nil {
+			return c.fail(err)
 		}
 	}
-	fmt.Printf("revived %d object(s)\n", revived)
+	c.printUndeleteResult(revived)
+	return exitOK
+}
+
+func (c *cli) printUndeleteResult(revived int64) {
+	fmt.Fprintf(c.stdout, "revived %d object(s)\n", revived)
 	if revived > 0 {
-		fmt.Println("hint: if you pruned data/index packs, run 'restic repair index' to rebuild restic indexes")
+		fmt.Fprintln(c.stdout, "hint: if you pruned data/index packs, run 'restic repair index' to rebuild restic indexes")
 	}
-	return 0
+}
+
+// publishCatalogBackupOffline publishes a catalog backup from a data directory
+// that no daemon is serving.
+func publishCatalogBackupOffline(ctx context.Context, st *store.Store, dataRemote, catalogRemote remote.RemoteStore, catalogBackupKey []byte) error {
+	cacheMgr, err := proxy.NewCacheManager(st, 0, nil)
+	if err != nil {
+		return fmt.Errorf("set up cache: %w", err)
+	}
+	flusher, err := proxy.NewFlusher(proxy.FlusherConfig{
+		Store:      st,
+		DataRemote: dataRemote,
+		MetaRemote: catalogRemote,
+		Cache:      cacheMgr,
+		Staging:    proxy.NewStagingBudget(0, 0),
+		MetaKey:    catalogBackupKey,
+	})
+	if err != nil {
+		return fmt.Errorf("set up flusher: %w", err)
+	}
+	if err := flusher.PublishMetaIfDirty(ctx); err != nil {
+		return fmt.Errorf("publish catalog backup: %w", err)
+	}
+	return nil
 }
 
 func formatRepoLabel(repo string) string {
@@ -1068,278 +1339,235 @@ func formatRepoLabel(repo string) string {
 	return fmt.Sprintf("%q", repo)
 }
 
-func runDeleteRepo(args []string) int {
-	cfg := defaultCommonConfig()
-	repoRaw := ""
-
-	fs := flag.NewFlagSet("delete-repo", flag.ContinueOnError)
-	registerRemoteFlags(fs, &cfg)
-	fs.StringVar(&repoRaw, "repo", repoRaw, `Repository subpath to delete (required; pass --repo "" to delete the root repository)`)
-	if err := fs.Parse(args); err != nil {
-		return 2
+func runDeleteRepo(c *cli, args []string) int {
+	var (
+		adminSock = defaultAdminSock
+		dataDir   = defaultDataDir
+		remotes   remoteFlags
+		repoRaw   string
+	)
+	group := newFlagGroup("Flags")
+	group.flags.StringVar(&repoRaw, "repo", repoRaw, "Repository `name` to delete; required; pass --repo \"\" for the root repository")
+	group.flags.StringVar(&adminSock, "admin-sock", adminSock, daemonAdminSockUsage)
+	group.flags.StringVar(&dataDir, "data-dir", dataDir, dataDirUsage)
+	remotes.register(group.flags)
+	flags, err := c.parseFlags([]flagGroup{group}, args)
+	if err != nil {
+		return c.fail(err)
 	}
-	repoSpecified := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "repo" {
-			repoSpecified = true
-		}
-	})
-	if !repoSpecified {
-		fmt.Fprintln(os.Stderr, `--repo is required (pass --repo "" to delete the root repository)`)
-		return 2
+	if !flags.Changed("repo") {
+		return c.fail(usageErrorf(`--repo is required; pass --repo "" for the root repository`))
 	}
 	if err := format.ValidateRepoName(repoRaw); err != nil {
-		fmt.Fprintf(os.Stderr, "invalid --repo: %v\n", err)
-		return 2
+		return c.fail(invalidFlagValue(flags, "repo", err.Error()))
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if client, ok := tryAdminClient(cfg.adminSock); ok {
+	if client, ok := tryAdminClient(adminSock); ok {
 		q := url.Values{}
 		q.Set("repo", repoRaw)
-		resp, err := postAdmin(ctx, client, "http://unix/delete-repo?"+q.Encode())
+		body, err := postAdmin(ctx, client, "/delete-repo?"+q.Encode())
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "admin delete-repo failed: %v\n", err)
-			return 1
-		}
-		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(resp.Body)
-			fmt.Fprintf(os.Stderr, "admin delete-repo HTTP %d: %s\n", resp.StatusCode, strings.TrimSpace(string(body)))
-			return 1
+			return c.fail(err)
 		}
 		var out struct {
 			Repo         string `json:"repo"`
 			Tombstoned   int64  `json:"tombstoned"`
 			LocksRemoved int    `json:"locks_removed"`
 		}
-		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-			fmt.Fprintf(os.Stderr, "decode admin delete-repo response: %v\n", err)
-			return 1
+		if err := json.Unmarshal(body, &out); err != nil {
+			return c.fail(fmt.Errorf("decode daemon response: %w", err))
 		}
-		fmt.Printf("deleted repository %s (tombstoned %d object(s), removed %d lock(s))\n", formatRepoLabel(out.Repo), out.Tombstoned, out.LocksRemoved)
-		if out.Tombstoned > 0 {
-			fmt.Printf("hint: objects remain recoverable via 'segproxy undelete --repo %q' until --tombstone-grace expires\n", out.Repo)
-		}
-		return 0
+		c.printDeleteRepoResult(out.Repo, out.Tombstoned, out.LocksRemoved)
+		return exitOK
 	}
 
 	var (
-		metaKey                []byte
-		dataRemote, metaRemote remote.RemoteStore
+		catalogBackupKey          []byte
+		dataRemote, catalogRemote remote.RemoteStore
 	)
-	if cfg.dataRemoteURL != "" {
-		var err error
-		metaKey, err = store.ReadMetaKeyFile(cfg.metaKeyFile)
+	if remotes.dataRemoteURL != "" {
+		catalogBackupKey, err = remotes.readCatalogBackupKey()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
-			return 1
+			return c.fail(err)
 		}
-		dataRemote, metaRemote, err = buildRemotes(cfg.dataRemoteURL, cfg.metaRemoteURL)
+		dataRemote, catalogRemote, err = remotes.open()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
-			return 1
+			return c.fail(err)
 		}
 	}
 
-	lock, err := store.AcquireLock(cfg.dataDir)
+	lock, err := store.AcquireLock(dataDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-		return 1
+		return c.fail(err)
 	}
 	defer func() { _ = lock.Release() }()
 
-	st, err := store.Open(cfg.dataDir)
+	st, err := store.Open(dataDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-		return 1
+		return c.fail(fmt.Errorf("open data directory: %w", err))
 	}
 	defer func() { _ = st.Close() }()
 
 	res, err := st.DeleteRepo(ctx, repoRaw, time.Now().Unix())
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "delete-repo failed: %v\n", err)
-		return 1
+		return c.fail(err)
 	}
 	locksRemoved, err := st.RemoveRepoLocks(repoRaw)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "remove repo locks failed: %v\n", err)
-		return 1
+		return c.fail(fmt.Errorf("remove restic locks: %w", err))
 	}
 	if dataRemote != nil {
-		cm, err := proxy.NewCacheManager(st, 0, nil)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
-			return 1
-		}
-		fl, err := proxy.NewFlusher(proxy.FlusherConfig{
-			Store:      st,
-			DataRemote: dataRemote,
-			MetaRemote: metaRemote,
-			Cache:      cm,
-			Staging:    proxy.NewStagingBudget(0, 0),
-			MetaKey:    metaKey,
-		})
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
-			return 1
-		}
-		if err := fl.PublishMetaIfDirty(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "publish meta after delete-repo failed: %v\n", err)
-			return 1
+		if err := publishCatalogBackupOffline(ctx, st, dataRemote, catalogRemote, catalogBackupKey); err != nil {
+			return c.fail(err)
 		}
 	}
-	fmt.Printf("deleted repository %s (tombstoned %d object(s), removed %d lock(s))\n", formatRepoLabel(repoRaw), res.Tombstoned, locksRemoved)
-	if res.Tombstoned > 0 {
-		fmt.Printf("hint: objects remain recoverable via 'segproxy undelete --repo %q' until --tombstone-grace expires\n", repoRaw)
-	}
-	return 0
+	c.printDeleteRepoResult(repoRaw, res.Tombstoned, locksRemoved)
+	return exitOK
 }
 
-func runVerify(args []string) int {
-	cfg := defaultCommonConfig()
-	sampleRaw := "0"
-
-	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
-	registerRemoteFlags(fs, &cfg)
-	fs.StringVar(&sampleRaw, "sample", sampleRaw, "Number (e.g. 20) or percentage (e.g. 5%) of REMOTE objects to verify via SHA-256")
-	if err := fs.Parse(args); err != nil {
-		return 2
+func (c *cli) printDeleteRepoResult(repo string, tombstoned int64, locksRemoved int) {
+	fmt.Fprintf(c.stdout, "deleted repository %s (tombstoned %d object(s), removed %d lock(s))\n", formatRepoLabel(repo), tombstoned, locksRemoved)
+	if tombstoned > 0 {
+		fmt.Fprintf(c.stdout, "hint: objects remain recoverable via 'segproxy undelete --repo %q' until --tombstone-grace expires\n", repo)
 	}
+}
 
+func runVerify(c *cli, args []string) int {
+	var (
+		adminSock = defaultAdminSock
+		dataDir   = defaultDataDir
+		remotes   remoteFlags
+		sampleRaw string
+	)
+	group := newFlagGroup("Flags")
+	group.flags.StringVar(&sampleRaw, "sample", sampleRaw, "Read back this `count` (such as 20) or percentage (such as 5%) of flushed objects and compare their SHA-256")
+	group.flags.StringVar(&adminSock, "admin-sock", adminSock, daemonAdminSockUsage)
+	group.flags.StringVar(&dataDir, "data-dir", dataDir, dataDirUsage)
+	remotes.register(group.flags)
+	flags, err := c.parseFlags([]flagGroup{group}, args)
+	if err != nil {
+		return c.fail(err)
+	}
 	sampleCount, samplePct, err := parseSampleSpec(sampleRaw)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "invalid --sample: %v\n", err)
-		return 2
+		return c.fail(invalidFlagValue(flags, "sample", err.Error()))
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	var report proxy.VerifyReport
-	if client, ok := tryAdminClient(cfg.adminSock); ok {
+	if client, ok := tryAdminClient(adminSock); ok {
 		q := url.Values{}
 		q.Set("sample", strconv.Itoa(sampleCount))
 		q.Set("sample_percent", strconv.FormatFloat(samplePct, 'f', 4, 64))
-		resp, err := postAdmin(ctx, client, "http://unix/verify?"+q.Encode())
+		body, err := postAdmin(ctx, client, "/verify?"+q.Encode())
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "admin verify failed: %v\n", err)
-			return 1
+			return c.fail(err)
 		}
-		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(resp.Body)
-			fmt.Fprintf(os.Stderr, "admin verify HTTP %d: %s\n", resp.StatusCode, strings.TrimSpace(string(body)))
-			return 1
-		}
-		if err := json.NewDecoder(resp.Body).Decode(&report); err != nil {
-			fmt.Fprintf(os.Stderr, "decode verify report: %v\n", err)
-			return 1
+		if err := json.Unmarshal(body, &report); err != nil {
+			return c.fail(fmt.Errorf("decode daemon response: %w", err))
 		}
 	} else {
-		if cfg.dataRemoteURL == "" {
-			fmt.Fprintln(os.Stderr, "--data-remote is required when daemon is not running")
-			return 2
+		if remotes.dataRemoteURL == "" {
+			return c.fail(usageErrorf("--data-remote is required when no daemon is running"))
 		}
-		metaKey, err := store.ReadMetaKeyFile(cfg.metaKeyFile)
+		catalogBackupKey, err := remotes.readCatalogBackupKey()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
-			return 1
+			return c.fail(err)
 		}
-		dataRemote, metaRemote, err := buildRemotes(cfg.dataRemoteURL, cfg.metaRemoteURL)
+		dataRemote, catalogRemote, err := remotes.open()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
-			return 1
+			return c.fail(err)
 		}
-		lock, err := store.AcquireLock(cfg.dataDir)
+		lock, err := store.AcquireLock(dataDir)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
-			return 1
+			return c.fail(err)
 		}
 		defer func() { _ = lock.Release() }()
 
-		st, err := store.Open(cfg.dataDir)
+		st, err := store.Open(dataDir)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
-			return 1
+			return c.fail(fmt.Errorf("open data directory: %w", err))
 		}
 		defer func() { _ = st.Close() }()
 
 		report, err = proxy.Verify(ctx, proxy.VerifyConfig{
 			Store:         st,
 			DataRemote:    dataRemote,
-			MetaRemote:    metaRemote,
-			MetaKey:       metaKey,
+			MetaRemote:    catalogRemote,
+			MetaKey:       catalogBackupKey,
 			SampleCount:   sampleCount,
 			SamplePercent: samplePct,
 		})
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "verify failed: %v\n", err)
-			return 1
+			return c.fail(err)
 		}
 	}
 
-	enc, _ := json.MarshalIndent(report, "", "  ")
-	fmt.Println(string(enc))
+	c.printJSON(report)
 
 	if len(report.MissingSegments) > 0 || len(report.SizeMismatches) > 0 || len(report.SamplesFailed) > 0 || report.MetaError != "" || (report.LatestMetaFile != "" && !report.MetaVerified) {
-		return 1
+		return exitFailure
 	}
-	return 0
+	return exitOK
 }
 
-func runAdminTrigger(args []string, endpoint string) int {
-	adminSock := "/run/segproxy/admin.sock"
-	fs := flag.NewFlagSet(strings.TrimPrefix(endpoint, "/"), flag.ContinueOnError)
-	fs.StringVar(&adminSock, "admin-sock", adminSock, "Unix socket path for running segproxy daemon")
-	if err := fs.Parse(args); err != nil {
-		return 2
+func runFlush(c *cli, args []string) int {
+	return runDaemonRequest(c, args, "/flush")
+}
+
+func runCompact(c *cli, args []string) int {
+	return runDaemonRequest(c, args, "/compact")
+}
+
+// runDaemonRequest posts to an admin endpoint that takes no parameters and
+// prints the daemon's answer.
+func runDaemonRequest(c *cli, args []string, endpoint string) int {
+	adminSock := defaultAdminSock
+	group := newFlagGroup("Flags")
+	group.flags.StringVar(&adminSock, "admin-sock", adminSock, daemonAdminSockUsage)
+	if _, err := c.parseFlags([]flagGroup{group}, args); err != nil {
+		return c.fail(err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	client := unixHTTPClient(adminSock)
-	resp, err := postAdmin(ctx, client, "http://unix"+endpoint)
+	body, err := postAdmin(ctx, unixHTTPClient(adminSock), endpoint)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "admin %s failed: %v\n", endpoint, err)
-		return 1
-	}
-	defer func() { _ = resp.Body.Close() }()
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		fmt.Fprintf(os.Stderr, "admin %s HTTP %d: %s\n", endpoint, resp.StatusCode, strings.TrimSpace(string(body)))
-		return 1
+		return c.fail(err)
 	}
 	if trimmed := strings.TrimSpace(string(body)); trimmed != "" {
-		fmt.Println(trimmed)
+		fmt.Fprintln(c.stdout, trimmed)
 	}
-	return 0
+	return exitOK
 }
 
-func buildRemotes(dataURL, metaURL string) (remote.RemoteStore, remote.RemoteStore, error) {
-	dataRem, err := remote.Open(dataURL)
-	if err != nil {
-		return nil, nil, fmt.Errorf("data-remote: %w", err)
-	}
-	if metaURL == "" || metaURL == dataURL {
-		return dataRem, dataRem, nil
-	}
-	metaRem, err := remote.Open(metaURL)
-	if err != nil {
-		return nil, nil, fmt.Errorf("meta-remote: %w", err)
-	}
-	return dataRem, metaRem, nil
-}
-
-func postAdmin(ctx context.Context, client *http.Client, rawURL string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, nil)
+// postAdmin sends one request to the daemon's admin API and returns the body
+// of a successful answer. A refusal by the daemon becomes an error carrying
+// the daemon's own message.
+func postAdmin(ctx context.Context, client *http.Client, endpoint string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix"+endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
-	return client.Do(req)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("contact daemon: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read daemon response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, errors.New(strings.TrimSpace(string(body)))
+	}
+	return body, nil
 }
 
 func unixHTTPClient(sockPath string) *http.Client {
@@ -1373,44 +1601,9 @@ func writeJSON(w http.ResponseWriter, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func parseByteSize(raw string) (int64, error) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return 0, errors.New("empty byte size")
-	}
-	suffixes := []struct {
-		suffix string
-		mult   float64
-	}{
-		{"GiB", 1024 * 1024 * 1024},
-		{"MiB", 1024 * 1024},
-		{"KiB", 1024},
-		{"GB", 1000 * 1000 * 1000},
-		{"MB", 1000 * 1000},
-		{"KB", 1000},
-		{"G", 1024 * 1024 * 1024},
-		{"M", 1024 * 1024},
-		{"K", 1024},
-		{"B", 1},
-	}
-	for _, entry := range suffixes {
-		if len(s) > len(entry.suffix) && strings.EqualFold(s[len(s)-len(entry.suffix):], entry.suffix) {
-			numPart := strings.TrimSpace(s[:len(s)-len(entry.suffix)])
-			val, err := strconv.ParseFloat(numPart, 64)
-			if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
-				return 0, fmt.Errorf("invalid byte size %q", raw)
-			}
-			return int64(val * entry.mult), nil
-		}
-	}
-	val, err := strconv.ParseInt(s, 10, 64)
-	if err != nil || val < 0 {
-		return 0, fmt.Errorf("invalid byte size %q", raw)
-	}
-	return val, nil
-}
-
-func parseSinceParam(raw string) (int64, error) {
+// parseSince converts a --since value to Unix seconds. An empty value means
+// "from the beginning".
+func parseSince(raw string) (int64, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return 0, nil
@@ -1424,10 +1617,10 @@ func parseSinceParam(raw string) (int64, error) {
 	if unixSec, err := strconv.ParseInt(s, 10, 64); err == nil {
 		return unixSec, nil
 	}
-	return 0, fmt.Errorf("unrecognized --since %q (expected duration, RFC3339, or unix seconds)", raw)
+	return 0, errors.New("expected a duration such as 24h, an RFC 3339 time, or Unix seconds")
 }
 
-func parseTypesParam(raw string) ([]format.ObjectType, error) {
+func parseObjectTypes(raw string) ([]format.ObjectType, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return nil, nil
@@ -1443,6 +1636,8 @@ func parseTypesParam(raw string) ([]format.ObjectType, error) {
 	return out, nil
 }
 
+var errInvalidSampleSpec = errors.New("expected a count such as 20 or a percentage such as 5%")
+
 func parseSampleSpec(raw string) (count int, pct float64, err error) {
 	s := strings.TrimSpace(raw)
 	if s == "" || s == "0" {
@@ -1451,13 +1646,13 @@ func parseSampleSpec(raw string) (count int, pct float64, err error) {
 	if before, ok := strings.CutSuffix(s, "%"); ok {
 		p, perr := strconv.ParseFloat(strings.TrimSpace(before), 64)
 		if perr != nil || math.IsNaN(p) || math.IsInf(p, 0) || p < 0 || p > 100 {
-			return 0, 0, fmt.Errorf("invalid sample percentage %q", raw)
+			return 0, 0, errInvalidSampleSpec
 		}
 		return 0, p, nil
 	}
 	n, nerr := strconv.Atoi(s)
 	if nerr != nil || n < 0 {
-		return 0, 0, fmt.Errorf("invalid sample count %q", raw)
+		return 0, 0, errInvalidSampleSpec
 	}
 	return n, 0, nil
 }

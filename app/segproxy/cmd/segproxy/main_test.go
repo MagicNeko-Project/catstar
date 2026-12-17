@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -49,10 +51,7 @@ func TestPostAdminRespectsContextCancellation(t *testing.T) {
 	}()
 
 	client := unixHTTPClient(sockPath)
-	resp, err := postAdmin(ctx, client, "http://unix/verify")
-	if resp != nil {
-		_ = resp.Body.Close()
-	}
+	_, err = postAdmin(ctx, client, "/verify")
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("postAdmin after cancel got err=%v, want context.Canceled", err)
 	}
@@ -60,6 +59,181 @@ func TestPostAdminRespectsContextCancellation(t *testing.T) {
 	case <-serverSawCancel:
 	case <-time.After(2 * time.Second):
 		t.Fatal("server handler did not observe request context cancellation")
+	}
+}
+
+// runCLI runs one command line through the same entry point as the binary and
+// captures both output streams.
+func runCLI(args ...string) (exitCode int, stdout, stderr string) {
+	var stdoutBuffer, stderrBuffer bytes.Buffer
+	exitCode = run(args, &stdoutBuffer, &stderrBuffer)
+	return exitCode, stdoutBuffer.String(), stderrBuffer.String()
+}
+
+func TestHelpIsPrintedToStdoutAndSucceeds(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		args       []string
+		wantStdout []string
+	}{
+		{"help command lists commands", []string{"help"}, []string{"Usage: segproxy <command> [flags]", "serve", "bootstrap"}},
+		{"--help lists commands", []string{"--help"}, []string{"Usage: segproxy <command> [flags]"}},
+		{"command --help shows its flags", []string{"serve", "--help"}, []string{"Usage: segproxy serve [flags]", "Storage:", "--data-remote url", "--tombstone-grace duration", "(default 336h)", "(default 256MiB)"}},
+		{"-h is accepted", []string{"export", "-h"}, []string{"Usage: segproxy export [flags]", "--dest dir"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exitCode, stdout, stderr := runCLI(tc.args...)
+			if exitCode != 0 {
+				t.Fatalf("exit code = %d, want 0 (stderr: %q)", exitCode, stderr)
+			}
+			if stderr != "" {
+				t.Fatalf("stderr = %q, want empty", stderr)
+			}
+			for _, want := range tc.wantStdout {
+				if !strings.Contains(stdout, want) {
+					t.Errorf("stdout does not contain %q:\n%s", want, stdout)
+				}
+			}
+		})
+	}
+}
+
+func TestHelpCommandPrintsTheSameTextAsTheCommandsOwnHelpFlag(t *testing.T) {
+	_, viaHelpCommand, _ := runCLI("help", "flush")
+	exitCode, viaHelpFlag, _ := runCLI("flush", "--help")
+	if exitCode != 0 || viaHelpFlag == "" || viaHelpCommand != viaHelpFlag {
+		t.Fatalf("help flush printed %q, flush --help printed %q (exit %d); want identical non-empty text", viaHelpCommand, viaHelpFlag, exitCode)
+	}
+}
+
+func TestCommandsRejectFlagsTheyDoNotUse(t *testing.T) {
+	for _, tc := range []struct {
+		command    string
+		unusedFlag string
+	}{
+		{"undelete", "--disk-cap"},
+		{"delete-repo", "--staging-cap"},
+		{"verify", "--disk-cap"},
+		{"bootstrap", "--admin-sock"},
+		{"flush", "--data-dir"},
+		{"compact", "--data-remote"},
+	} {
+		exitCode, _, stderr := runCLI(tc.command, tc.unusedFlag, "value")
+		if exitCode != 2 || !strings.Contains(stderr, "error: unknown flag: "+tc.unusedFlag) {
+			t.Errorf("%s %s = exit %d, stderr %q; want exit 2 and an unknown-flag error", tc.command, tc.unusedFlag, exitCode, stderr)
+		}
+	}
+}
+
+func TestUsageMistakesExitTwoWithOneErrorLineAndAHint(t *testing.T) {
+	const dataRemoteURL = "http://127.0.0.1:8081"
+	for _, tc := range []struct {
+		name       string
+		args       []string
+		wantStderr string
+	}{
+		{
+			"unknown command",
+			[]string{"frobnicate"},
+			"error: unknown command \"frobnicate\"\nhint: run 'segproxy help' for usage\n",
+		},
+		{
+			"unknown help topic",
+			[]string{"help", "frobnicate"},
+			"error: unknown command \"frobnicate\"\nhint: run 'segproxy help' for usage\n",
+		},
+		{
+			"unknown flag",
+			[]string{"serve", "--bogus"},
+			"error: unknown flag: --bogus\nhint: run 'segproxy serve --help' for usage\n",
+		},
+		{
+			"unexpected positional argument",
+			[]string{"flush", "now"},
+			"error: unexpected argument \"now\"\nhint: run 'segproxy flush --help' for usage\n",
+		},
+		{
+			"missing required flag",
+			[]string{"serve"},
+			"error: --data-remote is required\nhint: run 'segproxy serve --help' for usage\n",
+		},
+		{
+			"malformed size",
+			[]string{"serve", "--data-remote", dataRemoteURL, "--segment-size", "abc"},
+			"error: invalid argument \"abc\" for \"--segment-size\" flag: expected a positive size such as 512MiB or 1.5GiB\nhint: run 'segproxy serve --help' for usage\n",
+		},
+		{
+			"non-positive duration",
+			[]string{"serve", "--data-remote", dataRemoteURL, "--tombstone-grace", "0s"},
+			"error: invalid argument \"0s\" for \"--tombstone-grace\" flag: must be positive\nhint: run 'segproxy serve --help' for usage\n",
+		},
+		{
+			"value rejected after parsing uses the same shape",
+			[]string{"serve", "--data-remote", dataRemoteURL, "--compact-threshold", "35"},
+			"error: invalid argument \"35\" for \"--compact-threshold\" flag: must be greater than 0 and less than 1\nhint: run 'segproxy serve --help' for usage\n",
+		},
+		{
+			"unknown read mode",
+			[]string{"serve", "--data-remote", dataRemoteURL, "--compact-read-mode", "bogus"},
+			"error: invalid argument \"bogus\" for \"--compact-read-mode\" flag: expected range or stream\nhint: run 'segproxy serve --help' for usage\n",
+		},
+		{
+			"segment size limits in the wrong order",
+			[]string{"serve", "--data-remote", dataRemoteURL, "--segment-size", "1GiB"},
+			"error: --segment-max-size (512MiB) must be at least --segment-size (1GiB)\nhint: run 'segproxy serve --help' for usage\n",
+		},
+		{
+			"malformed sample",
+			[]string{"verify", "--sample", "lots"},
+			"error: invalid argument \"lots\" for \"--sample\" flag: expected a count such as 20 or a percentage such as 5%\nhint: run 'segproxy verify --help' for usage\n",
+		},
+		{
+			"malformed since",
+			[]string{"undelete", "--since", "yesterday"},
+			"error: invalid argument \"yesterday\" for \"--since\" flag: expected a duration such as 24h, an RFC 3339 time, or Unix seconds\nhint: run 'segproxy undelete --help' for usage\n",
+		},
+		{
+			"export without any source",
+			[]string{"export", "--dest", "/nonexistent/export"},
+			"error: --data-remote or --data-dir is required\nhint: run 'segproxy export --help' for usage\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exitCode, stdout, stderr := runCLI(tc.args...)
+			if exitCode != 2 {
+				t.Errorf("exit code = %d, want 2", exitCode)
+			}
+			if stdout != "" {
+				t.Errorf("stdout = %q, want empty", stdout)
+			}
+			if stderr != tc.wantStderr {
+				t.Errorf("stderr = %q, want %q", stderr, tc.wantStderr)
+			}
+		})
+	}
+}
+
+func TestNoArgumentsPrintsCommandListToStderrAndExitsTwo(t *testing.T) {
+	exitCode, stdout, stderr := runCLI()
+	if exitCode != 2 || stdout != "" || !strings.Contains(stderr, "Usage: segproxy <command> [flags]") {
+		t.Fatalf("run() = (%d, stdout %q, stderr %q), want exit 2 with the command list on stderr", exitCode, stdout, stderr)
+	}
+}
+
+func TestServeLogsAFatalStartupErrorExactlyOnce(t *testing.T) {
+	exitCode, stdout, stderr := runCLI("serve",
+		"--data-remote", t.TempDir(),
+		"--data-dir", t.TempDir(),
+		"--catalog-backup-key-file", filepath.Join(t.TempDir(), "nonexistent.key"),
+	)
+	if exitCode != 1 || stdout != "" {
+		t.Fatalf("serve = exit %d, stdout %q; want exit 1 and empty stdout", exitCode, stdout)
+	}
+	if strings.Count(stderr, "msg=\"daemon stopped\"") != 1 || strings.Count(stderr, "\n") != 1 {
+		t.Fatalf("stderr = %q, want exactly one log record with msg=\"daemon stopped\"", stderr)
+	}
+	if strings.HasPrefix(stderr, "error:") || !strings.Contains(stderr, "level=ERROR") {
+		t.Fatalf("stderr = %q, want a structured ERROR record rather than a command-line error", stderr)
 	}
 }
 
@@ -88,27 +262,28 @@ func TestRunServeRejectsInvalidFlags(t *testing.T) {
 		{"--data-remote", "http://127.0.0.1:8081", "--tls-key", "/tmp/key.pem"},
 	}
 	for _, args := range cases {
-		if code := runServe(args); code != 2 {
-			t.Fatalf("runServe(%v) = %d, want exit code 2", args, code)
+		code, _, stderr := runCLI(append([]string{"serve"}, args...)...)
+		if code != 2 || strings.Contains(stderr, "unknown flag") {
+			t.Fatalf("serve %v = exit %d, stderr %q; want exit code 2 for the rejected value", args, code, stderr)
 		}
 	}
 	for _, args := range [][]string{
 		{"--data-remote", "http://127.0.0.1:8081", "--disk-cap", "0"},
 		{"--data-remote", "http://127.0.0.1:8081", "--staging-cap", "0"},
 	} {
-		if code := runBootstrap(args, false); code != 2 {
-			t.Fatalf("runBootstrap(%v) = %d, want exit code 2", args, code)
+		if code, _, _ := runCLI(append([]string{"bootstrap"}, args...)...); code != 2 {
+			t.Fatalf("bootstrap %v = %d, want exit code 2", args, code)
 		}
 	}
-	if code := runExport([]string{"--dest", t.TempDir(), "--data-remote", "http://127.0.0.1:8081", "--from-segments", "--resume"}); code != 2 {
-		t.Fatalf("runExport(--from-segments --resume) = %d, want exit code 2", code)
+	if code, _, _ := runCLI("export", "--dest", t.TempDir(), "--data-remote", "http://127.0.0.1:8081", "--from-segments", "--resume"); code != 2 {
+		t.Fatalf("export --from-segments --resume = %d, want exit code 2", code)
 	}
 	for _, args := range [][]string{
 		{"--dest", t.TempDir(), "--data-remote", "http://127.0.0.1:8081", "--all-repos", "--repo", "alice"},
 		{"--dest", t.TempDir(), "--data-remote", "http://127.0.0.1:8081", "--all-repos", "--repo", ""},
 	} {
-		if code := runExport(args); code != 2 {
-			t.Fatalf("runExport(%v) = %d, want exit code 2", args, code)
+		if code, _, _ := runCLI(append([]string{"export"}, args...)...); code != 2 {
+			t.Fatalf("export %v = %d, want exit code 2", args, code)
 		}
 	}
 }
@@ -215,8 +390,9 @@ func TestRunDeleteRepoFlagValidation(t *testing.T) {
 		{"--repo", "a/b/c"},
 		{"--repo", "config"},
 	} {
-		if code := runDeleteRepo(args); code != 2 {
-			t.Fatalf("runDeleteRepo(%v) = %d, want exit code 2", args, code)
+		code, _, stderr := runCLI(append([]string{"delete-repo"}, args...)...)
+		if code != 2 || strings.Contains(stderr, "unknown flag") {
+			t.Fatalf("delete-repo %v = exit %d, stderr %q; want exit code 2 for the rejected value", args, code, stderr)
 		}
 	}
 }
@@ -316,7 +492,7 @@ func TestDeleteRepoOnlineAndOfflineRoundtrip(t *testing.T) {
 		}
 	}
 
-	// Serve admin mux over unix socket to exercise runDeleteRepo + runUndelete online path.
+	// Serve admin mux over unix socket to exercise the delete-repo and undelete daemon path.
 	sockPath := filepath.Join(t.TempDir(), "admin.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
@@ -325,8 +501,8 @@ func TestDeleteRepoOnlineAndOfflineRoundtrip(t *testing.T) {
 	srv := &http.Server{Handler: mux}
 	go func() { _ = srv.Serve(ln) }()
 
-	if code := runDeleteRepo([]string{"--admin-sock", sockPath, "--repo", "alice/laptop"}); code != 0 {
-		t.Fatalf("online runDeleteRepo(alice/laptop) = %d, want 0", code)
+	if code, _, stderr := runCLI("delete-repo", "--admin-sock", sockPath, "--repo", "alice/laptop"); code != 0 {
+		t.Fatalf("online delete-repo alice/laptop = %d, want 0 (stderr: %s)", code, stderr)
 	}
 	if exists, _ := st.RepoExists(ctx, "alice/laptop"); exists {
 		t.Fatal("alice/laptop must not exist after online delete-repo")
@@ -340,8 +516,8 @@ func TestDeleteRepoOnlineAndOfflineRoundtrip(t *testing.T) {
 	}
 
 	// Verify online undelete restores alice/laptop cleanly.
-	if code := runUndelete([]string{"--admin-sock", sockPath, "--repo", "alice/laptop", "--since", "1h"}); code != 0 {
-		t.Fatalf("online runUndelete(alice/laptop) = %d, want 0", code)
+	if code, _, stderr := runCLI("undelete", "--admin-sock", sockPath, "--repo", "alice/laptop", "--since", "1h"); code != 0 {
+		t.Fatalf("online undelete alice/laptop = %d, want 0 (stderr: %s)", code, stderr)
 	}
 	if exists, _ := st.RepoExists(ctx, "alice/laptop"); !exists {
 		t.Fatal("alice/laptop must exist again after online undelete")
@@ -368,25 +544,27 @@ func TestDeleteRepoOnlineAndOfflineRoundtrip(t *testing.T) {
 	_ = srv.Close()
 	_ = st.Close()
 
-	// Offline path: invalid --meta-key-file must fail before mutating store or removing locks.
-	if code := runDeleteRepo([]string{
+	// Offline path: invalid --catalog-backup-key-file must fail before mutating store or removing locks,
+	// as a failed operation: one error line, no usage hint, exit 1.
+	code, _, stderr := runCLI("delete-repo",
 		"--admin-sock", filepath.Join(t.TempDir(), "missing.sock"),
 		"--data-dir", dataDir,
 		"--data-remote", remoteDir,
-		"--meta-key-file", filepath.Join(t.TempDir(), "nonexistent.key"),
+		"--catalog-backup-key-file", filepath.Join(t.TempDir(), "nonexistent.key"),
 		"--repo", "bob",
-	}); code != 1 {
-		t.Fatalf("offline runDeleteRepo with missing meta-key-file = %d, want 1", code)
+	)
+	if code != 1 || !strings.HasPrefix(stderr, "error: invalid argument ") || strings.Contains(stderr, "hint:") || strings.Count(stderr, "\n") != 1 {
+		t.Fatalf("offline delete-repo with missing catalog backup key file = exit %d, stderr %q; want exit 1 and a single error line", code, stderr)
 	}
 
 	// Offline path: delete "bob" with daemon stopped and verify meta-{seq} advances on remoteDir.
-	if code := runDeleteRepo([]string{
+	if code, _, stderr := runCLI("delete-repo",
 		"--admin-sock", filepath.Join(t.TempDir(), "missing.sock"),
 		"--data-dir", dataDir,
 		"--data-remote", remoteDir,
 		"--repo", "bob",
-	}); code != 0 {
-		t.Fatalf("offline runDeleteRepo(bob) = %d, want 0", code)
+	); code != 0 {
+		t.Fatalf("offline delete-repo bob = %d, want 0 (stderr: %s)", code, stderr)
 	}
 
 	st2, err := store.Open(dataDir)
