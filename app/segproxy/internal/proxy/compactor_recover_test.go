@@ -2452,3 +2452,45 @@ func TestDeleteRepoHandler404AndCompactorReclaim(t *testing.T) {
 		t.Fatalf("remote /segments after reclaim = (%d, %v), want 1", len(remoteSegs), err)
 	}
 }
+
+func TestVerifyReportsAProblemWhenThePublishedCatalogBackupIsGone(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rem := newFullMemRemote()
+	sb := NewStagingBudget(64<<20, 0)
+	cm, _ := NewCacheManager(st, 64<<20, sb)
+	fl, _ := NewFlusher(FlusherConfig{Store: st, DataRemote: rem, Cache: cm, Staging: sb})
+
+	stageTestObject(t, st, sb, format.TypeData, bytes.Repeat([]byte("V"), 128))
+	if err := fl.FlushAndPublish(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	clean, err := Verify(ctx, VerifyConfig{Store: st, DataRemote: rem, MetaRemote: rem})
+	if err != nil || clean.HasProblems() {
+		t.Fatalf("Verify with the catalog backup present = (%+v, %v), want no problems", clean, err)
+	}
+
+	catalogBackups, err := rem.List(ctx, "/meta")
+	if err != nil || len(catalogBackups) == 0 {
+		t.Fatalf("list catalog backups = (%v, %v), want at least one", catalogBackups, err)
+	}
+	for _, catalogBackup := range catalogBackups {
+		if err := rem.Delete(ctx, "/meta/"+catalogBackup.Name); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	report, err := Verify(ctx, VerifyConfig{Store: st, DataRemote: rem, MetaRemote: rem})
+	if err != nil {
+		t.Fatalf("Verify failed: %v", err)
+	}
+	if report.MetaError == "" || !report.HasProblems() {
+		t.Fatalf("Verify after every catalog backup was removed = %+v, want a catalog backup error", report)
+	}
+}

@@ -110,6 +110,15 @@ func Verify(ctx context.Context, cfg VerifyConfig) (VerifyReport, error) {
 		} else {
 			report.MetaVerified = true
 		}
+	} else {
+		// No catalog backup is normal before the first publish, and a problem after it.
+		publishedSequence, err := cfg.Store.MetaSeq(ctx)
+		if err != nil {
+			return report, err
+		}
+		if publishedSequence > 0 {
+			report.MetaError = fmt.Sprintf("no catalog backup found on the catalog remote, although sequence %d was published", publishedSequence)
+		}
 	}
 
 	// Sample ACTIVE REMOTE objects directly from dataRemote bypassing local cache.
