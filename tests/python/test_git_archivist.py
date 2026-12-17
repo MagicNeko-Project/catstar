@@ -822,6 +822,26 @@ class TestGitArchivist(unittest.TestCase):
         finally:
             readonly_dest.chmod(0o755)
 
+        unreadable_dest = self.root_path / "unreadable_list_dest"
+        unreadable_dest.mkdir()
+        unreadable_dest.chmod(0o000)
+        try:
+            with self.assertLogs("git_archivist", level="ERROR"):
+                self.assertEqual(main(["-d", str(unreadable_dest), "--list"]), 1)
+        finally:
+            unreadable_dest.chmod(0o755)
+
+        unreadable_parent = self.root_path / "unreadable_parent"
+        unreadable_parent.mkdir()
+        unreadable_parent.chmod(0o000)
+        try:
+            with self.assertLogs("git_archivist", level="ERROR"):
+                self.assertEqual(
+                    main(["-d", str(unreadable_parent / "archives"), "--list"]), 1
+                )
+        finally:
+            unreadable_parent.chmod(0o755)
+
 
 if __name__ == "__main__":
     unittest.main()

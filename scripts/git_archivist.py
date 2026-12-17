@@ -1030,6 +1030,10 @@ def list_archived_repositories(destination_root: Path) -> bool:
     if not destination_root.is_dir():
         logger.error("Destination is not a directory: %s", destination_root)
         return False
+    if not os.access(destination_root, os.R_OK | os.X_OK):
+        raise PermissionError(
+            f"Destination directory is not readable: {destination_root}"
+        )
 
     # Find all directories that contain monthly archive folders
     discovered_repos: list[Path] = []
@@ -1263,7 +1267,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
     destination_root = parsed_args.destination.resolve()
 
     if parsed_args.list:
-        return 0 if list_archived_repositories(destination_root) else 1
+        try:
+            return 0 if list_archived_repositories(destination_root) else 1
+        except (PermissionError, OSError) as error:
+            logger.error("Destination error: %s", error)
+            return 1
 
     try:
         ensure_destination_available(destination_root, dry_run=parsed_args.dry_run)
