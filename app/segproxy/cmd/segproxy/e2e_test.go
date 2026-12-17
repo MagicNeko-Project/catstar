@@ -59,6 +59,21 @@ func TestParseHelpers(t *testing.T) {
 	}
 }
 
+func TestParseSinceReadsBareIntegersAsUnixSeconds(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want int64
+	}{
+		{"0", 0},
+		{"1700000000", 1700000000},
+	} {
+		got, err := parseSince(tc.raw)
+		if err != nil || got != tc.want {
+			t.Errorf("parseSince(%q) = (%d, %v), want %d", tc.raw, got, err, tc.want)
+		}
+	}
+}
+
 // faultWebDAVServer is an in-process WebDAV server supporting MKCOL, PUT, GET(+Range), DELETE, and PROPFIND Depth:1,
 // plus latency injection and mid-PUT blocking/counting hooks.
 type faultWebDAVServer struct {

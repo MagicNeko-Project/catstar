@@ -1608,14 +1608,16 @@ func parseSince(raw string) (int64, error) {
 	if s == "" {
 		return 0, nil
 	}
+	// Integers come first: "0" also parses as a zero duration, which would
+	// turn "from the beginning" into "from now".
+	if unixSec, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return unixSec, nil
+	}
 	if d, err := time.ParseDuration(s); err == nil {
 		return time.Now().Add(-d).Unix(), nil
 	}
 	if t, err := time.Parse(time.RFC3339, s); err == nil {
 		return t.Unix(), nil
-	}
-	if unixSec, err := strconv.ParseInt(s, 10, 64); err == nil {
-		return unixSec, nil
 	}
 	return 0, errors.New("expected a duration such as 24h, an RFC 3339 time, or Unix seconds")
 }
