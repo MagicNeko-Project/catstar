@@ -4,3 +4,6 @@ podman_subid_owner: containers
 
 # "<start>:<count>" applied only when the owner has no existing allocation
 podman_subid_allocation: "16877216:16777216"
+
+# Rootful Podman secrets (name -> raw string value); merged across ^podman_secrets(_.*)?$
+podman_secrets: {}

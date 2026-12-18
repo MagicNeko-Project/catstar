@@ -6,6 +6,11 @@
     ssl_cert_src: ~/.acme.sh/certs
 
   roles:
+    - role: local.infra.podman
+      tags:
+        - podman
+      when: not (skip_podman | default(false))
+
     - role: local.infra.common
       tags:
         - common
@@ -14,11 +19,6 @@
       tags:
         - nftables
       when: not (skip_nftables | default(false))
-
-    - role: local.infra.podman
-      tags:
-        - podman
-      when: not (skip_podman | default(false))
 
     - role: local.infra.ssl
       tags:

@@ -69,3 +69,8 @@
     - podman-clean-transient.service
     - podman-auto-update.service
     - podman-auto-update.timer
+
+- name: Manage rootful Podman secrets
+  ansible.builtin.import_tasks: secrets.yml
+  tags:
+    - podman_secrets
