@@ -16,6 +16,7 @@
               'remote_src': cfg.remote_src | default(false),
               'dropins': cfg.dropins | default({}),
               'env_mode': cfg.env_mode | default('0600'),
+              'env_no_log': cfg.env_no_log | default(false),
               'enabled': cfg.enabled if 'enabled' in cfg else true,
               'state': cfg.state if 'state' in cfg else 'started',
               'restarted': cfg.restarted if 'restarted' in cfg else true,
@@ -161,6 +162,7 @@
           when:
             - item.value.env_file is defined
             - item.value.env is defined
+          no_log: "{{ item.value.env_no_log }}"
           register: common_systemd_env_res
 
         - name: Collect systemd reload and restart state

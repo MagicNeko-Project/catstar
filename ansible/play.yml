@@ -6,6 +6,7 @@
     ssl_cert_src: ~/.acme.sh/certs
 
   roles:
+    # Run before common so sub-ID accounts and secrets exist before containers start.
     - role: local.infra.podman
       tags:
         - podman
