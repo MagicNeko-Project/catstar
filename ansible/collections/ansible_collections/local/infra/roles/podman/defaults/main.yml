@@ -5,5 +5,7 @@ podman_subid_owner: containers
 # "<start>:<count>" applied only when the owner has no existing allocation
 podman_subid_allocation: "16877216:16777216"
 
-# Rootful Podman secrets (name -> raw string value); merged across ^podman_secrets(_.*)?$
+# Rootful Podman secrets (name -> non-empty string); merged across ^podman_secrets(_.*)?$.
+# Updated via `podman secret create --replace` (takes effect on next container recreate).
+# Uses Podman's default `file` driver (read-protected on disk, not encrypted at rest).
 podman_secrets: {}
